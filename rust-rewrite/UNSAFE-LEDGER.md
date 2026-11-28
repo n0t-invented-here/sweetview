@@ -1,6 +1,6 @@
 # Unsafe ledger
 
-Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 502 uses in 27 files.
+Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 503 uses in 27 files.
 
 | File | Uses of `unsafe` |
 |---|---|
@@ -26,7 +26,7 @@ Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 502 uses in 27 fi
 | `crates/sweetview-platform-window/src/size_hint.rs` | 1 |
 | `crates/sweetview-platform-window/src/tab_frame.rs` | 13 |
 | `crates/sweetview-platform-window/src/tab_frame_tests.rs` | 12 |
-| `crates/sweetview-platform-window/src/test_support.rs` | 95 |
+| `crates/sweetview-platform-window/src/test_support.rs` | 96 |
 | `crates/sweetview-platform-window/src/test_support_desktop.rs` | 5 |
 | `crates/sweetview-platform-window/src/windows.rs` | 49 |
 | `crates/sweetview-platform-window/src/windows_tests.rs` | 11 |

@@ -948,3 +948,25 @@ fn a_window_disposed_while_a_call_holds_it_is_destroyed_by_the_release_in_the_sa
     assert!(!alive(handle), "the release destroyed the window whose destroy was waiting");
   });
 }
+
+/// `Window#startDrag` and `Window#startResize`'s rows of docs/upgrading.md: with every mouse button
+/// up, neither starts a loop of the OS's, and the window stays where it was. A button held on the
+/// shared desktop (another session's) leaves nothing to judge.
+#[test]
+fn with_every_button_up_start_drag_and_start_resize_move_nothing() {
+  use sweetview_platform_window::test_support as os;
+  on_ui_thread(|runtime| {
+    let at = Rect::new(100, 100, 300, 200);
+    let window = Window::create(WindowInit { bounds: Some(at), no_activate: true, ..init("rt start drag with the button up") }).expect("window");
+    window.show().expect("show");
+    runtime.pump();
+    if os::buttons_down() {
+      panic!("not run: a mouse button is held on the shared desktop");
+    }
+    window.start_drag();
+    assert_eq!(window.bounds(), at, "with the button up, no drag starts");
+    window.start_resize(ResizeEdge::BottomRight).expect("start_resize");
+    assert_eq!(window.bounds(), at, "with the button up, no resize starts");
+    window.dispose();
+  });
+}

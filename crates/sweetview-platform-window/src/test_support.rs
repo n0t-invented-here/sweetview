@@ -988,3 +988,11 @@ pub fn choose_in_folder_dialog(dialog: isize, path: &str) -> bool {
   unsafe { SendMessageW(hwnd_of(edit), WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize))) };
   post_integers(ok, 0x00f5, 0, 0) // BM_CLICK
 }
+
+/// A system metric (`GetSystemMetrics`): `SM_CXSCREEN` (0), `SM_CMONITORS` (80), the virtual
+/// screen's `SM_XVIRTUALSCREEN` to `SM_CYVIRTUALSCREEN` (76 to 79), and the like.
+pub fn system_metric(index: i32) -> i32 {
+  use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SYSTEM_METRICS_INDEX};
+  // SAFETY: takes a metric index by value and touches no memory of ours; an unknown index answers 0.
+  unsafe { GetSystemMetrics(SYSTEM_METRICS_INDEX(index)) }
+}

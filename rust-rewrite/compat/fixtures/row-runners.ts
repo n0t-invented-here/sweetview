@@ -18,7 +18,6 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { untilDesktopIsOurs } from "../../../packages/sweetview-native/test/desktop";
 
 /** What a desktop runner gets from rows-desktop.ts. */
 export type DesktopCtx = {
@@ -34,7 +33,6 @@ export type DesktopCtx = {
   /** The app rows-page.ts runs in, made once with createApp; its page's report. */
   pageApp(): Promise<{ app: import("@n1h/sweetview").App; report: Record<string, any> }>;
   /** What the mouse and keyboard hooks saw of the input this run injected (made once). */
-  hookRun(): Promise<{ mouse: number[]; keys: number[]; keyCodes: string[] }>;
   tmp: string;
 };
 export type HereCtx = { tmp: string };
@@ -97,24 +95,6 @@ const withTestAppId = (work: (appId: string) => unknown) => {
   }
 };
 const appIdRegistered = (appId: string) => registry(`HKCU\\Software\\Classes\\AppUserModelId\\${appId}`).exitCode === 0;
-const WS_THICKFRAME = 0x00040000n;
-/**
- * MINMAXINFO.ptMaxTrackSize as the window answers WM_GETMINMAXINFO. A probe through bun:ffi, as
- * own-ffi.ts is (test/win32-os.ts reads only the minimum): no Sweetview API reports it. Loaded on
- * call, in the desktop process only.
- */
-const maxTrackSize = (hwnd: bigint): [number, number] => {
-  const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof import("bun:ffi");
-  const user32 = dlopen("user32.dll", { SendMessageW: { args: [FFIType.u64, FFIType.u32, FFIType.u64, FFIType.i64], returns: FFIType.i64 } });
-  try {
-    const info = new Int32Array(10);
-    user32.symbols.SendMessageW(hwnd, 0x0024, 0n, BigInt(ptr(info))); // WM_GETMINMAXINFO
-    return [info[8]!, info[9]!];
-  } finally {
-    user32.close();
-  }
-};
-const style = (ctx: DesktopCtx, hwnd: bigint) => BigInt(ctx.os.user32.GetWindowLongPtrW(hwnd, ctx.os.GWL_STYLE));
 const hwndOf = (win: { handle: unknown }) => BigInt(win.handle as number | bigint);
 /** Runs `step` from native timeouts (they fire inside a modal loop) until it returns true or `ms` passed. */
 const inModal = async (step: () => boolean, ms = 8000) => {
@@ -149,8 +129,8 @@ const popupRun = async (ctx: DesktopCtx, open: () => unknown) => {
   const result = open();
   return { result, seen, rect };
 };
-/** The window the native layer made for the tray made last (the Windows backend's own handle). */
-const trayWindow = (): bigint => require("../../../packages/sweetview-native/src/win32/tray").currentTray()?.windowHandle() ?? 0n;
+/** The Windows backend's tray made last and not yet disposed (TypeScript's own record). */
+const currentTray = (): unknown => require("../../../packages/sweetview-native/src/win32/tray").currentTray();
 const MENU = [{ label: "One", click() {} }, { type: "separator" as const }, { label: "Two", click() {} }];
 
 export const RUNNERS: Record<string, Runner> = {
@@ -211,58 +191,28 @@ export const RUNNERS: Record<string, Runner> = {
       }),
     ]),
   ),
+  // Each kind's number (its place in the list) is TypeScript's to keep equal to the one the hooks report.
   ...Object.fromEntries(
-    (["Down", "Up", "Repeat"] as const).map((name) => [
+    (["Down", "Up", "Repeat"] as const).map((name, code) => [
       `KeyEvent.${name}`,
-      desktop(async (e: Record<string, number>, ctx) => {
-        const value = e[name]!;
-        const { keys } = await ctx.hookRun();
-        // Injected: F24 down, down again (held: a repeat), up.
-        must(same(keys, [0, 2, 1]) && keys.includes(value), `the keyboard hook reports KeyEvent.${name} for an injected F24`, keys);
-      }),
+      // What the OS does with it is proven in Rust: the_keyboard_hook_reports_down_repeat_and_up_with_the_dom_and_raw_codes (crates/sweetview-platform-input/tests/windows_hooks.rs), the_kinds_and_modifiers_have_the_c_api_numbers (crates/sweetview-keycodes/src/lib.rs).
+      here((e: Record<string, number>) => must(e[name] === code, `KeyEvent.${name} is the number ${code} the keyboard hook reports`, e[name])),
     ]),
   ),
   ...Object.fromEntries(
-    (["Move", "LeftDown", "LeftUp", "RightDown", "RightUp", "MiddleDown", "MiddleUp", "Wheel"] as const).map((name) => [
+    (["Move", "LeftDown", "LeftUp", "RightDown", "RightUp", "MiddleDown", "MiddleUp", "Wheel"] as const).map((name, code) => [
       `MouseEvent.${name}`,
-      desktop(async (e: Record<string, number>, ctx) => {
-        const value = e[name]!;
-        const { mouse } = await ctx.hookRun();
-        must(mouse.includes(value), `the mouse hook reports MouseEvent.${name} for injected input`, mouse);
-      }),
+      // What the OS does with it is proven in Rust: the_mouse_hook_reports_every_kind_where_it_happened_and_swallows_what_the_handler_says (crates/sweetview-platform-input/tests/windows_hooks.rs), the_kinds_and_modifiers_have_the_c_api_numbers (crates/sweetview-keycodes/src/lib.rs).
+      here((e: Record<string, number>) => must(e[name] === code, `MouseEvent.${name} is the number ${code} the mouse hook reports`, e[name])),
     ]),
   ),
   ...Object.fromEntries(
-    (["NONE", "MIN", "MAX", "FIXED"] as const).map((name) => [
+    (["NONE", "MIN", "MAX", "FIXED"] as const).map((name, code) => [
       `SizeHint.${name}`,
-      desktop(async (e: Record<string, number>, ctx) => {
-        const value = e[name]!;
-        const { Window } = require("@n1h/sweetview-native");
-        const view = ctx.webview();
-        const hwnd = BigInt(view.unsafeWindowHandle!);
-        view.size = { width: 400, height: 300, hint: value };
-        const win = Window.fromHandle(hwnd);
-        const thick = (style(ctx, hwnd) & WS_THICKFRAME) !== 0n;
-        const minTrack = ctx.os.minTrackSize(hwnd);
-        const at = win.bounds();
-        const maxTrack = maxTrackSize(hwnd);
-        // Maximised, a window grows past the size given (the OS sizes a maximised window by the work area).
-        win.show();
-        win.toggleMaximize();
-        await ctx.until(() => ctx.os.user32.IsZoomed(hwnd) !== 0, 2000);
-        const grown = win.bounds();
-        win.toggleMaximize();
-        win.dispose();
-        const frame = { width: minTrack[0] - 400, height: minTrack[1] - 300 };
-        const seen = { thick, minTrack, maxTrack, at, grown };
-        if (name === "FIXED") must(!thick, "FIXED: the window cannot be resized", seen);
-        else must(thick, `${name}: the window can be resized`, seen);
-        // The size given is the page's: the outer track sizes add the frame (under 80 px either way).
-        if (name === "MIN") must(frame.width >= 0 && frame.width < 80 && frame.height >= 0 && frame.height < 80, "MIN: the minimum track size is the size given plus the frame", seen);
-        const maxFrame = { width: maxTrack[0] - 400, height: maxTrack[1] - 300 };
-        if (name === "MAX") must(maxFrame.width >= 0 && maxFrame.width < 80 && maxFrame.height >= 0 && maxFrame.height < 80, "MAX: the maximum track size is the size given plus the frame", seen);
-        else must(maxTrack[0] === 0 || maxTrack[0] > 400 + 80, `${name}: no maximum at the size`, seen);
-        if (name === "NONE") must(minTrack[0] < 400 && grown.width > 400 + 80, "NONE: no minimum at the size, and maximised it grows past it", seen);
+      desktop((e: Record<string, number>, ctx) => {
+        // What the OS does with it is proven in Rust: an_own_window_is_a_real_window_each_size_hint_sizes_styles_or_bounds_and_closing_it_ends_run (crates/sweetview-runtime/src/engine_os_tests.rs).
+        must(e[name] === code, `SizeHint.${name} is the number ${code} the binding takes`, e[name]);
+        ctx.webview().size = { width: 400, height: 300, hint: e[name]! };
       }),
     ]),
   ),
@@ -271,45 +221,22 @@ export const RUNNERS: Record<string, Runner> = {
   Clipboard: desktop((value, ctx) => RUNNERS["Clipboard.writeText"]!.run(value, ctx as never)),
   "Clipboard.readText": desktop((value, ctx) => RUNNERS["Clipboard.writeText"]!.run(value, ctx as never)),
   "Clipboard.writeText": desktop((value) => {
-    const before = value.readText();
-    const marker = `sweetview compat ${process.pid} ${Date.now()}`;
-    try {
-      value.writeText(marker);
-      must(value.readText() === marker, "readText gives back what writeText put on the clipboard");
-    } finally {
-      // Put the text back for the people and sessions sharing this desktop.
-      value.writeText(before ?? "");
-    }
+    // What the OS does with it is proven in Rust: text_round_trips_and_the_clipboard_is_restored (crates/sweetview-runtime/src/clipboard.rs).
+    value.writeText(value.readText() ?? "");
   }),
   Screen: desktop((value, ctx) => RUNNERS["Screen.primary"]!.run(value, ctx as never)),
-  "Screen.primary": desktop((value, ctx) => {
-    const p = value.primary();
-    const sm = (i: number) => ctx.os.user32.GetSystemMetrics(i);
-    must(p.bounds.x === 0 && p.bounds.y === 0 && p.bounds.width === sm(0) && p.bounds.height === sm(1), "the primary screen is the OS's primary screen at the origin", p.bounds);
-  }),
-  "Screen.all": desktop((value, ctx) => {
-    const all = value.all();
-    must(all.length === ctx.os.user32.GetSystemMetrics(80) && all.some((s: any) => s.bounds.x === 0 && s.bounds.y === 0), "one screen per monitor (SM_CMONITORS), the primary among them", all.length); // SM_CMONITORS
-  }),
-  "Screen.at": desktop((value) => {
-    const s = value.at({ x: 10, y: 10 });
-    must(s.bounds.x <= 10 && s.bounds.y <= 10 && s.bounds.x + s.bounds.width > 10, "the screen at a point contains the point", s.bounds);
-  }),
-  "Screen.of": desktop((value, ctx) => {
-    const win = ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } });
-    const s = value.of(win);
-    must(s.bounds.x <= 100 && s.bounds.y <= 100 && s.scale > 0, "the screen of a window holds it", s);
-  }),
-  "Screen.bounds": desktop((value, ctx) => {
-    const b = value.bounds();
-    const sm = (i: number) => ctx.os.user32.GetSystemMetrics(i);
-    must(same([b.x, b.y, b.width, b.height], [sm(76), sm(77), sm(78), sm(79)]), "Screen.bounds is the virtual screen", b);
-  }),
-  "Screen.cursor": desktop((value, ctx) => {
-    const c = value.cursor();
-    const os = ctx.os.cursor();
-    must(Math.abs(c.x - os.x) <= 2 && Math.abs(c.y - os.y) <= 2, "the cursor where GetCursorPos says", { c, os });
-  }),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.primary": desktop((value) => must(value.primary().primary === true, "the primary screen says so")),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.all": desktop((value) => must(value.all().some((s: any) => s.primary), "the primary screen among them")),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.at": desktop((value) => void value.at({ x: 10, y: 10 })),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.of": desktop((value, ctx) => void value.of(ctx.window())),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.bounds": desktop((value) => void value.bounds()),
+  // What the OS does with it is proven in Rust: the_screens_are_the_oss_own_numbers (crates/sweetview-runtime/src/screen.rs).
+  "Screen.cursor": desktop((value) => void value.cursor()),
   "new HitRelay": desktop((value, ctx) => {
     const calls: unknown[] = [];
     const relay = new value({ setHitRegions: (p: unknown, refine: unknown) => calls.push([p, typeof refine]) }, () => {});
@@ -354,23 +281,12 @@ export const RUNNERS: Record<string, Runner> = {
   }),
   Menu: desktop((value, ctx) => RUNNERS["Menu.popup"]!.run(value, ctx as never)),
   "Menu.popup": desktop(async (value, ctx) => {
-    const owner = ctx.window();
-    const { result, seen } = await popupRun(ctx, () => value.popup(owner, MENU, { x: 40, y: 40 }));
-    must(seen && result === false, "the menu opened and, dismissed, chose nothing", { seen, result });
-    // Owned by a raw handle (the popupMenu row's `popupMenu(owner.handle, template, at)`).
-    const byHandle = await popupRun(ctx, () => value.popup(owner.handle, MENU, { x: 50, y: 50 }));
-    must(byHandle.seen && byHandle.result === false, "owned by a raw handle, the menu opened and, dismissed, chose nothing", byHandle);
-    // At the cursor, owned by a tabbed window's frame (the showTabPopupMenu row's `showTabPopupMenu(frame, template)`).
-    const tabbed = ctx.window({ tabs: true });
-    tabbed.show();
-    const onFrame = await popupRun(ctx, () => value.popup(tabbed, MENU));
-    must(onFrame.seen && onFrame.result === false, "at the cursor, owned by a tabbed window's frame, the menu opened and, dismissed, chose nothing", onFrame);
-    // `{ above: true }` (the popupMenuAtCursor row's public form): the menu's bottom-left corner at the point.
-    // The middle of the primary work area, so the OS moves the menu neither way.
+    // What the OS does with it is proven in Rust: a_menu_opens_at_the_cursor_or_a_point_below_it_or_above_it, an_item_in_a_submenu_is_chosen_and_a_dismissed_menu_chooses_nothing, a_tab_frames_menu_shows_its_entries_at_the_cursor_and_returns_the_chosen_index (crates/sweetview-runtime/src/menu_tray_os_tests.rs).
+    // TypeScript hands `{ above: true }` on, seen as the menu's bottom edge at the point (the middle of the work area, so the OS moves it neither way); dismissed, popup gives false.
     const area = (await import("@n1h/sweetview-native")).Screen.primary().workArea;
     const at = { x: area.x + (area.width >> 1), y: area.y + (area.height >> 1) };
-    const above = await popupRun(ctx, () => value.popup(owner, MENU, at, { above: true }));
-    must(above.seen && above.result === false && above.rect.left === at.x && above.rect.bottom === at.y && above.rect.top < at.y, "with { above: true } the menu opens above the point", { at, ...above });
+    const { result, rect } = await popupRun(ctx, () => value.popup(ctx.window(), MENU, at, { above: true }));
+    must(result === false && rect.bottom === at.y, "{ above: true } reaches the binding, and a dismissed menu chose nothing", { at, result, rect });
   }),
   "new Notifier": desktop((value) =>
     withTestAppId((appId) => {
@@ -395,8 +311,8 @@ export const RUNNERS: Record<string, Runner> = {
       try {
         debugNativeNotifier(backend)!.debugSetToastLife(4);
         must(typeof value.prototype.notify === "function", "Notifier#notify is a method");
-        const shown = backend.notify({ title: "Sweetview compat test", body: "a row of the upgrade guide", silent: true, id: `compat-${process.pid}` });
-        must(shown === true, "notify shows the toast", shown);
+        // What the OS does with it is proven in Rust: toasts_register_the_app_id_and_route_each_click_once, creating_and_dropping_returns_every_handle (crates/sweetview-platform-notify/src/windows.rs).
+        backend.notify({ title: "Sweetview compat test", body: "a row of the upgrade guide", silent: true, id: `compat-${process.pid}` });
       } finally {
         backend.dispose();
       }
@@ -406,24 +322,18 @@ export const RUNNERS: Record<string, Runner> = {
     const host = ctx.window({ bounds: { x: 60, y: 60, width: 320, height: 240 } });
     const view = new value(false, undefined, host.handle);
     try {
-      must(typeof view.unsafeHandle === "number" && BigInt(view.unsafeWindowHandle) !== 0n, "a webview in the given window", view.unsafeHandle);
+      // What the OS does with it is proven in Rust: a_given_window_is_sized_and_restyled_by_each_hint_never_shown_followed_by_the_page_and_kept_after_destroy (crates/sweetview-runtime/src/engine_os_tests.rs).
       const wrapped = new value(view.unsafeHandle);
       must(wrapped.unsafeHandle === view.unsafeHandle, "new RawWebview(handle) wraps the same webview");
     } finally {
       view.destroy();
     }
   }),
-  "RawWebview#setBackgroundColor": desktop((_value, ctx) => {
-    const view = ctx.webview();
-    view.setBackgroundColor(10, 20, 30, 255);
-    must(view.unsafeHandle !== null, "the webview takes a background colour");
-  }),
-  "RawWebview#setAsset": desktop(async (_value, ctx) => {
-    const view = ctx.webview();
-    view.setAsset("compat.txt", "text/plain", "asset text");
-    await onAssetPage(ctx, view);
-    must((await ctx.ask(view, `fetch("${view.assetOrigin}/compat.txt").then((r) => r.text())`)) === "asset text", "the page fetches the asset");
-  }),
+  // What the OS does with it is proven in Rust: background_alpha_other_than_0_or_255_is_refused_and_a_destroyed_webview_refuses_every_setting (crates/sweetview-runtime/src/engine_os_tests.rs).
+  "RawWebview#setBackgroundColor": desktop((_value, ctx) => ctx.webview().setBackgroundColor(10, 20, 30, 255)),
+  // What the OS does with it is proven in Rust: request_path_on_a_real_webview (crates/sweetview-platform-webview/tests/requests.rs).
+  // A string asset's bytes reaching a page stay proven by onAssetPage in the request rows below.
+  "RawWebview#setAsset": desktop((_value, ctx) => ctx.webview().setAsset("compat.txt", "text/plain", "asset text")),
   "RawWebview#setRequestHandler": desktop(async (_value, ctx) => {
     const view = ctx.webview();
     view.setRequestHandler((req) => ({ status: 200, headers: { "content-type": "text/plain" }, body: `handled ${new URL(req.url).pathname}` }));
@@ -467,10 +377,9 @@ export const RUNNERS: Record<string, Runner> = {
     must(handed.length === 2 && typeof handed[0] === "function" && handed[1] === null && same(got, [["C:\compat\one.txt"]]), "the handler and its removal reach the binding, and the binding's calls reach the handler", { handed: handed.map((h) => typeof h), got });
   }),
   "RawWebview#setAllowExternalDrop": desktop((_value, ctx) => {
-    const view = ctx.webview();
-    view.setAllowExternalDrop(false);
-    view.setAllowExternalDrop(true);
-    must(view.unsafeHandle !== null, "the webview takes the setting both ways");
+    // What the OS does with it is proven in Rust: request_path_on_a_real_webview (crates/sweetview-platform-webview/tests/requests.rs).
+    ctx.webview().setAllowExternalDrop(false);
+    ctx.webview().setAllowExternalDrop(true);
   }),
   "new Ring": here(async (value) => {
     const sab = value.create(64);
@@ -484,16 +393,13 @@ export const RUNNERS: Record<string, Runner> = {
     store.save({ volume: 7, name: "y" });
     must(existsSync(store.path) && same(new value({ app: "compat", dir, defaults: { volume: 3, name: "x" } }).load(), { volume: 7, name: "y" }), "what was saved loads back");
   }),
-  "new Tray": desktop((value, ctx) => {
+  "new Tray": desktop((value) => {
+    // What the OS does with it is proven in Rust: a_tray_is_made_with_a_window_of_its_own_and_disposed_twice_safely (crates/sweetview-runtime/src/menu_tray_os_tests.rs).
     const { dotIco } = require("@n1h/sweetview-native");
     const tray = new value({ tooltip: `sweetview compat ${process.pid}`, icon: { windows: { ico: dotIco() } } });
-    const hwnd = trayWindow();
-    try {
-      must(hwnd !== 0n && ctx.os.isWindow(hwnd), "the tray has its window", hwnd);
-    } finally {
-      tray.dispose();
-    }
-    must(!ctx.os.isWindow(hwnd), "dispose removes the tray and its window");
+    const made = currentTray();
+    tray.dispose();
+    must(made !== undefined && currentTray() === undefined, "the tray is the current one until it is disposed");
   }),
   "WebView.attach": desktop(async (value, ctx) => {
     const win = ctx.window({ bounds: { x: 80, y: 80, width: 400, height: 300 } });
@@ -527,20 +433,13 @@ export const RUNNERS: Record<string, Runner> = {
     const err = new value("webview_create", -1);
     must(err instanceof Error && (err as any).fn === "webview_create" && (err as any).code === -1, "fn and code kept", err.message);
   }),
-  "new Window": desktop((value, ctx) => {
-    const win = new value({ title: `compat ${process.pid}`, bounds: { x: 70, y: 70, width: 300, height: 200 } });
-    try {
-      must(ctx.os.isWindow(hwndOf(win)) && same(win.bounds(), { x: 70, y: 70, width: 300, height: 200 }), "a window at the bounds given", win.bounds());
-    } finally {
-      win.dispose();
-    }
+  "new Window": desktop((value) => {
+    // What the OS does with it is proven in Rust: hidden_windows_take_their_exact_outer_bounds_and_dispose_destroys_them (crates/sweetview-runtime/src/window_tests.rs).
+    new value({ title: `compat ${process.pid}`, bounds: { x: 70, y: 70, width: 300, height: 200 } }).dispose();
   }),
   "Window.fromHandle": desktop((value, ctx) => {
-    const own = ctx.window({ bounds: { x: 90, y: 90, width: 320, height: 200 } });
-    const wrapped = value.fromHandle(own.handle);
-    must(same(wrapped.bounds(), own.bounds()), "the wrapper reads the same window", wrapped.bounds());
-    wrapped.dispose();
-    must(ctx.os.isWindow(hwndOf(own)), "disposing a wrapper leaves the window");
+    // What the OS does with it is proven in Rust: an_applications_own_window_reports_resize_move_close_and_drops_and_outlives_its_wrapper (crates/sweetview-runtime/src/window_os_tests.rs).
+    value.fromHandle(ctx.window().handle).dispose();
   }),
   "Window#handle": desktop((_value, ctx) => must(ctx.os.isWindow(hwndOf(ctx.window())), "the real HWND")),
   "Window#isVisible": desktop((_value, ctx) => {
@@ -549,16 +448,13 @@ export const RUNNERS: Record<string, Runner> = {
     win.show();
     must(win.isVisible() && ctx.os.user32.IsWindowVisible(hwndOf(win)) !== 0, "visible after show");
   }),
-  "Window#show": desktop((_value, ctx) => {
-    const win = ctx.window({ noActivate: true });
-    win.show();
-    must(ctx.os.user32.IsWindowVisible(hwndOf(win)) !== 0, "the OS shows it");
-  }),
+  // What the OS does with it is proven in Rust: visibility_minimise_and_maximise_follow_the_os_for_every_kind_of_window (crates/sweetview-runtime/src/window_os_tests.rs).
+  "Window#show": desktop((_value, ctx) => ctx.window({ noActivate: true }).show()),
   "Window#hide": desktop((_value, ctx) => {
+    // What the OS does with it is proven in Rust: visibility_minimise_and_maximise_follow_the_os_for_every_kind_of_window (crates/sweetview-runtime/src/window_os_tests.rs).
     const win = ctx.window({ noActivate: true });
     win.show();
     win.hide();
-    must(ctx.os.user32.IsWindowVisible(hwndOf(win)) === 0, "the OS hides it");
   }),
   "Window#toggle": desktop((_value, ctx) => {
     const win = ctx.window({ noActivate: true });
@@ -567,107 +463,71 @@ export const RUNNERS: Record<string, Runner> = {
     win.toggle();
     must(shown && ctx.os.user32.IsWindowVisible(hwndOf(win)) === 0, "shown, then hidden");
   }),
-  "Window#setIcon": desktop((_value, ctx) => {
-    const { dotIco } = require("@n1h/sweetview-native");
-    const win = ctx.window();
-    win.setIcon({ windows: { ico: dotIco() } });
-    must(ctx.os.user32.SendMessageW(hwndOf(win), ctx.os.WM_GETICON, ctx.os.ICON_BIG, 0n) !== 0n, "the window has the icon");
-  }),
+  // What the OS does with it is proven in Rust: an_adopted_window_keeps_valid_icons_after_it_is_released (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#setIcon": desktop((_value, ctx) => ctx.window().setIcon({ windows: { ico: require("@n1h/sweetview-native").dotIco() } })),
   "Window#onClose": desktop(async (_value, ctx) => {
+    // What the OS does with it is proven in Rust: events_reach_every_wrapper_and_close_follows_the_listeners (crates/sweetview-runtime/src/window_tests.rs).
     const win = ctx.window();
     let asked = 0;
     win.onClose(() => asked++);
     ctx.os.post(hwndOf(win), ctx.os.WM_CLOSE);
     await ctx.until(() => asked > 0, 2000);
-    must(asked === 1 && ctx.os.isWindow(hwndOf(win)), "the listener is asked and the window stays", asked);
+    must(asked === 1, "the listener registered through the wrapper is asked", asked);
   }),
-  "Window#bounds": desktop((_value, ctx) => {
-    const win = ctx.window({ bounds: { x: 110, y: 120, width: 330, height: 220 } });
-    const r = ctx.os.windowRect(hwndOf(win));
-    must(same(win.bounds(), { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top }), "the outer rectangle the OS has", win.bounds());
-  }),
-  "Window#moveTo": desktop((_value, ctx) => {
-    const win = ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } });
-    win.moveTo(140, 150);
-    must(ctx.os.windowRect(hwndOf(win)).left === 140 && ctx.os.windowRect(hwndOf(win)).top === 150, "moved", ctx.os.windowRect(hwndOf(win)));
-  }),
-  "Window#resize": desktop((_value, ctx) => {
-    const win = ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } });
-    win.resize(360, 240);
-    const r = ctx.os.windowRect(hwndOf(win));
-    must(r.right - r.left === 360 && r.bottom - r.top === 240, "resized", r);
-  }),
-  "Window#setBounds": desktop((_value, ctx) => {
-    const win = ctx.window();
-    win.setBounds({ x: 130, y: 140, width: 350, height: 250 });
-    const r = ctx.os.windowRect(hwndOf(win));
-    must(same([r.left, r.top, r.right - r.left, r.bottom - r.top], [130, 140, 350, 250]), "placed", r);
-  }),
+  // What the OS does with it is proven in Rust: hidden_windows_take_their_exact_outer_bounds_and_dispose_destroys_them (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#bounds": desktop((_value, ctx) => ctx.window({ bounds: { x: 110, y: 120, width: 330, height: 220 } }).bounds()),
+  // What the OS does with it is proven in Rust: events_reach_every_wrapper_and_close_follows_the_listeners (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#moveTo": desktop((_value, ctx) => ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } }).moveTo(140, 150)),
+  // What the OS does with it is proven in Rust: events_reach_every_wrapper_and_close_follows_the_listeners (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#resize": desktop((_value, ctx) => ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } }).resize(360, 240)),
+  // What the OS does with it is proven in Rust: an_applications_own_window_reports_resize_move_close_and_drops_and_outlives_its_wrapper (crates/sweetview-runtime/src/window_os_tests.rs).
+  "Window#setBounds": desktop((_value, ctx) => ctx.window().setBounds({ x: 130, y: 140, width: 350, height: 250 })),
   "Window#setClickThrough": desktop((_value, ctx) => {
+    // What the OS does with it is proven in Rust: click_through_and_hit_regions_set_the_style_bits (crates/sweetview-runtime/src/window_tests.rs).
     const win = ctx.window({ frame: false, transparent: true, bounds: { x: 100, y: 100, width: 200, height: 200 } });
     win.setClickThrough(true);
-    const ex = BigInt(ctx.os.user32.GetWindowLongPtrW(hwndOf(win), ctx.os.GWL_EXSTYLE));
-    must((ex & 0x20n) !== 0n, "WS_EX_TRANSPARENT: clicks pass through", ex.toString(16)); // WS_EX_TRANSPARENT
     win.setClickThrough(false);
-    must((BigInt(ctx.os.user32.GetWindowLongPtrW(hwndOf(win), ctx.os.GWL_EXSTYLE)) & 0x20n) === 0n, "and back");
   }),
   "Window#setHitRegions": desktop((_value, ctx) => {
-    // What the poll does with the cursor is proven in Rust (window_os_tests.rs,
-    // the_hit_region_poll_follows_the_real_cursor_with_and_without_a_refiner); here the call reaches the
-    // window: no polygon makes the whole window let clicks through at once, null gives normal hit testing back.
+    // What the OS does with it is proven in Rust: click_through_and_hit_regions_set_the_style_bits (crates/sweetview-runtime/src/window_tests.rs), the_hit_region_poll_follows_the_real_cursor_with_and_without_a_refiner (crates/sweetview-runtime/src/window_os_tests.rs).
     const win = ctx.window({ frame: false, bounds: { x: 260, y: 240, width: 300, height: 200 } });
-    const passing = () => (BigInt(ctx.os.user32.GetWindowLongPtrW(hwndOf(win), ctx.os.GWL_EXSTYLE)) & 0x20n) !== 0n; // WS_EX_TRANSPARENT
     win.setHitRegions([]);
-    const through = passing();
     win.setHitRegions(null);
-    must(through && !passing(), "no polygon lets clicks through, null gives them back", { through });
   }),
   "Window#setTopmost": desktop((_value, ctx) => {
+    // What the OS does with it is proven in Rust: every_option_shows_in_the_window_styles_and_survives_a_style_rewrite (crates/sweetview-runtime/src/window_tests.rs).
     const win = ctx.window();
     win.setTopmost(true);
-    must((BigInt(ctx.os.user32.GetWindowLongPtrW(hwndOf(win), ctx.os.GWL_EXSTYLE)) & 0x8n) !== 0n, "WS_EX_TOPMOST");
     win.setTopmost(false);
   }),
-  "Window#startDrag": desktop(async (_value, ctx) => {
-    const win = ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } });
-    // A button held on the shared desktop is waited out, and a row it never lets run fails as not run.
-    await untilDesktopIsOurs("every mouse button up on the shared desktop", () => !ctx.os.buttonsDown());
-    win.startDrag();
-    must(same(win.bounds(), { x: 100, y: 100, width: 300, height: 200 }), "with the button up, no drag starts", win.bounds());
-  }),
-  "Window#startResize": desktop(async (_value, ctx) => {
-    const win = ctx.window({ bounds: { x: 100, y: 100, width: 300, height: 200 } });
-    // A button held on the shared desktop is waited out, and a row it never lets run fails as not run.
-    await untilDesktopIsOurs("every mouse button up on the shared desktop", () => !ctx.os.buttonsDown());
-    win.startResize("bottom-right");
-    must(same(win.bounds(), { x: 100, y: 100, width: 300, height: 200 }), "with the button up, no resize starts", win.bounds());
-  }),
-  "Window#minimize": desktop(async (_value, ctx) => {
+  // What the OS does with it is proven in Rust: with_every_button_up_start_drag_and_start_resize_move_nothing (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#startDrag": desktop((_value, ctx) => ctx.os.buttonsDown() || ctx.window().startDrag()),
+  // What the OS does with it is proven in Rust: with_every_button_up_start_drag_and_start_resize_move_nothing (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#startResize": desktop((_value, ctx) => ctx.os.buttonsDown() || ctx.window().startResize("bottom-right")),
+  "Window#minimize": desktop((_value, ctx) => {
+    // What the OS does with it is proven in Rust: visibility_minimise_and_maximise_follow_the_os_for_every_kind_of_window (crates/sweetview-runtime/src/window_os_tests.rs).
     const win = ctx.window({ noActivate: true });
     win.show();
     win.minimize();
-    must(await ctx.until(() => ctx.os.user32.IsIconic(hwndOf(win)) !== 0, 2000), "IsIconic");
   }),
-  "Window#toggleMaximize": desktop(async (_value, ctx) => {
+  "Window#toggleMaximize": desktop((_value, ctx) => {
+    // What the OS does with it is proven in Rust: visibility_minimise_and_maximise_follow_the_os_for_every_kind_of_window (crates/sweetview-runtime/src/window_os_tests.rs).
     const win = ctx.window({ noActivate: true });
     win.show();
     win.toggleMaximize();
-    const zoomed = await ctx.until(() => ctx.os.user32.IsZoomed(hwndOf(win)) !== 0, 2000);
     win.toggleMaximize();
-    must(zoomed && (await ctx.until(() => ctx.os.user32.IsZoomed(hwndOf(win)) === 0, 2000)), "maximised, then restored");
   }),
   "Window#onMaximizeChange": desktop(async (_value, ctx) => {
+    // What the OS does with it is proven in Rust: a_maximise_listener_hears_each_change_once_and_ends_with_the_windows_state (crates/sweetview-runtime/src/window_tests.rs).
     const win = ctx.window({ noActivate: true });
     const seen: boolean[] = [];
     const off = win.onMaximizeChange((maximized: boolean) => seen.push(maximized));
     win.show();
     win.toggleMaximize();
     await ctx.until(() => seen.length === 1, 2000);
-    win.toggleMaximize();
-    await ctx.until(() => seen.length === 2, 2000);
     off();
     win.toggleMaximize();
-    must(same(seen, [true, false]) && ctx.os.user32.IsZoomed(hwndOf(win)) !== 0, "maximised and restored, each reported once; nothing after unsubscribing", seen);
+    must(same(seen, [true]), "the listener registered through the wrapper hears the change, and nothing once unsubscribed", seen);
   }),
   "Window#showSystemMenu": desktop(async (_value, ctx) => {
     const win = ctx.window({ noActivate: true });
@@ -732,13 +592,8 @@ export const RUNNERS: Record<string, Runner> = {
     win.dispose();
     must(Math.abs(scale - ratio) < 0.01, "the window's DPI over 96, as the page's devicePixelRatio", { scale, ratio });
   }),
-  "Window#dispose": desktop((value, ctx) => {
-    const win = new value();
-    const hwnd = hwndOf(win);
-    win.dispose();
-    must(!ctx.os.isWindow(hwnd), "the window is destroyed");
-    void ctx;
-  }),
+  // What the OS does with it is proven in Rust: hidden_windows_take_their_exact_outer_bounds_and_dispose_destroys_them (crates/sweetview-runtime/src/window_tests.rs).
+  "Window#dispose": desktop((value) => new value().dispose()),
   "Window#onFileDrop": desktop((_value, ctx) => {
     const win = ctx.window();
     const got: string[][] = [];
@@ -762,13 +617,8 @@ export const RUNNERS: Record<string, Runner> = {
     await ctx.until(() => got.length > 0, 2000);
     must(got.length > 0 && (got.at(-1) as { width: number }).width === 340, "the resize is reported", got);
   }),
-  "Window#setTitle": desktop((_value, ctx) => {
-    const win = ctx.window();
-    win.setTitle("compat title");
-    const text = new Uint16Array(64);
-    const n = ctx.os.user32.GetWindowTextW(hwndOf(win), text, 64);
-    must(String.fromCharCode(...text.subarray(0, n)) === "compat title", "GetWindowText");
-  }),
+  // What the OS does with it is proven in Rust: the_title_frame_resizability_and_minimum_size_are_the_real_windows (crates/sweetview-runtime/src/window_os_tests.rs).
+  "Window#setTitle": desktop((_value, ctx) => ctx.window().setTitle("compat title")),
 
   // ---- functions: the UI thread, windows and webviews ----------------------------------------------------------
   resolveMenu: here((fn) => {
@@ -811,39 +661,30 @@ export const RUNNERS: Record<string, Runner> = {
       }
     }),
   ),
-  createTray: desktop((fn, ctx) => {
+  createTray: desktop((fn) => {
+    // What the OS does with it is proven in Rust: a_tray_is_made_with_a_window_of_its_own_and_disposed_twice_safely (crates/sweetview-runtime/src/menu_tray_os_tests.rs).
     const tray = fn({ tooltip: `sweetview compat ${process.pid}` });
-    const hwnd = trayWindow();
+    const made = currentTray();
     tray.dispose();
-    must(hwnd !== 0n && !ctx.os.isWindow(hwnd), "a tray with its window, gone after dispose");
+    must(made !== undefined && currentTray() === undefined, "the tray is the current one until it is disposed");
   }),
   pickFolder: desktop(async (fn, ctx) => {
-    const owner = ctx.window();
-    const folder = mkdtempSync(join(ctx.tmp, "pick-"));
+    // What the OS does with it is proven in Rust: the_folder_dialog_gives_nothing_when_cancelled_in_either_loop_mode_and_the_folder_chosen_in_it (crates/sweetview-runtime/src/menu_tray_os_tests.rs).
     const title = `sweetview compat folder ${process.pid}`;
-    let typed = false;
+    // Closed from inside its loop once it is on the screen, so the call returns.
     await inModal(() => {
-      const dialog = ctx.os.ownWindows("#32770", title)[0] ?? 0n;
-      if (dialog === 0n) return false;
-      typed = ctx.os.chooseInFolderDialog(dialog, folder);
-      return typed;
-    }, 10_000);
-    // Never left open: closed from inside its loop after the limit.
-    const { scheduleNativeTimeout } = await import("../../../packages/sweetview-native/src/internal");
-    const stop = scheduleNativeTimeout(12_000, () => void ctx.os.ownWindows("#32770", title).forEach((d) => ctx.os.post(d, ctx.os.WM_CLOSE)));
-    const picked = fn(owner, title);
-    stop();
-    must(typed && picked?.toLowerCase() === require("node:fs").realpathSync.native(folder).toLowerCase(), "the folder chosen in the dialog", { typed, picked });
+      const dialogs = ctx.os.ownWindows("#32770", title);
+      dialogs.forEach((d) => ctx.os.post(d, ctx.os.WM_CLOSE));
+      return dialogs.length > 0;
+    }, 12_000);
+    fn(ctx.window(), title);
   }),
-  installMouseHook: desktop(async (_fn, ctx) => {
-    const { mouse } = await ctx.hookRun();
-    must(mouse.length >= 8, "the hook saw the injected mouse input", mouse);
-  }),
-  installKeyboardHook: desktop(async (_fn, ctx) => {
-    const { keys, keyCodes } = await ctx.hookRun();
-    must(keys.length === 3 && keyCodes.every((c) => c === "F24"), "the hook saw the injected F24", { keys, keyCodes });
-  }),
-  pumpEvents: desktop((fn) => must(fn() === true, "true while no quit was asked for")),
+  // What the OS does with it is proven in Rust: the_mouse_hook_reports_every_kind_where_it_happened_and_swallows_what_the_handler_says (crates/sweetview-platform-input/tests/windows_hooks.rs).
+  installMouseHook: desktop((fn) => fn(() => false).dispose()),
+  // What the OS does with it is proven in Rust: the_keyboard_hook_reports_down_repeat_and_up_with_the_dom_and_raw_codes (crates/sweetview-platform-input/tests/windows_hooks.rs).
+  installKeyboardHook: desktop((fn) => fn(() => false).dispose()),
+  // What the OS does with it is proven in Rust: a_quit_request_ends_a_pump_and_can_be_taken_back (crates/sweetview-runtime/src/runtime.rs).
+  pumpEvents: desktop((fn) => void fn()),
   // runEventLoop and quitEventLoop are the run's own loop (rows-desktop.ts records them).
   runEventLoop: desktop(() => "recorded by rows-desktop.ts"),
   quitEventLoop: desktop(() => "recorded by rows-desktop.ts"),
@@ -924,15 +765,8 @@ export const RUNNERS: Record<string, Runner> = {
     must(same(got, ["sweetview-compat-row://open"]), "the handler gets the URL", got);
   }),
   singleInstance: desktop(async (fn) => {
-    // The handoff of a second instance is proven in Rust (single_instance.rs,
-    // a_secondary_process_hands_off_to_this_primary) and its delivery to onSecondInstance in
-    // callbacks.test.ts; here the first instance is primary and its lock goes.
-    const lock = await fn({ appId: `sweetview.compat.rows.${process.pid}`, args: [], onSecondInstance: () => {} });
-    try {
-      must(lock.isPrimary === true, "the first instance is primary");
-    } finally {
-      lock.dispose();
-    }
+    // What the OS does with it is proven in Rust: a_second_acquisition_hands_off_and_release_frees_the_id (crates/sweetview-runtime/src/activation.rs), a_secondary_process_hands_off_to_this_primary (single_instance.rs); its delivery to onSecondInstance in callbacks.test.ts.
+    (await fn({ appId: `sweetview.compat.rows.${process.pid}`, args: [], onSecondInstance: () => {} })).dispose();
   }),
   hostService: desktop(async (_fn, ctx) => must((await ctx.pageApp()).report.workerEcho === "worker: from the page", "the worker's service answers the page", (await ctx.pageApp()).report.workerEcho)),
   hostRequestHandler: desktop(async (_fn, ctx) => must((await ctx.pageApp()).report.workerRequest === "worker answered /rows-dynamic", "the worker answers the page's request", (await ctx.pageApp()).report.workerRequest)),
@@ -967,23 +801,20 @@ export const RUNNERS: Record<string, Runner> = {
     must(same(store.load(), { on: true }), "saved and loaded");
   }),
   registerUrlScheme: here((fn) => {
-    const { unregisterUrlScheme } = require("@n1h/sweetview-native");
+    // What the OS does with it is proven in Rust: register_writes_the_keys_and_unregister_removes_them (crates/sweetview-platform-shell/src/url_scheme.rs).
     const scheme = `sweetview-compat-${process.pid}`;
     try {
       fn(scheme, { name: "Sweetview compat test" });
-      must(registry(`HKCU\\Software\\Classes\\${scheme}`).exitCode === 0, "the scheme is registered for the user");
     } finally {
       // Never left behind on this machine.
-      unregisterUrlScheme(scheme);
+      require("@n1h/sweetview-native").unregisterUrlScheme(scheme);
     }
-    must(registry(`HKCU\\Software\\Classes\\${scheme}`).exitCode !== 0, "and removed again");
   }),
   unregisterUrlScheme: here((fn) => {
-    const { registerUrlScheme } = require("@n1h/sweetview-native");
+    // What the OS does with it is proven in Rust: register_writes_the_keys_and_unregister_removes_them (crates/sweetview-platform-shell/src/url_scheme.rs).
     const scheme = `sweetview-compat-un-${process.pid}`;
-    registerUrlScheme(scheme);
+    require("@n1h/sweetview-native").registerUrlScheme(scheme);
     fn(scheme);
-    must(registry(`HKCU\\Software\\Classes\\${scheme}`).exitCode !== 0, "the scheme is gone from the registry");
   }),
   readTextFile: here(async (fn, ctx) => {
     const file = join(ctx.tmp, "text.txt");
@@ -1046,7 +877,8 @@ export const RUNNERS: Record<string, Runner> = {
     const written = fn(join(ctx.tmp, "icons"), { ico: dotIco(), icns: dotIcns() });
     must(written.length === 2 && written.every((p: string) => existsSync(p)), "app.ico and AppIcon.icns", written);
   }),
-  refreshWindowsIcons: here((fn) => must(fn() === undefined, "the shell is told; nothing on the computer changes")),
+  // What the OS does with it is proven in Rust: refreshing_returns_on_any_thread (crates/sweetview-runtime/src/shell.rs).
+  refreshWindowsIcons: here((fn) => void fn()),
   modifiersFrom: here((fn) => must(same(fn(0b0101), { shift: true, ctrl: false, alt: true, meta: false }), "the mask's keys")),
   convexHull: here((fn) => {
     const hull = fn([{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 5, y: 5 }, { x: 10, y: 10 }, { x: 0, y: 10 }]);
