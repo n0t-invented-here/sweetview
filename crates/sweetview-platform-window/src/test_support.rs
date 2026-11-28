@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, DeleteObject, GetDC, GetPixel, InvalidateRect, ReleaseDC, CLR_INVALID};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -599,6 +599,16 @@ pub fn uses_dark_title_bar(window: isize) -> Option<bool> {
   // SAFETY: `value` is an i32 owned by this frame for the call, and the size passed is its size.
   let read = unsafe { DwmGetWindowAttribute(hwnd_of(window), DWMWA_USE_IMMERSIVE_DARK_MODE, address, size_of::<i32>() as u32) };
   read.ok().map(|()| value != 0)
+}
+
+/// The window's visible frame on the screen, as the compositor draws it (`DWMWA_EXTENDED_FRAME_BOUNDS`):
+/// its rectangle less the invisible resize borders that carry its shadow, as (left, top, right, bottom).
+pub fn visible_frame(window: isize) -> Option<(i32, i32, i32, i32)> {
+  let mut rect = RECT::default();
+  let address = (&raw mut rect).cast::<c_void>();
+  // SAFETY: `rect` is a RECT owned by this frame for the call, and the size passed is its size.
+  let read = unsafe { DwmGetWindowAttribute(hwnd_of(window), DWMWA_EXTENDED_FRAME_BOUNDS, address, size_of::<RECT>() as u32) };
+  read.ok().map(|()| (rect.left, rect.top, rect.right, rect.bottom))
 }
 
 /// The colour the screen shows at a point, as `0xRRGGBB`; `None` for a point no screen shows
