@@ -416,7 +416,7 @@ fn a_menu_opens_at_the_cursor_or_a_point_below_it_or_above_it() {
     };
     let (above, below) = (at_cursor(PopupCorner::BottomLeft), at_cursor(PopupCorner::TopLeft));
     os::set_cursor(saved.0, saved.1);
-    let refused = || panic!("refused to judge: the cursor was moved on the shared desktop while the menu opened; run again");
+    let refused = || panic!("not run: the cursor was moved on the shared desktop while the menu opened; run again");
     let (above, below) = (above.unwrap_or_else(refused), below.unwrap_or_else(refused));
     assert_eq!((above.0, above.3), point, "its bottom-left corner at the cursor");
     assert!(above.1 < point.1);
@@ -491,7 +491,7 @@ fn letting_go_of_the_right_button_over_an_item_chooses_it() {
       os::send_right_button(false);
     }
     os::set_cursor(saved.0, saved.1);
-    let chosen = result.unwrap_or_else(|| panic!("refused to judge: the shared desktop's mouse was never free for the right-button choice; run again"));
+    let chosen = result.unwrap_or_else(|| panic!("not run: the shared desktop's mouse was never free for the right-button choice; run again"));
     assert_eq!(chosen, Some(2), "with TPM_RIGHTBUTTON the release over an item chooses it");
   });
 }
@@ -811,7 +811,7 @@ fn shell_icon(runtime: &Runtime, tooltip: &str, want_found: bool) -> Shell {
       break;
     }
   }
-  last.unwrap_or_else(|| panic!("refused to judge: the shell's reading of the notification icon: {why}, after {refusals} attempts; run again"))
+  last.unwrap_or_else(|| panic!("not run: the shell's reading of the notification icon: {why}, after {refusals} attempts; run again"))
 }
 
 /// "a tray with no icon shows the stock icon", "setIcon and setTooltip reach the shell", and

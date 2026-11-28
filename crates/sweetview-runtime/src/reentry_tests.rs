@@ -171,7 +171,7 @@ fn a_hit_region_refiner_replaces_itself_or_disposes_its_window_from_inside_its_o
       if !os::buttons_down() {
         break;
       }
-      assert!(attempt < 4, "refused to judge: a mouse button is held on the shared desktop, which freezes the poll; run again");
+      assert!(attempt < 4, "not run: a mouse button is held on the shared desktop, which freezes the poll; run again");
       pump_until(&runtime, 250, || false);
     }
     let make = |what: &str| {

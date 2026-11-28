@@ -79,7 +79,7 @@ fn until_desktop_is_ours(runtime: &Runtime, what: &str, ready: impl Fn() -> bool
       between();
     }
   }
-  panic!("refused to judge: {what}, after 5 attempts (the desktop is shared with other sessions); run again");
+  panic!("not run: {what}, after 5 attempts (the desktop is shared with other sessions); run again");
 }
 
 /// Puts the cursor back, and lets go of the left button if the test left it down, when dropped.
@@ -318,7 +318,7 @@ fn a_windows_background_colour_is_what_the_screen_shows_where_nothing_has_painte
       pump_until(runtime.as_ref(), 5000, || os::screen_pixel(at.0, at.1) == Some(want));
       let seen = os::screen_pixel(at.0, at.1);
       if seen != Some(want) && os::window_at(at.0, at.1) != window.handle() {
-        panic!("refused to judge: another window ({:#x}) covers the test's window at {at:?}; run again", os::window_at(at.0, at.1));
+        panic!("not run: another window ({:#x}) covers the test's window at {at:?}; run again", os::window_at(at.0, at.1));
       }
       seen
     };
@@ -864,7 +864,7 @@ fn start_drag_hands_the_window_to_the_os_move_loop_until_the_button_is_released(
     let during = drag_by_the_move_loop(&runtime, handle, grip, &input, || window.start_drag());
     let moved = Rect::new(bounds.x + 60, bounds.y + 45, 300, 200);
     if during != Some(moved) && !the_os_runs_a_move_loop_here(&runtime, &input) {
-      panic!("refused to judge: the session's OS ran no move loop for the control window either; run again");
+      panic!("not run: the session's OS ran no move loop for the control window either; run again");
     }
     assert_eq!(during, Some(moved), "the window followed the cursor inside the move loop");
     assert_eq!(window.bounds(), moved);
@@ -908,7 +908,7 @@ fn a_maximised_frameless_window_dragged_by_start_drag_stays_maximised_and_its_ne
     let during = drag_by_the_move_loop(&runtime, handle, grip, &input, || window.start_drag());
     let moved = Rect { x: maximised.x + 60, y: maximised.y + 45, ..maximised };
     if during != Some(moved) && !the_os_runs_a_move_loop_here(&runtime, &input) {
-      panic!("refused to judge: the session's OS ran no move loop for the control window either; run again");
+      panic!("not run: the session's OS ran no move loop for the control window either; run again");
     }
     assert_eq!(during, Some(moved), "the window followed the cursor inside the move loop");
     assert_eq!(window.bounds(), moved);
@@ -961,7 +961,7 @@ fn a_tab_frame_with_no_tab_paints_its_strip_and_page_in_the_appearances_colours(
       });
       let (ours, seen) = last.get();
       if !ours {
-        panic!("refused to judge: another window covers the frame on the shared desktop; run again");
+        panic!("not run: another window covers the frame on the shared desktop; run again");
       }
       assert_eq!(seen, want, "{appearance:?}: the strip and the page in their own colours, read where the frame is the window");
       frame.dispose();
@@ -1135,7 +1135,7 @@ fn a_topmost_overlay_as_the_first_window_of_a_process_started_hidden_is_shown_ab
     }
   }
   if let Some(why) = last.get("skipped") {
-    panic!("refused to judge: {why}; run again on a session with a visible taskbar");
+    panic!("not run: {why}; run again on a session with a visible taskbar");
   }
   assert_eq!(last["before"], 0, "no window of the process before the first Sweetview window: {last}");
   assert!(last["withIt"].as_u64().unwrap_or(0) > 1, "with it comes the loop's own hidden window: {last}");

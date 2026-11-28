@@ -379,7 +379,7 @@ fn a_busy_interval_leaves_the_applications_own_window_its_input_and_paint_in_bot
       let (input, paint) = (state.input.borrow(), state.paint.borrow());
       eprintln!("{mode:?}: {} ticks; input waited {input:?}; paint waited {paint:?}", state.ticks.get());
       if let Some(why) = state.not_run.borrow().as_ref() {
-        panic!("{mode:?}: refused to judge: {why}; run again");
+        panic!("not run: {mode:?}: {why}; run again");
       }
       assert!(state.ticks.get() >= 20, "{mode:?}: the interval ran ({} ticks)", state.ticks.get());
       assert_eq!((input.len(), paint.len()), (ROUNDS / 2, ROUNDS / 2), "{mode:?}: every click and every repaint arrived");

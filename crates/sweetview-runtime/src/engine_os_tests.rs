@@ -5,7 +5,7 @@
 //! `webview.test.ts` and `request-handler.test.ts`; each test names what it proves.
 //!
 //! The tests that read the screen or press keys share the desktop with other programs: they
-//! refuse to judge (panic with "refused to judge: ...; run again") when the desktop is not
+//! refuse to judge (panic with "not run: ...; run again") when the desktop is not
 //! theirs, and are run again, never loosened.
 
 use std::cell::{Cell, RefCell};
@@ -97,7 +97,7 @@ fn watchdog(limit: Duration, what: &'static str) -> Watchdog {
 }
 
 fn refuse_to_judge(reason: &str) -> ! {
-  panic!("refused to judge: {reason}; run again");
+  panic!("not run: {reason}; run again");
 }
 
 /// A webview in a window of its own, shown at `width` x `height` (no hint).
