@@ -1253,3 +1253,60 @@ fn a_window_destroyed_while_the_drop_script_is_awaited_gets_no_engine() {
     assert!(made.is_err(), "no engine for a window that went during its setup");
   });
 }
+
+/// S3 of D49's first review: a webview's widget paints its start colour until WebView2 has drawn,
+/// follows its tab frame's page colour when the frame follows the system's theme, and keeps a
+/// colour the application set. Read from the widget's own erase, not the screen.
+#[test]
+fn a_webviews_widget_paints_its_start_colour_and_follows_its_frames_theme() {
+  on_ui_thread(|runtime| {
+    let _finish = Finish(&runtime);
+    let window = Window::create(WindowInit { title: "rt s3".into(), frame: true, resizable: true, no_activate: true, appearance: crate::window::Appearance::Dark, ..Default::default() }).expect("window");
+    let handle = window.handle();
+    let engine = Engine::create(false, Host::Fill(handle), crate::window::background_of(handle)).expect("webview");
+    let erased = |engine: &Engine| {
+      let widget = engine.inner.with_live(|live| live.webview.widget_value()).expect("live");
+      BorrowedWindow::with_handle_value(widget, |w| sweetview_platform_window::test_support::erased_colour(w)).flatten()
+    };
+    assert_eq!(erased(&engine), Some((0x15, 0x16, 0x1a)), "the dark page colour it started with");
+    follow_window_colour(handle, (0xf9, 0xf9, 0xfb));
+    assert_eq!(erased(&engine), Some((0xf9, 0xf9, 0xfb)), "the window's new colour");
+    assert_eq!(engine.set_background_color(0x30, 0x40, 0x50, 0xff), ErrorCode::Ok);
+    follow_window_colour(handle, (0x15, 0x16, 0x1a));
+    assert_eq!(erased(&engine), Some((0x30, 0x40, 0x50)), "the application's colour stays");
+    engine.destroy();
+    window.dispose();
+  });
+}
+
+/// T4 of D49's second review: inside a webview's callback (where `process.exit()` can end the
+/// process before any deferred drop runs) a standalone webview's own window leaves the screen at
+/// once, and the release of the windows leaves a window alive whose webview's drop still waits.
+#[test]
+fn inside_a_callback_a_webview_going_hides_its_own_window_and_keeps_the_window_it_fills() {
+  on_ui_thread(|runtime| {
+    let _finish = Finish(&runtime);
+    let own = Engine::create(false, Host::Own, None).expect("a standalone webview");
+    own.show_own_window();
+    let own_window = own.inner.with_live(|live| match &live.window {
+      HostWindow::Own { window, .. } => window_value_of(window),
+      _ => panic!("its own window"),
+    }).expect("live");
+    let window = Window::create(WindowInit { title: "rt t4".into(), frame: true, resizable: true, no_activate: true, ..Default::default() }).expect("window");
+    let handle = window.handle();
+    let filled = Engine::create(false, Host::Fill(handle), crate::window::background_of(handle)).expect("webview");
+    let exists = |value: isize| BorrowedWindow::with_handle_value(value, |_| ()).is_some();
+    let visible = |value: isize| BorrowedWindow::with_handle_value(value, |w| sweetview_platform_window::is_visible(w)).unwrap_or(false);
+    {
+      let _in_a_callback = CallbackScope::enter();
+      own.destroy();
+      assert!(!visible(own_window), "the standalone webview's window is off the screen at once");
+      filled.destroy();
+      window.dispose();
+      crate::window::destroy_all();
+      assert!(exists(handle), "the window its webview's drop waits on is still a window");
+    }
+    settle(&runtime, Duration::from_millis(300));
+    assert!(!exists(handle), "and goes once the callback has returned");
+  });
+}

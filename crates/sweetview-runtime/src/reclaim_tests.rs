@@ -26,7 +26,6 @@ use crate::window::{Window, WindowInit};
 use crate::Rect;
 
 const ROUNDS: usize = 20;
-const WM_CLOSE: u32 = 0x0010;
 const PAGE: &str = "<!doctype html><body>a page<script>report('ready')</script></body>";
 
 /// The ways an application closes a window with a page in it.
@@ -138,7 +137,7 @@ fn round(runtime: &Runtime, close: Close) {
       load(runtime, &engine);
       match close {
         Close::RequestWithNoListener => {
-          assert!(os::post(handle, WM_CLOSE, 0, 0), "the close request was posted");
+          assert!(os::post(handle, os::Message::Close), "the close request was posted");
           assert!(pump_until(runtime, Duration::from_secs(5), || BorrowedWindow::with_handle_value(handle, |_| ()).is_none()), "a close request with no listener destroys the window");
           engine.destroy();
         }

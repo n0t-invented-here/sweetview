@@ -210,7 +210,10 @@ struct Core {
   background: Cell<Option<(u8, u8, u8)>>,
   /// Set while the window is shown and kept off the screen until its page has drawn
   /// (`show_cloaked`, D49); `uncloak`, `show()` and `hide()` let it go.
-  cloak: RefCell<Option<platform::Cloak>>,
+  cloak: RefCell<Option<(u32, platform::Cloak)>>,
+  /// The number of the last cloaked show: a reveal uncloaks only the show it made, not a later
+  /// one another reveal made after a hide or a show (D49, T3 of its second review).
+  cloak_generation: Cell<u32>,
   /// Whether the application gave the window a `backgroundColor`, which wins over
   /// `WEBVIEW2_DEFAULT_BACKGROUND_COLOR`; without one the variable wins over the appearance's
   /// page colour (D49).
@@ -239,7 +242,15 @@ thread_local! {
 /// is: the native package's binding has no webview and never reads it (D50).
 #[cfg(feature = "webview")]
 fn webview2_default_background() -> Option<(u8, u8, u8)> {
-  let text = std::env::var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR").ok()?;
+  #[cfg(test)]
+  if let Some(text) = tests::VARIABLE_FOR_TESTS.with(|v| v.borrow().clone()) {
+    return parse_webview2_colour(&text);
+  }
+  parse_webview2_colour(&std::env::var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR").ok()?)
+}
+
+#[cfg(feature = "webview")]
+fn parse_webview2_colour(text: &str) -> Option<(u8, u8, u8)> {
   let text = text.trim();
   let value = u32::from_str_radix(text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text), 16).ok()?;
   let [alpha, red, green, blue] = value.to_be_bytes();
@@ -249,6 +260,24 @@ fn webview2_default_background() -> Option<(u8, u8, u8)> {
 #[cfg(not(feature = "webview"))]
 fn webview2_default_background() -> Option<(u8, u8, u8)> {
   None
+}
+
+/// Whether `WEBVIEW2_DEFAULT_BACKGROUND_COLOR` is set at all, transparent (alpha 0) included: then
+/// WebView2 starts each webview with it, and Sweetview gives the webview no start colour of its
+/// own (D49, T10 of its second review). Only an opaque one colours a window's own fill. Read only
+/// with the webview, as the colour itself is (D50).
+#[cfg(feature = "webview")]
+fn webview2_variable_set() -> bool {
+  #[cfg(test)]
+  if let Some(text) = tests::VARIABLE_FOR_TESTS.with(|v| v.borrow().clone()) {
+    return !text.trim().is_empty();
+  }
+  std::env::var_os("WEBVIEW2_DEFAULT_BACKGROUND_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(not(feature = "webview"))]
+fn webview2_variable_set() -> bool {
+  false
 }
 
 /// The `backgroundColor` of the Sweetview window `handle` names (a wrapper of
@@ -262,7 +291,7 @@ pub fn background_of(handle: isize) -> Option<(u8, u8, u8)> {
   // What the developer set wins over a default nobody set (D49): the window's `backgroundColor`,
   // then `WEBVIEW2_DEFAULT_BACKGROUND_COLOR` (`None` here: WebView2 starts the webview with it
   // itself), then the appearance's page colour.
-  if !core.background_given.get() && webview2_default_background().is_some() {
+  if !core.background_given.get() && webview2_variable_set() {
     return None;
   }
   match &core.tab {
@@ -318,6 +347,7 @@ impl Core {
       maximize_telling: Cell::new(0),
       background: Cell::new(None),
       cloak: RefCell::new(None),
+      cloak_generation: Cell::new(0),
       background_given: Cell::new(false),
       icons: RefCell::new(None),
       page_focus: RefCell::new(None),
@@ -637,7 +667,7 @@ impl Core {
     }
     // A window going stays cloaked: uncloaking it would put it on the screen for the moment
     // before it goes. A cloak holds nothing but the window's state, so nothing is kept.
-    if let Some(cloak) = self.cloak.borrow_mut().take() {
+    if let Some((_, cloak)) = self.cloak.borrow_mut().take() {
       std::mem::forget(cloak);
     }
     // Dropped after the window: `WindowIcons` destroys icons no window shows
@@ -781,7 +811,9 @@ impl Window {
     let frame = init.frame || tabbed;
     let resizable = frame && init.resizable;
     let color_key = if tabbed { None } else { color_key };
-    let tab = init.tab_strip_height.map(|strip| TabState::new(strip, init.appearance, background));
+    // A tabbed frame's page area follows the order its pages follow (D49, T8 of its second
+    // review): its `backgroundColor`, then `WEBVIEW2_DEFAULT_BACKGROUND_COLOR`, then its appearance's.
+    let tab = init.tab_strip_height.map(|strip| TabState::new(strip, init.appearance, background.or_else(webview2_default_background)));
     let theme = match init.appearance {
       Appearance::System => None,
       Appearance::Light => Some(Theme::Light),
@@ -951,33 +983,60 @@ impl Window {
     }
     // On the screen at once, as at the tag: a cloak a reveal left is let go.
     self.core.cloak.borrow_mut().take();
-    self.show_now()
+    self.show_now(self.core.no_activate)
   }
 
   /// Shows a hidden window cloaked (`platform::Cloak`): visible to the webviews in it, so they
   /// draw, and off the screen until `uncloak`. Sweetview's reveal of a window whose page has to
-  /// draw first (D49). True when it is cloaked; false when it was shown at once (DWM refused the
-  /// cloak) or was already visible, which it leaves as it is.
-  pub fn show_cloaked(&self) -> Result<bool> {
+  /// draw first (D49). It is shown without taking the activation, which `uncloak` gives it by
+  /// the rule `show()` follows: nothing takes the focus with nothing on the screen. The number of
+  /// this cloaked show, which `uncloak` takes; 0 when it was shown at once (DWM refused the
+  /// cloak), and when it was already visible, which it leaves as it is.
+  pub fn show_cloaked(&self) -> Result<u32> {
     if !self.live() || self.core.is_visible() {
-      return Ok(false);
+      return Ok(0);
     }
-    let cloak = self.core.with_native(|window| platform::Cloak::new(window)).flatten();
-    let cloaked = cloak.is_some();
-    *self.core.cloak.borrow_mut() = cloak;
-    self.show_now()?;
-    Ok(cloaked)
+    let Some(cloak) = self.core.with_native(|window| platform::Cloak::new(window)).flatten() else {
+      self.show_now(self.core.no_activate)?;
+      return Ok(0);
+    };
+    let generation = self.core.cloak_generation.get().wrapping_add(1).max(1);
+    self.core.cloak_generation.set(generation);
+    *self.core.cloak.borrow_mut() = Some((generation, cloak));
+    self.show_now(true)?;
+    Ok(generation)
   }
 
-  /// Puts a window `show_cloaked` cloaked on the screen. Nothing for one that is not cloaked.
-  pub fn uncloak(&self) {
-    self.core.cloak.borrow_mut().take();
+  /// Puts the window on the screen if it is still cloaked by the show numbered `generation`, and
+  /// gives it the activation `show()` would have. Nothing for any other show: a hide, a show of
+  /// the application's own or a later reveal let that cloak go.
+  pub fn uncloak(&self, generation: u32) {
+    let taken = {
+      let mut cloak = self.core.cloak.borrow_mut();
+      match cloak.as_ref() {
+        Some((number, _)) if *number == generation => cloak.take(),
+        _ => None,
+      }
+    };
+    if taken.is_none() {
+      return;
+    }
+    drop(taken);
+    let core = &self.core;
+    if !core.no_activate && self.live() {
+      core.with_native(|window| platform::show(window, false, core.topmost.get(), core.tab.is_some()));
+    }
   }
 
-  fn show_now(&self) -> Result<()> {
+  /// Whether a reveal keeps the window cloaked now: visible to itself and off the screen.
+  pub fn is_cloaked(&self) -> bool {
+    self.live() && self.core.cloak.borrow().is_some()
+  }
+
+  fn show_now(&self, no_activate: bool) -> Result<()> {
     let core = &self.core;
     // Shown the way `show()` always has: `tao`'s own show activates the window (D9).
-    core.with_native(|window| platform::show(window, core.no_activate, core.topmost.get(), core.tab.is_some()));
+    core.with_native(|window| platform::show(window, no_activate, core.topmost.get(), core.tab.is_some()));
     core.with_tao(|tao| {
       // `tao` learns the window is visible and not minimised, so its later
       // style rewrites agree; the subclass keeps those from touching `WS_VISIBLE`.
@@ -1488,10 +1547,21 @@ pub fn with_mount_target<R>(handle: isize, f: impl FnOnce(&BorrowedWindow<'_>) -
 /// let go of, and `tao` destroys it when its loop next runs, as a dropped window always was.
 fn destroy_undestroyed() {
   let pending: Vec<Rc<tao::window::Window>> = UNDESTROYED.try_with(|pending| std::mem::take(&mut *pending.borrow_mut())).unwrap_or_default();
+  let mut kept = Vec::new();
   for shared in pending {
+    // A window a webview's drop still waits on stays (hidden) while that webview's callback is
+    // on the stack: destroying it would take the webview's window from under its controller
+    // (D49, T4). It goes with the next turn, or with the process.
+    if webview_drop_waits_in(platform::handle_value(shared.as_ref())) {
+      kept.push(shared);
+      continue;
+    }
     if let Ok(tao) = Rc::try_unwrap(shared) {
       platform::destroy_now(tao);
     }
+  }
+  if !kept.is_empty() {
+    let _ = UNDESTROYED.try_with(|pending| pending.borrow_mut().extend(kept));
   }
 }
 
