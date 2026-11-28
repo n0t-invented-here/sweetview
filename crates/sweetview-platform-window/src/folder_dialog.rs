@@ -72,12 +72,45 @@ mod tests {
   use super::*;
   use crate::BorrowedWindow;
 
+  /// The child role's variable: set by the parent test for the process it starts.
+  const ROLE: &str = "SWEETVIEW_FOLDER_DIALOG_CHILD";
+
+  /// Not a test of its own: the body the child process runs, which does nothing unless the parent
+  /// set its role. The child's only thread to run anything is this test's, in a process no other
+  /// test has touched. Before the call it checks that this thread is in no COM apartment, not even
+  /// the process's implicit multi-threaded one (which another thread entering one would create):
+  /// only then can `CoCreateInstance` not make the dialog, so no path here can show it.
+  #[test]
+  fn child_role() {
+    if std::env::var(ROLE).is_err() {
+      return;
+    }
+    use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER};
+    let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+    // SAFETY: two values owned by this frame for the call to fill.
+    let apartment = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) };
+    if apartment.is_ok() {
+      println!("SWEETVIEW-FOLDER-NOT-RUN this thread is in a COM apartment ({kind:?}, {qualifier:?})");
+      return;
+    }
+    let refused = pick_folder(None::<&BorrowedWindow<'_>>, "never shown").map_err(|e| e.to_string());
+    println!("SWEETVIEW-FOLDER-RESULT {refused:?}");
+  }
+
   #[test]
   fn a_com_failure_is_an_error_that_names_its_step_not_a_cancel() {
-    // A thread of its own that never entered a COM apartment: the dialog cannot be made.
-    let refused = std::thread::spawn(|| pick_folder(None::<&BorrowedWindow<'_>>, "never shown").map_err(|e| e.to_string()))
-      .join()
-      .expect("thread");
-    assert_eq!(refused, Err("CoCreateInstance(FileOpenDialog) failed: HRESULT 0x800401f0".to_string()));
+    // A process of its own (this test binary, in the child role), whose one thread to run anything
+    // never entered a COM apartment: the dialog cannot be made, whatever other tests did here.
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+      .args(["--exact", "folder_dialog::tests::child_role", "--nocapture", "--test-threads=1"])
+      .env(ROLE, "1")
+      .output()
+      .expect("the child process");
+    let out = String::from_utf8_lossy(&child.stdout);
+    if let Some(why) = out.lines().find_map(|l| l.split_once("SWEETVIEW-FOLDER-NOT-RUN ").map(|(_, why)| why)) {
+      panic!("not run: {why}");
+    }
+    let result = out.lines().find_map(|l| l.split_once("SWEETVIEW-FOLDER-RESULT ").map(|(_, result)| result.to_owned()));
+    assert_eq!(result.as_deref(), Some(r#"Err("CoCreateInstance(FileOpenDialog) failed: HRESULT 0x800401f0")"#), "the child's output: {out}");
   }
 }
