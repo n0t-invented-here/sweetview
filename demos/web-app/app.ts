@@ -15,8 +15,15 @@ import appJs from "./build/frontend/main.js" with { type: "file" };
 import { APP_ICON, TRAY_ICON } from "./icon";
 import { IDENTITY } from "./identity";
 import { buildTrayMenu } from "./tray-menu";
+import shellProbe from "./scripts/shell-probe.js" with { type: "text" };
+import { writeFileSync } from "node:fs";
 
 const APP_NAME = IDENTITY.appName;
+// WEB_APP_PROBE_FILE=<path>: once the page signals it is ready, runs scripts/shell-probe.js in it
+// (the page calls `info.get`, which the worker answers, and adds a note the worker announces with
+// `notes.changed`), writes what the page then shows to <path> as JSON, and quits. A test reads a
+// compiled executable's result this way; a start-up error page never signals ready, so it writes nothing.
+const PROBE_FILE = process.env.WEB_APP_PROBE_FILE;
 // Until the macOS goal of the Rust rewrite, macOS starts and closes the window as it did at the tag
 // pre-rust-rewrite (D42): shown at once, hidden by its own onClose. Elsewhere the 1.0 form below.
 const MAC_TAG_PATH = process.platform === "darwin";
@@ -70,6 +77,14 @@ const app: App<Methods, Events> = await createApp<Methods, Events>({
   // Shown when the page calls signalReady(): no blank frame first. If the page fails before it
   // signals, the watchdog shows Sweetview's start-up error page in the window after 15 s.
   ...(MAC_TAG_PATH ? { onClose: () => app.window.hide() } : { showOnReady: true, readyTimeoutMs: 15_000 }),
+  ...(PROBE_FILE
+    ? {
+        onReady: () =>
+          app.webview?.raw.eval(
+            `(async () => { try { window.__sweetview_rpc("probe.report", await ${shellProbe.trim().replace(/;\s*$/, "")}); } catch (e) { window.__sweetview_rpc("probe.report", { error: String(e) }); } })()`,
+          ),
+      }
+    : {}),
   // A modal dialog runs its own message loop, so it runs after the RPC callback returns.
   deferredUiMethods: {
     "pick.folder": () => pickFolder(app.window, "Pick a folder to watch"),
@@ -82,6 +97,14 @@ const app: App<Methods, Events> = await createApp<Methods, Events>({
       return notifyStatus();
     },
     "notify.test": sendTestNotification,
+    ...(PROBE_FILE
+      ? {
+          "probe.report": (report: unknown) => {
+            writeFileSync(PROBE_FILE, JSON.stringify(report));
+            app.quit();
+          },
+        }
+      : {}),
   },
 });
 
