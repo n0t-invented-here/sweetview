@@ -743,13 +743,12 @@ impl Inner {
       let _ = match op {
         PageOp::Url(url) => {
           live.extras.note_host_navigation();
-          // A navigation within the document (only the fragment changes) makes no document and
-          // raises no events: nothing waits for it.
-          let within = live.extras.stays_in_document(url);
-          live.extras.note_host_navigation_sent(within);
+          // A navigation within the document raises no navigation events; WebView2's own report
+          // of it (SourceChanged, not a new document) takes it back from the gate.
+          live.extras.note_host_navigation_sent(false);
           let sent = live.webview.navigate(url);
           // Only a refusal changes what is waited for: a start raised inside the call counts.
-          if sent != ErrorCode::Ok && !within {
+          if sent != ErrorCode::Ok {
             live.extras.note_host_navigation_refused();
           }
           sent

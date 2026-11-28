@@ -1125,9 +1125,15 @@ fn a_script_after_a_navigation_within_the_document_runs_at_once() {
     let url = serve_page(&engine, "first");
     engine.navigate(&url);
     assert!(pump_until(&runtime, Duration::from_secs(10), || reports.borrow().iter().any(|r| r.contains("ready first"))), "the page loaded");
-    for round in 0..3 {
+    // Spelt as WebView2 would not spell them: an upper-case scheme and host, the default port. Each stays in the document for WebView2.
+    let spellings = [
+      format!("{url}#part0"),
+      url.replace("http://webview.localhost", "HTTP://WEBVIEW.LOCALHOST") + "#upper",
+      url.replace("http://webview.localhost", "http://webview.localhost:80") + "#port",
+    ];
+    for (round, target) in spellings.iter().enumerate() {
       reports.borrow_mut().clear();
-      engine.navigate(&format!("{url}#part{round}"));
+      engine.navigate(target);
       engine.eval("report('after ' + location.hash + ' in ' + document.title)");
       let ran = pump_until(&runtime, Duration::from_secs(5), || reports.borrow().iter().any(|r| r.contains("after")));
       eprintln!("-- round {round}: {:?}", reports.borrow());

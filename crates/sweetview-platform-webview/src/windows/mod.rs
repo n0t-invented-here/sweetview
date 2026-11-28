@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use self::handlers::{
     AcceleratorKeyPressed, ContentLoading, MessageReceived, NavigationCompleted, NavigationStarting, NewWindowRequested,
-    PermissionRequested, Registration, RequestFilter, ResourceRequested, ScriptAdded,
+    PermissionRequested, Registration, RequestFilter, ResourceRequested, ScriptAdded, SourceChanged,
 };
 use self::istream::StreamingIStream;
 use crate::shared::{next_request_id, Job, Responder, Shared};
@@ -417,23 +417,6 @@ impl WebviewExtras {
         }
     }
 
-    /// Whether navigating to `url` stays in the document shown now: the same
-    /// address with only its fragment new or changed. WebView2 raises no
-    /// navigation events for such a navigation (no new document is made), so
-    /// nothing may wait for them.
-    pub fn stays_in_document(&self, url: &str) -> bool {
-        let Some((target, _)) = url.split_once('#') else { return false };
-        let mut source = PWSTR::null();
-        // SAFETY: `source` is a local PWSTR for the call to fill; freed by `take_pwstr`.
-        if unsafe { self.inner.webview.Source(&mut source) }.is_err() {
-            return false;
-        }
-        // Filled by `Source` on success with a NUL-terminated string allocated for us.
-        let current = take_pwstr(source);
-        let current = current.split_once('#').map_or(current.as_str(), |(base, _)| base);
-        !current.is_empty() && current == target
-    }
-
     /// True from a navigation the host sent until its document exists or it
     /// has ended.
     pub fn navigation_starting(&self) -> bool {
@@ -526,6 +509,15 @@ impl Inner {
             &MessageReceived::create(move |args| {
                 if let Some(inner) = weak.upgrade() {
                     inner.on_web_message_received(args);
+                }
+            }),
+        )?);
+        let weak = Rc::downgrade(self);
+        registrations.push(Registration::add_source_changed(
+            &self.webview,
+            &SourceChanged::create(move |args| {
+                if let Some(inner) = weak.upgrade() {
+                    inner.on_source_changed(args);
                 }
             }),
         )?);
@@ -902,6 +894,24 @@ impl Inner {
     }
 
     /// A new top-level document is loading: its drop script starts disabled.
+    /// A navigation within the document (`IsNewDocument` false) raises no other
+    /// event: one the host sent is taken back from the gate here.
+    fn on_source_changed(&self, args: &ICoreWebView2SourceChangedEventArgs) {
+        let mut new_document = BOOL(1);
+        // SAFETY: `args` is the event's arguments, held by WebView2 for this call; the BOOL is a
+        // local for the call to fill.
+        if unsafe { args.IsNewDocument(&mut new_document) }.is_err() || new_document.as_bool() {
+            return;
+        }
+        let opened = self.gate.borrow_mut().stayed_in_document();
+        if opened {
+            let handler = self.navigation_started.borrow().clone();
+            if let Some(handler) = handler {
+                handler();
+            }
+        }
+    }
+
     fn on_content_loading(&self, args: &ICoreWebView2ContentLoadingEventArgs) {
         if self.file_drop_enabled.get() {
             let _ = self.execute_script(&file_drop_flag_script(true));

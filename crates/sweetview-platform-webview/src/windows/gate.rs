@@ -54,6 +54,17 @@ impl Gate {
         false
     }
 
+    /// WebView2 reported a navigation within the document (`SourceChanged` with
+    /// `IsNewDocument` false): when a send has not started, it is that one,
+    /// which raises no other event, so it is taken back as a refused one is.
+    /// True when the gate opens now.
+    pub(super) fn stayed_in_document(&mut self) -> bool {
+        if !self.waiting || self.starts >= self.sent {
+            return false;
+        }
+        self.refused()
+    }
+
     /// True while a script must wait.
     pub(super) fn waiting(&self) -> bool {
         self.waiting
@@ -195,5 +206,17 @@ mod tests {
         assert!(!gate.arrived(1, false), "the first navigation, redirected, is still not the last sent");
         gate.started(2);
         assert!(gate.arrived(2, false));
+    }
+
+    #[test]
+    fn a_send_that_stays_in_the_document_is_taken_back_when_webview2_says_so() {
+        let mut gate = Gate::default();
+        gate.sent(false);
+        assert!(gate.stayed_in_document(), "the only send stayed in the document: open");
+        let mut gate = Gate::default();
+        gate.sent(false);
+        gate.started(1);
+        assert!(!gate.stayed_in_document(), "a page's own fragment change after the send started takes nothing back");
+        assert!(gate.arrived(1, false));
     }
 }
