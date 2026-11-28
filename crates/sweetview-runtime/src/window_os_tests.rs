@@ -215,6 +215,49 @@ fn a_tab_frame_takes_topmost_resizability_opacity_taskbar_activation_and_minimum
   });
 }
 
+/// `win-tabs.ts` "window options on a tabbed window with tabs open": "system menu", "topmost",
+/// "opacity", "hideFromTaskbar", "noActivate" and "minimum size given as the outer frame", read
+/// once the strip and a tab are in the frame: child webviews at the frame's strip and page
+/// rectangles, where `win-tabs.ts` places them.
+#[cfg(feature = "webview")]
+#[test]
+fn a_tab_frame_with_its_strip_and_a_tab_open_keeps_its_system_menu_and_window_options() {
+  use crate::engine::{Bounds, Engine, Host};
+  crate::loop_tests::use_test_webview_profile();
+  on_ui_thread(|runtime| {
+    let window = Window::create(WindowInit {
+      topmost: true,
+      opacity: Some(0.75),
+      hide_from_taskbar: true,
+      no_activate: true,
+      min_width: Some(700),
+      min_height: Some(500),
+      ..tabbed("rt os tab options with tabs")
+    })
+    .expect("tabbed");
+    let handle = window.handle();
+    let frame = TabFrame::of(handle).expect("a tab frame");
+    let bounds = |r: Rect| Bounds { x: r.x, y: r.y, width: r.width.max(0) as u32, height: r.height.max(0) as u32 };
+    let strip = Engine::create(false, Host::Child(handle, bounds(frame.strip_rect())), None).expect("the strip");
+    let tab = Engine::create(false, Host::Child(handle, bounds(frame.page_rect())), None).expect("a tab");
+    strip.set_html("<!doctype html><p>strip</p>");
+    tab.set_html("<!doctype html><p>options</p>");
+    pump_until(runtime.as_ref(), 300, || false);
+
+    let menu = BorrowedWindow::with_handle_value(handle, |w| os::system_menu_enabled(w)).flatten();
+    assert!(menu.is_some(), "system menu");
+    let ex = ex_style(handle);
+    assert!(ex & WS_EX_TOPMOST != 0, "topmost");
+    assert!(ex & WS_EX_LAYERED != 0 && os::layered_attributes(handle).map(|(_, alpha, _)| alpha) == Some((0.75f64 * 255.0).round() as u8), "opacity");
+    assert!(ex & WS_EX_TOOLWINDOW != 0, "hideFromTaskbar");
+    assert!(ex & WS_EX_NOACTIVATE != 0, "noActivate");
+    assert_eq!(os::min_track_size(handle), (700, 500), "minimum size given as the outer frame");
+    tab.destroy();
+    strip.destroy();
+    window.dispose();
+  });
+}
+
 /// `window.test.ts` "contentSize is the page area in DIPs at the window's scale, centred on the
 /// primary work area and kept on it; a tabbed window's page is below its strip" (the framed case
 /// is `window_tests.rs`'s).
