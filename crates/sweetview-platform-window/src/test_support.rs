@@ -186,6 +186,16 @@ pub fn own_top_level_windows() -> Vec<isize> {
   found
 }
 
+/// The class name of the window with handle value `window`; empty when it names none.
+pub fn class_name(window: isize) -> String {
+  use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+  let mut buffer = [0u16; 256];
+  // SAFETY: `buffer` is a local of this frame for the call to fill, its length passed with it; the
+  // OS validates the handle value.
+  let written = unsafe { GetClassNameW(hwnd_of(window), &mut buffer) };
+  String::from_utf16_lossy(&buffer[..usize::try_from(written).unwrap_or(0)])
+}
+
 /// A layered window's colour key (a COLORREF, `0x00bbggrr`), alpha and `LWA_*` flags, as
 /// `GetLayeredWindowAttributes` reads them; `None` for a window that is not layered.
 pub fn layered_attributes(window: isize) -> Option<(u32, u8, u32)> {
