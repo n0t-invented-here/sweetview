@@ -28,7 +28,7 @@ use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HMODULE,
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{
-  CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassInfoExW, GetInputState, GetMessageW, InSendMessageEx, IsWindow, PeekMessageW,
+  CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassInfoExW, GetInputState, GetMessageW, InSendMessageEx, IsGUIThread, IsWindow, PeekMessageW,
   PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage, UnregisterClassW, HWND_MESSAGE, ISMEX_SEND, MSG,
   PEEK_MESSAGE_REMOVE_TYPE, PM_NOREMOVE, PM_NOYIELD, PM_QS_INPUT, PM_QS_POSTMESSAGE, PM_QS_SENDMESSAGE, PM_REMOVE, WINDOW_EX_STYLE,
   WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CREATE, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_QUIT, WNDCLASSEXW,
@@ -1019,13 +1019,23 @@ impl SignalWindow {
       let (ticks, poster) = (self.ticks.clone(), self.window.poster());
       let (stop, returned) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
       let (stopped, said) = (stop.clone(), returned.clone());
+      let (converted, is_converted) = std::sync::mpsc::channel();
       let thread = std::thread::Builder::new()
         .name("sweetview-timers".into())
         .spawn(move || {
+          // A GUI thread from its start: the system gives a GUI thread its own USER objects (an
+          // input context), which this thread would otherwise get at its first post, when a
+          // timer first ticks, at a time of the OS's. Made now, they exist from the first
+          // `set_timer` and go with the thread (D49, the reclaim test's one-time object).
+          // SAFETY: `IsGUIThread` takes a flag by value and converts the calling thread only.
+          let _ = unsafe { IsGUIThread(true) };
+          let _ = converted.send(());
           post_ticks(&ticks, &poster, &stopped);
           said.store(true, Ordering::Release);
         })
         .map_err(|e| SignalError(format!("a timer could not be set: its thread did not start: {e}")))?;
+      // Returned once the thread is a GUI thread, so what that made is there when this returns.
+      let _ = is_converted.recv();
       *ticker = Some(Ticker { thread, stop, returned });
     }
     Ok(())
@@ -1134,6 +1144,32 @@ mod tests {
     let seen = seen.borrow();
     assert!(seen.contains(&Signal::Wake(0xDEAD_BEEF_0001)), "the wake arrived: {seen:?}");
     assert!(seen.iter().filter(|s| **s == Signal::Timer(timer)).count() >= 2, "the timer repeated: {seen:?}");
+  }
+
+  /// The tick thread makes no USER object when a timer first ticks: what the system gives a GUI
+  /// thread (an input context) is made when the thread starts, at the first `set_timer`, not at
+  /// a time of the OS's later (D49: the reclaim test read 16 USER objects after its warm-up and
+  /// 17 after, the 17th the input context of `sweetview-timers`).
+  #[test]
+  fn the_tick_thread_makes_its_user_objects_when_it_starts_not_at_its_first_tick() {
+    let _serial = serial();
+    let ticked = Rc::new(Cell::new(false));
+    let sink = ticked.clone();
+    let window = SignalWindow::new(move |signal| {
+      if matches!(signal, Signal::Timer(_)) {
+        sink.set(true);
+      }
+    })
+    .expect("signal window");
+    let started = window.set_timer(60_000).expect("a timer that does not tick in the test");
+    let before = resource_counts();
+    let timer = window.set_timer(5).expect("timer");
+    pump_until(|| ticked.get());
+    let after = resource_counts();
+    window.cancel_timer(timer);
+    window.cancel_timer(started);
+    assert!(ticked.get(), "the timer ticked");
+    assert_eq!(after.user_objects, before.user_objects, "no USER object made at the first tick");
   }
 
   #[test]
