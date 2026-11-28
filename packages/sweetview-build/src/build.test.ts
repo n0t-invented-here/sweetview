@@ -161,6 +161,10 @@ describe("writeIconFiles", () => {
       const only = join(root, "only-ico");
       expect(writeIconFiles(only, { ico })).toEqual([join(only, "app.ico")]);
       expect(readdirSync(only)).toEqual(["app.ico"]);
+      const onlyIcns = join(root, "only-icns");
+      expect(writeIconFiles(onlyIcns, { icns })).toEqual([join(onlyIcns, "AppIcon.icns")]);
+      expect([...readFileSync(join(onlyIcns, "AppIcon.icns"))]).toEqual([...icns]);
+      expect(readdirSync(onlyIcns)).toEqual(["AppIcon.icns"]);
       const none = join(root, "none");
       expect(writeIconFiles(none, {})).toEqual([]);
       expect(readdirSync(none)).toEqual([]);
