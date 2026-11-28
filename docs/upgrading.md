@@ -162,8 +162,12 @@ after them give every export its row.
 - **Environment variables.** `WEBVIEW_PATH`, which named a custom build of
   the C++ webview library, has no effect on Windows. `SWEETVIEW_NATIVE_PATH`
   names a custom build of the Rust binding (a `.node` file); it is read once,
-  when the binding first loads, and a file that cannot be loaded throws
+  when the binding first loads, by both packages, and a file that cannot be
+  loaded throws
   `sweetview: the native binding could not be loaded from <path> (SWEETVIEW_NATIVE_PATH): <reason>`.
+  For an application of `@n1h/sweetview` it must name a build with the webview
+  (the binding `@n1h/sweetview` ships); one without it throws
+  `sweetview: the binding <path> (SWEETVIEW_NATIVE_PATH) has no webview: …`.
 - **Handles.** `Window.handle` and `Webview.unsafeWindowHandle` are still
   the real `HWND` (the `NSWindow` pointer on macOS), for your own native
   calls. `Webview.unsafeHandle` is an opaque number that names the webview to

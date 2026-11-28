@@ -279,6 +279,23 @@ describe.skipIf(!onWindows)("Windows behaviour an application notices", () => {
     expect(String(failed.error)).toStartWith(`sweetview: the native binding could not be loaded from ${missing} (SWEETVIEW_NATIVE_PATH): `);
   }, 60_000);
 
+  // D50, review round 1 of the split (Z5): in an application that uses both packages the override is
+  // one, for both loaders, in either order of first call; one without the webview is refused clearly.
+  test("SWEETVIEW_NATIVE_PATH, in an application of both packages, is the binding of both loaders in either order; one without the webview is refused", async () => {
+    const dir = tempDir("binding");
+    const webview = join(dir, "custom-webview.node");
+    copyFileSync(join(root, "packages", "sweetview", "prebuilt", "sweetview-webview.win32-x64-msvc.node"), webview);
+    const nativeOnly = join(dir, "custom-native.node");
+    copyFileSync(join(root, "packages", "sweetview-native", "prebuilt", "sweetview.win32-x64-msvc.node"), nativeOnly);
+    const both = { facadeHasWebview: true, oneBinding: true, isTheOverride: true, screens: true };
+    expect({
+      nativeFirst: await runChild(fixture("native-path-order.ts"), ["native-first"], { SWEETVIEW_NATIVE_PATH: webview }),
+      facadeFirst: await runChild(fixture("native-path-order.ts"), ["facade-first"], { SWEETVIEW_NATIVE_PATH: webview }),
+    }).toEqual({ nativeFirst: both, facadeFirst: both });
+    const refused = await runChild(fixture("native-path-order.ts"), ["facade-first"], { SWEETVIEW_NATIVE_PATH: nativeOnly });
+    expect(String(refused.error)).toStartWith(`sweetview: the binding ${nativeOnly} (SWEETVIEW_NATIVE_PATH) has no webview: `);
+  }, 90_000);
+
   // "What changed for every application", the macOS engine: with @n1h/sweetview-webview-bun installed
   // (this workspace has it, for macOS), a compile for Windows bundles none of it, and one for macOS
   // bundles its sources and its native library. The bundled inputs are read from the metafile.

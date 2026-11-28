@@ -107,7 +107,10 @@ works without it, so a browser page, a web server or a tray-only app
 installs `@n1h/sweetview` alone on either OS.
 
 `SWEETVIEW_NATIVE_PATH` names a custom build of the Rust binding (a `.node`
-file); it is read once, when the binding first loads. On Windows it replaces
+file); it is read once, when the binding first loads, by both packages. For an
+application of `@n1h/sweetview` it must name a build with the webview (the
+binding `@n1h/sweetview` ships); one without it is refused with an error that
+says so. On Windows it replaces
 `WEBVIEW_PATH`, which has no effect there; see
 [Upgrading](docs/upgrading.md).
 

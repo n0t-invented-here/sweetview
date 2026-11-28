@@ -82,15 +82,12 @@ export function binding(): NativeBinding {
 /**
  * Internal: `@n1h/sweetview` hands over its own binding, which has every call of this package's and
  * the webview's, when it loads (D50). One binding is then loaded in the process, the facade's; an
- * application that imports only this package loads this package's, which has no webview.
- * @throws {Error} When this package's binding was loaded already, by a call made before
- * `@n1h/sweetview` was imported.
+ * application that imports only this package loads this package's, which has no webview. When this
+ * thread loaded a binding already, it keeps it: the owner record decides, and the facade's loader
+ * throws when that binding has no webview (a native call made first with this package's binding).
  */
 export function provideBinding(load: () => NativeBinding): void {
-  if (loaded !== undefined && provided !== load) {
-    throw new Error("sweetview: @n1h/sweetview-native loaded its own binding before @n1h/sweetview was imported; import @n1h/sweetview before the first native call, so that one binding, the one with the webview, is loaded");
-  }
-  provided = load;
+  if (loaded === undefined) provided = load;
 }
 
 /**
