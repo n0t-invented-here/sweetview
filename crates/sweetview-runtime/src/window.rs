@@ -583,6 +583,11 @@ impl Core {
   /// Destroys an owned window now, or forgets an adopted one, and releases
   /// everything kept for it. Safe to call twice.
   fn destroy(&self) {
+    #[cfg(feature = "webview")]
+    let webview_drop_waits_in = crate::engine::drop_waits_in;
+    // Without the webview engine (the native binding of D50) no webview's drop waits.
+    #[cfg(not(feature = "webview"))]
+    let webview_drop_waits_in = |_: isize| false;
     if !self.alive.replace(false) {
       return;
     }
