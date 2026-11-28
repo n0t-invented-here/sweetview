@@ -6,6 +6,8 @@
 //
 //   bun run examples/input-hooks.ts
 
+// The webview is @n1h/sweetview's, imported first: it holds the process's binding (D50).
+import { RawWebview as Webview } from "@n1h/sweetview";
 import {
   Feature,
   installKeyboardHook,
@@ -16,8 +18,6 @@ import {
   type KeyboardHook,
   type MouseHook,
 } from "../src/index";
-// The webview is @n1h/sweetview's (D50).
-import { RawWebview as Webview } from "@n1h/sweetview";
 
 // ---- the permission toggle: the app decides when, if ever, the system asks the user ----------------
 

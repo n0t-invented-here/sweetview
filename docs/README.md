@@ -11,7 +11,7 @@ Running an application in its own repository against a Sweetview checkout, befor
 
 | Module | Contents |
 |---|---|
-| [`@n1h/sweetview`](app.md) | `createApp`, `WebView` (`WebView.attach`, `WebView.openTab`), native tabs (`Tab`, `TabOptions`), dynamic requests, the ready handshake, `windowChromeMethods`, `indexHtml`, `assetMime`, `Ring`, `RawWebview` (re-exported from `@n1h/sweetview-native`), and re-exports of the event loop, activation and app identity |
+| [`@n1h/sweetview`](app.md) | `createApp`, `WebView` (`WebView.attach`, `WebView.openTab`), native tabs (`Tab`, `TabOptions`), dynamic requests, the ready handshake, `windowChromeMethods`, `indexHtml`, `assetMime`, `Ring`, `RawWebview` and its companions (this package's: the native package has no webview), and re-exports of the event loop, activation and app identity |
 | [`@n1h/sweetview/worker`](worker.md) | `hostService`, `hostRequestHandler`, chunked IPC and binary responses |
 | [`@n1h/sweetview/page`](page.md) | `isWebview`, `webviewTransport`, `signalReady` |
 | [`@n1h/sweetview/ipc`](ipc.md) | the contract: `defineService`, `createBridge`, `memoryTransport`, the wire frames |

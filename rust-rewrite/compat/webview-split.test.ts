@@ -79,6 +79,18 @@ async function bindingsLoadedBy(args: string[], cwd: string): Promise<string[]> 
 }
 
 describe("the webview is not in the native package (D50)", () => {
+  test("the pages say where the webview ships and state the import-first rule, and the demos import @n1h/sweetview before the native entry", () => {
+    const flat = (file: string) => readFileSync(join(root, file), "utf8").replace(/\s+/g, " ");
+    const RULE = "imports `@n1h/sweetview` before its first native call";
+    const pages = ["README.md", "docs/app.md", "docs/native.md", "docs/webview-library.md"];
+    const firstImport = (file: string, spec: RegExp) => readFileSync(join(root, file), "utf8").split(/\r?\n/).findIndex((line) => /^import /.test(line) && spec.test(line));
+    expect({
+      withoutRule: pages.filter((p) => !flat(p).includes(RULE)),
+      engineInNative: [...pages, "docs/README.md"].filter((p) => /(webview|Webview)[^.]{0,120}(ships inside|re-exported from) `@n1h\/sweetview-native`/.test(flat(p))),
+      nativeFirst: ["demos/desktop-pet/app.ts", "demos/menubar-notify/app.ts", "demos/web-app/app.ts"].filter((d) => firstImport(d, /from "@n1h\/sweetview"/) > firstImport(d, /from "@n1h\/sweetview\/native"/)),
+    }).toEqual({ withoutRule: [], engineInNative: [], nativeFirst: [] });
+  });
+
   test("the bundle of demos/menubar-only holds no webview module and no reference to the webview binding; an application of @n1h/sweetview holds both", async () => {
     expect({ menubarOnly: await bundleOf("demos/menubar-only/app.ts"), facade: await bundleOf("rust-rewrite/compat/fixtures/facade-binding.ts") }).toEqual({
       menubarOnly: { webviewModules: [], bindings: ["native"] },

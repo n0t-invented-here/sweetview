@@ -87,7 +87,9 @@ Name the major version, so the command cannot fall back to 0.2.1. On
 Windows a desktop application installs the package alone: the webview's
 binding, WebView2 driven by Rust, ships inside `@n1h/sweetview`, and the
 native package it depends on ships a binding of its own with no webview, which
-an application of `@n1h/sweetview-native` alone takes (D50).
+an application of `@n1h/sweetview-native` alone takes (D50). An application that uses both packages imports `@n1h/sweetview` before its
+first native call: a process whose first call loaded the native package's
+binding has no webview, and `@n1h/sweetview` then throws saying so.
 
 ```bash
 bun add @n1h/sweetview@^1.0.0
