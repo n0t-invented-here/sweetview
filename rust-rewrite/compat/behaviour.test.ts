@@ -302,6 +302,30 @@ describe.skipIf(!onWindows)("Windows behaviour an application notices", () => {
     expect(inputs("bun-darwin-arm64")).toEqual(["build/libwebview.dylib", "src/ffi.ts", "src/index.ts", "src/input-hooks.ts", "src/keyboard-hook.ts", "src/mouse-hook.ts", "src/permissions.ts", "src/webview.ts"]);
   }, 300_000);
 
+  // D50, review round 1 of the split (Z9): the facade's binding is required as the native package's
+  // is, so a compile for Windows embeds both bindings and one for macOS embeds neither.
+  test("an executable of @n1h/sweetview embeds both Windows bindings for Windows and neither for macOS", () => {
+    const dir = tempDir("bindings");
+    const bindings = (target: string) => {
+      const meta = join(dir, `${target}.json`);
+      const built = Bun.spawnSync([process.execPath, "build", "--compile", `--target=${target}`, "--minify", `--metafile=${meta}`, "fixtures/facade-binding.ts", "--outfile", join(dir, target)], {
+        cwd: join(root, "rust-rewrite", "compat"),
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 120_000,
+      });
+      expect({ target, exit: built.exitCode, stderr: built.exitCode === 0 ? "" : built.stderr.toString() }).toEqual({ target, exit: 0, stderr: "" });
+      return Object.keys(JSON.parse(readFileSync(meta, "utf8")).inputs as Record<string, unknown>)
+        .filter((input) => input.endsWith(".node"))
+        .map((input) => input.split("/").pop()!)
+        .sort();
+    };
+    expect({ windows: bindings("bun-windows-x64"), macos: bindings("bun-darwin-arm64") }).toEqual({
+      windows: ["sweetview-webview.win32-x64-msvc.node", "sweetview.win32-x64-msvc.node"],
+      macos: [],
+    });
+  }, 300_000);
+
   // "Exceptions thrown by your callbacks" (docs/native.md, docs/app.md) and its bullet and step in
   // docs/upgrading.md: a handler's exception never reaches uncaughtException by itself; with no
   // onCallbackError listener it is logged as before (a page call, a request and a worker method's
