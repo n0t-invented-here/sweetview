@@ -1799,6 +1799,7 @@ throws saying so.
 | `WEBVIEW_VERSION` | `import { WEBVIEW_VERSION } from "@n1h/sweetview"`; `WEBVIEW_VERSION === "0.12.0"` | unchanged: the C API version whose calls and error codes the class keeps |
 | `Webview` | `import { RawWebview } from "@n1h/sweetview"`; `new RawWebview(debug, size, window)` | the same class, as `RawWebview` of `@n1h/sweetview`, which has the webview (the native package has none: D50); the members that changed are in the next table |
 | `WebviewError` | `import { WebviewError } from "@n1h/sweetview"`; `new WebviewError(fn, code)` | unchanged |
+| `WebviewHandle` | `import type { WebviewHandle } from "@n1h/sweetview"` | the type of `RawWebview#unsafeHandle`: an opaque number that names the webview to the worker functions, not a pointer; from `@n1h/sweetview` with the class (D50) |
 | `WebviewRequest` | `import type { WebviewRequest } from "@n1h/sweetview"` | unchanged |
 | `WebviewResponse` | `import type { WebviewResponse } from "@n1h/sweetview"` | unchanged |
 | `WebviewResponseHead` | `import type { WebviewResponseHead } from "@n1h/sweetview"` | unchanged |
