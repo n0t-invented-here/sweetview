@@ -448,7 +448,7 @@ export const RUNNERS: Record<string, Runner> = {
     // tests/file_drop.rs); here the wrapper hands the binding a handler, which calls the one given,
     // and then its removal.
     const view = ctx.webview();
-    const { engineOf } = await import("../../../packages/sweetview-native/src/internal");
+    const { engineOf } = await import("../../../packages/sweetview/src/raw-webview");
     const engine = engineOf(view)! as unknown as { setFileDropHandler(handler: ((paths: string[]) => void) | null): number };
     const real = engine.setFileDropHandler.bind(engine);
     const handed: (((paths: string[]) => void) | null)[] = [];
