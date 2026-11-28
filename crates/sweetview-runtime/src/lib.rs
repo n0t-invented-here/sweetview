@@ -35,6 +35,8 @@ mod menu_tray_os_tests;
 mod reentry_tests;
 #[cfg(all(test, windows, feature = "webview"))]
 mod person_tests;
+#[cfg(all(test, windows, feature = "webview"))]
+mod reclaim_tests;
 
 pub use error::{Error, Result};
 /// Which binding owns this process, and this binding's own file (D50).
