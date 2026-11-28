@@ -1088,11 +1088,19 @@ fn a_webview_whose_setup_fails_leaves_no_listener_of_its_own_window() {
     let _finish = Finish(&runtime);
     // X3: when WebView2 refuses the webview's request handling after the engine has made its own
     // window and registered that window's listener, the listener goes with the failed webview.
+    // WebView2 makes windows of its own the first time it is used in a process: one webview
+    // made and destroyed first, so the count below is of this creation's windows only.
+    let warm = Engine::create(false, Host::Own, None).expect("a first webview");
+    warm.destroy();
+    settle(&runtime, Duration::from_millis(300));
     let before = runtime.listener_count();
+    let windows_before = test_support::top_level_windows_of_process_all();
     test_support::fail_next_attach();
     assert!(Engine::create(false, Host::Own, None).is_err(), "the forced failure");
-    settle(&runtime, Duration::from_millis(100));
+    // Y8: no listener was ever registered for it, and its own window is gone at once (destroyed
+    // after its webview, not left to the loop's next turn).
     assert_eq!(runtime.listener_count(), before, "no listener left behind");
+    assert_eq!(test_support::top_level_windows_of_process_all(), windows_before, "its own window is gone at once");
   });
 }
 

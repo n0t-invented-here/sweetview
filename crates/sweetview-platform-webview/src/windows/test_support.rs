@@ -582,3 +582,27 @@ pub fn bring_to_front(webview: &Webview) {
     // SAFETY: `root` is a top-level window of this thread; the call reads no memory of ours.
     let _ = unsafe { SetForegroundWindow(root) };
 }
+
+/// How many top-level windows this process has now, shown or not.
+pub fn top_level_windows_of_process_all() -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    let pid = std::process::id();
+    let mut count = 0;
+    let mut after: Option<HWND> = None;
+    loop {
+        // SAFETY: no parent (top-level windows), the previous window found or none, and no
+        // class or name; the system validates `after`.
+        let Ok(found) = (unsafe { FindWindowExW(None, after, windows::core::PCWSTR::null(), windows::core::PCWSTR::null()) }) else { break };
+        if found.is_invalid() {
+            break;
+        }
+        let mut owner = 0u32;
+        // SAFETY: `owner` is a local for the call to fill; the system validates the handle.
+        unsafe { GetWindowThreadProcessId(found, Some(&mut owner)) };
+        if owner == pid {
+            count += 1;
+        }
+        after = Some(found);
+    }
+    count
+}
