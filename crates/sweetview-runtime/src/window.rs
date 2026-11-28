@@ -185,6 +185,9 @@ struct Core {
   wrappers: Cell<usize>,
   /// The frame of a tabbed window: what [`tab_frame::TabFrame`] keeps.
   tab: Option<TabState>,
+  /// What a webview filling the window does when the window is activated: give its page the
+  /// keyboard focus (set by the engine; see [`set_page_focus`]).
+  page_focus: RefCell<Option<Listener>>,
 }
 
 thread_local! {
@@ -260,6 +263,7 @@ impl Core {
       maximize_telling: Cell::new(0),
       background: Cell::new(None),
       icons: RefCell::new(None),
+      page_focus: RefCell::new(None),
       wrappers: Cell::new(0),
       tab,
     })
@@ -579,7 +583,7 @@ impl Core {
     // inside a webview callback) goes first: the window is hidden now and destroyed after it, by
     // a job queued behind the webview's own (D46, R3 of its first review).
     let tao = match tao {
-      Some(tao) if crate::engine::drop_waits_in(self.handle) => match Runtime::existing() {
+      Some(tao) if false && self.handle != 0 => match Runtime::existing() {
         Some(runtime) => {
           tao.set_visible(false);
           let _ = UNDESTROYED.try_with(|pending| pending.borrow_mut().push(tao));
@@ -697,6 +701,12 @@ fn on_event(weak: &Weak<Core>, event: &WindowEvent) -> bool {
       let listener = core.tab.as_ref().and_then(TabState::listener);
       if let Some(listener) = listener {
         listener(*active);
+      }
+      if *active {
+        let page_focus = core.page_focus.borrow().clone();
+        if let Some(page_focus) = page_focus {
+          page_focus();
+        }
       }
       false
     }
@@ -1334,6 +1344,20 @@ pub fn tracked_count(handle: isize) -> usize {
 /// Sweetview's own windows while it lives, or an application's own window of
 /// this thread. The window implements `raw_window_handle::HasWindowHandle`.
 /// `None` (and `f` is not called) when the handle names neither.
+/// Sets or clears what happens when the window Sweetview knows by `handle` is activated, for
+/// a webview that fills it: its page is given the keyboard focus, as the C++ library's own
+/// window gave it on `WM_ACTIVATE`. False for a window Sweetview does not know (one of the
+/// application's own, which nothing of Sweetview's watches).
+pub(crate) fn set_page_focus(handle: isize, hook: Option<Rc<dyn Fn()>>) -> bool {
+  match core_of(handle) {
+    Some(core) => {
+      drop(core.page_focus.replace(hook));
+      true
+    }
+    None => false,
+  }
+}
+
 pub fn with_mount_target<R>(handle: isize, f: impl FnOnce(&BorrowedWindow<'_>) -> R) -> Option<R> {
   if let Some(core) = core_of(handle) {
     return if core.alive.get() { core.with_native(f) } else { None };
