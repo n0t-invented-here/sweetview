@@ -606,3 +606,13 @@ pub fn top_level_windows_of_process_all() -> usize {
     }
     count
 }
+
+thread_local! {
+    pub(super) static DURING_DROP_SCRIPT_WAIT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Runs `during` once, inside this thread's next wait for a drop script's
+/// registration (as a host's window code would run while that wait pumps).
+pub fn during_next_drop_script_wait(during: impl FnOnce() + 'static) {
+    DURING_DROP_SCRIPT_WAIT.with(|slot| *slot.borrow_mut() = Some(Box::new(during)));
+}

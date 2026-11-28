@@ -536,6 +536,12 @@ impl Webview {
         LIVE_WEBVIEWS.with(Cell::get)
     }
 
+    /// True while the container this webview was made in still exists (its
+    /// window was not destroyed with the window it is in).
+    pub(crate) fn container_is_live(&self) -> bool {
+        self.widget.alive()
+    }
+
     pub(crate) fn controller(&self) -> &ICoreWebView2Controller {
         &self.controller.0
     }
