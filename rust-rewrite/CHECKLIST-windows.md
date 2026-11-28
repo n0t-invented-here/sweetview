@@ -584,15 +584,32 @@ Pure TypeScript and the same on every OS, so it is done once, here. The contract
     13:const transport = isWebview() ? webviewTransport() : isElectron() ? electronTransport() : isTauri() ? tauriTransport() : wsTransport();
     ```
 
-    The page of `demos/web-app` is the same source on all four; it ran on the Electron and Tauri transports in real shells (WT.5), and on the webview and WebSocket transports as before.
+    Neither client imports Bun code. The page of `demos/web-app` is the same source on all four transports, only that line picking one; it ran in a real Electron and a real Tauri shell (WT.5).
 
 - [x] WT.2 The host side for Electron: the application's `Service` hosted in Electron's main process, carrying the same frames.
 
-    `electronHost(service, ipcMain)` in `packages/sweetview-ipc-electron/src/server.ts`, `exposeSweetviewIpc` in `src/preload.ts` (context isolation on, node integration off). The web-app's real `Service` ran in Electron's main process: `rust-rewrite/evidence/wt5-electron.txt`.
+    ```
+    $ grep -n "export function electronHost\|export function exposeSweetviewIpc" packages/sweetview-ipc-electron/src/server.ts packages/sweetview-ipc-electron/src/preload.ts
+    packages/sweetview-ipc-electron/src/server.ts:54:export function electronHost<M extends MethodMap, E extends EventMap>(service: Service<M, E>, ipcMain: IpcMainLike, options: ElectronHostOptions = {}): ElectronHost {
+    packages/sweetview-ipc-electron/src/preload.ts:50:export function exposeSweetviewIpc(electron: { contextBridge: ContextBridgeLike; ipcRenderer: IpcRendererLike }, key: string = ELECTRON_API_KEY): void {
+    $ just demos web-app-electron probe
+    PROBE {"location":"app://web-app/","transportBadge":"Electron · IPC","infoGet":{"host":"Electron main process, 1 session","runtime":"Electron 45.5.0, Node 24.22.3","platform":"Windows / x64"},"notePlaceholder":"Round-trips through Electron IPC","notesBefore":"2","notesChangedEvent":{"noteShown":"Added by the shell probe at 2026-11-28T17:54:36.299Z","notesAfter":"3","msFromClick":85}}
+    electron exit 0
+    ```
+
+    The web-app's real `Service` runs in Electron's main process through `electronHost(service, ipcMain)`, with the preload's `exposeSweetviewIpc` (context isolation on and node integration off, `demos/web-app-electron/main.ts` lines 74 and 75): the page's `info.get` was answered by the main process.
 
 - [x] WT.3 The host side for Tauri 2: what a Tauri application adds so the page's calls reach a backend and events reach the page, with the frame format documented for a backend written in Rust.
 
-    `docs/ipc-tauri.md`, section "Rust backend": the command `sweetview_ipc` and its `frame` argument, the event `sweetview-ipc:event`, the JSON shape of each frame, `Ok`/`Err` replies, sessions and ordering. Reference implementation: `demos/web-app-tauri/src-tauri/src/sweetview_ipc.rs`, run for real in `rust-rewrite/evidence/wt5-tauri.txt`.
+    ```
+    $ grep -n "^## Rust backend" docs/ipc-tauri.md
+    126:## Rust backend
+    $ just demos web-app-tauri probe
+    PROBE {"location":"http://tauri.localhost/","transportBadge":"Tauri 2 · IPC","infoGet":{"host":"Tauri 2, Rust backend, 1 session","runtime":"Rust backend, Tauri 2.12.7","platform":"Windows / x64"},"notePlaceholder":"Round-trips through the Tauri command","notesBefore":"2","notesChangedEvent":{"noteShown":"Added by the shell probe at 2026-11-28T17:55:46.658Z","notesAfter":"3","msFromClick":58}}
+    tauri exit 0
+    ```
+
+    `docs/ipc-tauri.md`, section "Rust backend": the command `sweetview_ipc` and its `frame` argument, the event `sweetview-ipc:event`, the JSON shape of each frame, `Ok`/`Err` replies, sessions and ordering. The reference implementation, `demos/web-app-tauri/src-tauri/src/sweetview_ipc.rs`, answered the page's call and sent its event in the run above.
 
 - [x] WT.4 `bun test` covers each transport against a stand-in for its host API: a call and its reply, an error reply, `notify`, an event, and a large payload.
 
@@ -608,11 +625,16 @@ Pure TypeScript and the same on every OS, so it is done once, here. The contract
 
 - [x] WT.5 The page of `demos/web-app` runs in a real Electron shell and a real Tauri 2 shell, each a small demo under `demos/`, calling a method and receiving an event. The run is written down with what was seen.
 
-    `rust-rewrite/evidence/wt5-electron.txt` (Electron 45.5.0) and `rust-rewrite/evidence/wt5-tauri.txt` (Tauri 2.12.7): in each, the unchanged page called `info.get` and showed its reply, then showed a note that arrived by the `notes.changed` event.
+    ```
+    $ just demos web-app-electron probe
+    PROBE {"location":"app://web-app/","transportBadge":"Electron · IPC","infoGet":{"host":"Electron main process, 1 session","runtime":"Electron 45.5.0, Node 24.22.3","platform":"Windows / x64"},"notePlaceholder":"Round-trips through Electron IPC","notesBefore":"2","notesChangedEvent":{"noteShown":"Added by the shell probe at 2026-11-28T17:54:36.299Z","notesAfter":"3","msFromClick":85}}
+    electron exit 0
+    $ just demos web-app-tauri probe
+    PROBE {"location":"http://tauri.localhost/","transportBadge":"Tauri 2 · IPC","infoGet":{"host":"Tauri 2, Rust backend, 1 session","runtime":"Rust backend, Tauri 2.12.7","platform":"Windows / x64"},"notePlaceholder":"Round-trips through the Tauri command","notesBefore":"2","notesChangedEvent":{"noteShown":"Added by the shell probe at 2026-11-28T17:55:46.658Z","notesAfter":"3","msFromClick":58}}
+    tauri exit 0
+    ```
 
-    ```
-    PROBE {"location":"http://tauri.localhost/","transportBadge":"Tauri 2 · IPC","infoGet":{"host":"Tauri 2, Rust backend, 1 session","runtime":"Rust backend, Tauri 2.12.7","platform":"Windows / x64"},"notesBefore":"2","notesChangedEvent":{"notesAfter":"3","msFromClick":56}}
-    ```
+    Electron 45.5.0 and Tauri 2.12.7: in each real shell the unchanged page of `demos/web-app` called `info.get` and showed its reply, then showed the note that arrived by the `notes.changed` event (85 ms and 58 ms after the click). Each `probe` recipe opens the window, records what the page shows, and quits.
 
 - [x] WT.6 `docs/` has a page for each transport, and `docs/ipc.md` lists all four.
 
@@ -627,8 +649,7 @@ Pure TypeScript and the same on every OS, so it is done once, here. The contract
     10
     ```
 
-    `docs/ipc.md` has a "Transports" section listing `webviewTransport`, `wsTransport`, `electronTransport` and `tauriTransport`; `docs/README.md` and the root `README.md` list both new pages.
-
+    `docs/ipc.md` has a "Transports" section listing `webviewTransport`, `wsTransport`, `electronTransport` and `tauriTransport`, with a page for each of the three that are not the webview's own.
 
 ## W9. Removal and documents
 
