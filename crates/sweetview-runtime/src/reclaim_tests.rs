@@ -191,6 +191,7 @@ fn closed_windows_are_reclaimed(close: Close) {
     eprintln!("-- {close:?}: at the start {start:?}; after one bare webview (the baseline) {baseline:?}");
     let bare = kernel_growth_of(|| bare_round(&runtime));
     let mut first = true;
+    let (windows_at_start, bytes_at_start, counts_at_start) = (os::own_top_level_windows().len(), os::private_bytes(), settled_counts());
     let growth = kernel_growth_of(|| {
       round(&runtime, close);
       let now = top_level_windows();
@@ -201,6 +202,21 @@ fn closed_windows_are_reclaimed(close: Close) {
       assert!(now == baseline, "{close:?}: this process's top-level windows are back at the baseline after each round: {:?}", difference(&baseline, &now));
     });
     eprintln!("-- {close:?}: over {ROUNDS} rounds (USER, GDI, kernel) {growth:?}; a bare webview {bare:?}");
+    let counts_at_end = settled_counts();
+    eprintln!(
+      "== {close:?}: windows {} -> {}, USER {} -> {}, GDI {} -> {}, kernel {} -> {} (bare webview +{}), private bytes {} -> {}",
+      windows_at_start,
+      os::own_top_level_windows().len(),
+      counts_at_start.user_objects,
+      counts_at_end.user_objects,
+      counts_at_start.gdi_objects,
+      counts_at_end.gdi_objects,
+      counts_at_start.kernel_handles,
+      counts_at_end.kernel_handles,
+      bare.2,
+      bytes_at_start,
+      os::private_bytes()
+    );
     assert!(growth.0 <= 0 && growth.1 <= 0, "{close:?}: every USER and GDI object comes back: {growth:?}");
     assert!(growth.2 <= bare.2.max(0), "{close:?}: kernel handles grow no more than a bare webview's: {growth:?} against {bare:?}");
   });

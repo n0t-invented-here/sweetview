@@ -285,6 +285,19 @@ pub fn minimise(window: isize) {
   let _was_visible = unsafe { ShowWindow(hwnd_of(window), SW_MINIMIZE) };
 }
 
+/// This process's private bytes (`PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`); 0 when they cannot be read.
+pub fn private_bytes() -> u64 {
+  use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+  use windows::Win32::System::Threading::GetCurrentProcess;
+  let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+  // SAFETY: takes nothing; the pseudo-handle for this process, which needs no closing.
+  let process = unsafe { GetCurrentProcess() };
+  // SAFETY: `counters` is a local of this frame, its size in its first field and passed with it; the
+  // EX structure begins with the plain one, as the call is documented to accept.
+  let read = unsafe { GetProcessMemoryInfo(process, (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) };
+  if read.is_ok() { counters.PrivateUsage as u64 } else { 0 }
+}
+
 /// The class name of the window with handle value `window`; empty when it names none.
 pub fn class_name(window: isize) -> String {
   use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
