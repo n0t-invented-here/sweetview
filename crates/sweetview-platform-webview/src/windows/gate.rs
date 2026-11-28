@@ -19,6 +19,9 @@ pub(super) struct Gate {
     started_ids: Vec<u64>,
     awaited: Option<u64>,
     latest: Option<u64>,
+    /// Whether the newest navigation that started has arrived (its document or
+    /// its end), whether or not it was awaited then.
+    latest_arrived: bool,
 }
 
 impl Gate {
@@ -49,6 +52,11 @@ impl Gate {
             return true;
         }
         if self.starts >= self.sent && self.awaited.is_none() {
+            // What remains started already; if it has also arrived, nothing more will come.
+            if self.latest_arrived {
+                self.waiting = false;
+                return true;
+            }
             self.awaited = self.latest;
         }
         false
@@ -72,6 +80,9 @@ impl Gate {
 
     /// `NavigationStarting` for `id`.
     pub(super) fn started(&mut self, id: u64) {
+        if self.latest != Some(id) {
+            self.latest_arrived = false;
+        }
         self.latest = Some(id);
         if self.waiting {
             if self.started_ids.contains(&id) {
@@ -89,6 +100,9 @@ impl Gate {
     /// `ContentLoading` (`cancelled` false) or `NavigationCompleted` for
     /// `id`. True when the gate opens now.
     pub(super) fn arrived(&mut self, id: u64, cancelled: bool) -> bool {
+        if self.latest == Some(id) {
+            self.latest_arrived = true;
+        }
         if !self.waiting || self.awaited != Some(id) {
             return false;
         }
@@ -218,5 +232,19 @@ mod tests {
         gate.started(1);
         assert!(!gate.stayed_in_document(), "a page's own fragment change after the send started takes nothing back");
         assert!(gate.arrived(1, false));
+    }
+
+    #[test]
+    fn a_refusal_after_the_other_navigation_has_already_arrived_opens_it() {
+        // navigate(a); navigate(bad): while the second call pumps, a starts, has its document and
+        // ends (nothing is awaited then); the second call is refused.
+        let mut gate = Gate::default();
+        gate.sent(false);
+        gate.sent(false);
+        gate.started(1);
+        assert!(!gate.arrived(1, false));
+        assert!(!gate.arrived(1, false));
+        assert!(gate.refused(), "what remains has arrived: the gate opens at once");
+        assert!(!gate.waiting());
     }
 }
