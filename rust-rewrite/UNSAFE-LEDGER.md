@@ -1,13 +1,13 @@
 # Unsafe ledger
 
-Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 490 uses in 26 files.
+Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 495 uses in 26 files.
 
 | File | Uses of `unsafe` |
 |---|---|
 | `crates/sweetview-platform-input/src/windows.rs` | 8 |
 | `crates/sweetview-platform-input/tests/windows_hooks.rs` | 7 |
 | `crates/sweetview-platform-loop/src/com.rs` | 7 |
-| `crates/sweetview-platform-loop/src/process_owner.rs` | 9 |
+| `crates/sweetview-platform-loop/src/process_owner.rs` | 14 |
 | `crates/sweetview-platform-loop/src/windows.rs` | 41 |
 | `crates/sweetview-platform-notify/src/windows.rs` | 10 |
 | `crates/sweetview-platform-shell/src/clipboard.rs` | 13 |
