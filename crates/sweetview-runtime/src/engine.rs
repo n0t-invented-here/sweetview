@@ -240,7 +240,9 @@ impl Engine {
     };
     let no_window = || Error::state("sweetview: the window handle given for the webview names no window");
     let filled = if let Host::Fill(value) = &host { Some(*value) } else { None };
-    let (webview, window, window_value) = match host {
+    // The window first in the tuple: on an early return or an unwind the bindings drop in reverse,
+    // the webview before the window it is in, as at teardown.
+    let (window, webview, window_value) = match host {
       Host::Own => {
         let window = runtime
           .with_target(|target| WindowBuilder::new().with_visible(false).with_inner_size(LogicalSize::new(640.0, 480.0)).build(target))?
@@ -251,38 +253,21 @@ impl Engine {
         // the size of the window (`WM_SIZE`).
         webview.move_focus();
         let value = window_value_of(&window);
-        let window_id = window.id();
-        let event_slot = slot.clone();
-        let listener = runtime.add_event_listener(Rc::new(move |event, _target| {
-          let Event::WindowEvent { window_id: id, event, .. } = event else { return };
-          if *id != window_id {
-            return;
-          }
-          let inner = event_slot.borrow().upgrade();
-          let Some(inner) = inner else { return };
-          match event {
-            WindowEvent::CloseRequested => inner.own_window_closed(),
-            WindowEvent::Resized(_) => {
-              inner.with_live(|live| live.webview.fill_parent());
-            }
-            WindowEvent::Focused(true) => {
-              inner.with_live(|live| live.webview.move_focus());
-            }
-            _ => {}
-          }
-        }));
-        (webview, HostWindow::Own { window, listener }, value)
+        // Its listener is registered once the webview is set up (below), so a failure before
+        // then leaves none.
+        (HostWindow::Own { window, listener: 0 }, webview, value)
       }
       Host::Fill(value) => {
         let webview = crate::window::with_mount_target(value, |parent| Webview::create(parent, Layout::Fill, debug, background)).ok_or_else(no_window)?.map_err(mount)?;
-        (webview, HostWindow::Filled(value), value)
+        (HostWindow::Filled(value), webview, value)
       }
       Host::Child(value, bounds) => {
         let layout = Layout::Bounds { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
         let built = crate::window::with_mount_target(value, |parent| Webview::create(parent, layout, debug, background));
-        (built.ok_or_else(no_window)?.map_err(mount)?, HostWindow::Foreign(value), value)
+        (HostWindow::Foreign(value), built.ok_or_else(no_window)?.map_err(mount)?, value)
       }
     };
+    let mut window = window;
 
     let token = drain_token(id);
     let attached = WebviewExtras::attach(&webview, ExtrasOptions { wake_ui: Arc::new(move || {
@@ -291,13 +276,36 @@ impl Engine {
     let extras = match attached {
       Ok(extras) => extras,
       Err(code) => {
-        // Nothing of this webview stays: its own window's listener goes with it.
-        if let HostWindow::Own { listener, .. } = &window {
-          runtime.remove_event_listener(*listener);
+        // Nothing of this webview stays, in teardown's order: the webview, then its own window.
+        drop(webview);
+        if let HostWindow::Own { window, .. } = window {
+          sweetview_platform_window::destroy_now(window);
         }
         return Err(Error::os("the webview's request handling could not be set up", format!("webview_error_t {}", code.code())));
       }
     };
+    if let HostWindow::Own { window: own, listener } = &mut window {
+      let window_id = own.id();
+      let event_slot = slot.clone();
+      *listener = runtime.add_event_listener(Rc::new(move |event, _target| {
+        let Event::WindowEvent { window_id: id, event, .. } = event else { return };
+        if *id != window_id {
+          return;
+        }
+        let inner = event_slot.borrow().upgrade();
+        let Some(inner) = inner else { return };
+        match event {
+          WindowEvent::CloseRequested => inner.own_window_closed(),
+          WindowEvent::Resized(_) => {
+            inner.with_live(|live| live.webview.fill_parent());
+          }
+          WindowEvent::Focused(true) => {
+            inner.with_live(|live| live.webview.move_focus());
+          }
+          _ => {}
+        }
+      }));
+    }
     let message_slot = slot.clone();
     extras.set_page_message_handler(Some(Rc::new(move |message: &str| {
       let inner = message_slot.borrow().upgrade();
