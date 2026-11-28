@@ -215,3 +215,63 @@ fn a_held_button_freezes_click_through_across_a_hit_regions_edge_until_it_is_let
     window.dispose();
   });
 }
+
+/// Section 3 row "Snap and shadow of the tabbed frame": a tabbed window's frame, given the
+/// foreground, maximised by a real Win+Up and restored by Win+Down, then snapped by a real Win+Left
+/// to the left half of its screen's work area (its visible frame, as the compositor draws it, fills
+/// that half); and its visible frame sits inside its window rectangle, the invisible borders that
+/// carry the frame's shadow around it.
+#[test]
+fn a_tab_frame_maximises_restores_and_snaps_with_win_and_the_arrows_and_has_its_shadow_borders() {
+  const VK_LWIN: u16 = 0x5B;
+  const VK_LEFT: u16 = 0x25;
+  const VK_UP: u16 = 0x26;
+  const VK_DOWN: u16 = 0x28;
+  const VK_ESCAPE: u16 = 0x1B;
+  on_ui_thread(|runtime| {
+    let _back = InputBack::here();
+    let area = crate::screen::primary().expect("primary").work_area;
+    let start = Rect::new(area.x + 200, area.y + 120, 700, 480);
+    let window = Window::create(WindowInit { tab_strip_height: Some(40), bounds: Some(start), ..init("rt person snap") }).expect("tab frame");
+    let handle = window.handle();
+    window.show().expect("show");
+    pump_until(runtime.as_ref(), 300, || false);
+    let visible = || os::visible_frame(handle).expect("the visible frame");
+    let (left, top, right, bottom) = visible();
+    let outer = window.bounds();
+    assert!(
+      outer.x < left && outer.y <= top && outer.x + outer.width > right && outer.y + outer.height > bottom,
+      "the visible frame {:?} inside the window rectangle {outer:?}: the shadow's borders",
+      (left, top, right, bottom)
+    );
+    // Win plus an arrow, with the frame holding the foreground for each.
+    let win_and = |arrow: u16| {
+      if !pump_until(runtime.as_ref(), 3000, || os::take_foreground(handle)) {
+        panic!("not run: the tab frame could not take the foreground (it is with {:#x})", os::foreground());
+      }
+      os::send_key(VK_LWIN, false);
+      os::send_key(arrow, false);
+      os::send_key(arrow, true);
+      os::send_key(VK_LWIN, true);
+      pump_until(runtime.as_ref(), 800, || false);
+    };
+    // From its own bounds: Win+Up maximises and Win+Down restores; then Win+Left snaps it to the left
+    // half. (Windows 11 moves a window snapped to a half to a quarter on Win+Up or Win+Down, so the
+    // snap comes last.)
+    win_and(VK_UP);
+    assert!(pump_until(runtime.as_ref(), 2000, || window.is_maximized()), "Win+Up maximises it");
+    win_and(VK_DOWN);
+    assert!(pump_until(runtime.as_ref(), 2000, || !window.is_maximized() && window.bounds() == outer), "Win+Down restores it: {:?}", window.bounds());
+    win_and(VK_LEFT);
+    // Snap assist may offer the other windows for the other half: let it go.
+    os::send_key(VK_ESCAPE, false);
+    os::send_key(VK_ESCAPE, true);
+    let half = area.width / 2;
+    let snapped = pump_until(runtime.as_ref(), 2000, || {
+      let (l, t, r, b) = visible();
+      (l - area.x).abs() <= 2 && (t - area.y).abs() <= 2 && (r - (area.x + half)).abs() <= 2 && (b - (area.y + area.height)).abs() <= 2
+    });
+    assert!(snapped, "Win+Left: the visible frame {:?} fills the left half of the work area {area:?}", visible());
+    window.dispose();
+  });
+}
