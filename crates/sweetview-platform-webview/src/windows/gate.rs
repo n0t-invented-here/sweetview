@@ -14,6 +14,9 @@ pub(super) struct Gate {
     /// Host navigations sent since the gate closed, and how many have started.
     sent: u32,
     starts: u32,
+    /// The navigations that started since the gate closed, each counted once (a redirect
+    /// raises `NavigationStarting` again for the same id).
+    started_ids: Vec<u64>,
     awaited: Option<u64>,
     latest: Option<u64>,
 }
@@ -29,6 +32,9 @@ impl Gate {
             *self = Self { waiting: true, latest: self.latest, ..Self::default() };
         }
         self.sent += 1;
+        // A navigation awaited for an earlier send is superseded by this one (it may have
+        // started during its own `Navigate` call, before this send).
+        self.awaited = None;
     }
 
     /// The navigation just sent was refused by WebView2: nothing will start
@@ -57,6 +63,10 @@ impl Gate {
     pub(super) fn started(&mut self, id: u64) {
         self.latest = Some(id);
         if self.waiting {
+            if self.started_ids.contains(&id) {
+                return;
+            }
+            self.started_ids.push(id);
             self.starts += 1;
             // The start of the navigation sent last (or a later one, which the page began).
             if self.starts >= self.sent {
@@ -153,5 +163,37 @@ mod tests {
         assert!(!gate.refused(), "the first one is still on its way");
         gate.started(1);
         assert!(gate.arrived(1, false));
+    }
+
+    #[test]
+    fn a_navigation_that_started_during_its_own_send_is_superseded_by_the_next() {
+        // A starts inside its Navigate call; the host sends B; A has its document before B starts.
+        let mut gate = Gate::default();
+        gate.sent(false);
+        gate.started(1);
+        gate.sent(false);
+        assert!(!gate.arrived(1, false), "A's document is not B's");
+        gate.started(2);
+        assert!(gate.arrived(2, false));
+        // The same with A cut off (cancelled) before B starts.
+        let mut gate = Gate::default();
+        gate.sent(false);
+        gate.started(1);
+        gate.sent(false);
+        assert!(!gate.arrived(1, true), "A's cancellation does not open it");
+        gate.started(2);
+        assert!(gate.arrived(2, false));
+    }
+
+    #[test]
+    fn a_redirect_counts_its_navigation_once() {
+        let mut gate = Gate::default();
+        gate.sent(false);
+        gate.sent(false);
+        gate.started(1);
+        gate.started(1);
+        assert!(!gate.arrived(1, false), "the first navigation, redirected, is still not the last sent");
+        gate.started(2);
+        assert!(gate.arrived(2, false));
     }
 }
