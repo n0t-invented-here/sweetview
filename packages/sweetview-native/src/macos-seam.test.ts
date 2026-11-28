@@ -66,6 +66,11 @@ describe("on macOS, until the macOS goal", () => {
     });
   });
 
+  test("unload() of the native package closes the library, for an application that never imports @n1h/sweetview", async () => {
+    const { r, exitCode } = await runFixture("macos-seam.ts", ["unload"]);
+    expect({ exitCode, importError: r.importError, calls: r.calls }).toEqual({ exitCode: 0, importError: null, calls: [["unload"]] });
+  });
+
   test("hooks, permissions and the any-thread calls go to the library, each when called", async () => {
     const { r } = await runFixture("macos-seam.ts", ["fake"]);
     expect(r.permissions).toEqual({ status: "granted", request: "missing", ready: true, needed: [1], autoRequest: false });
