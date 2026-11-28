@@ -785,7 +785,12 @@ impl Inner {
     // Cloned out, so the callback may unbind itself or destroy the webview.
     let callback = self.bindings.borrow().get(&call.name).filter(|binding| binding.generation == generation).map(|binding| binding.callback.clone());
     match callback {
-      Some(callback) => callback(&call.seq, &call.params),
+      Some(callback) => {
+        // A webview's callback is on the stack: a destroy from inside it takes the webview down
+        // once it has returned (D16), as the C++ library's binding withheld native teardown.
+        let _scope = CallbackScope::enter();
+        callback(&call.seq, &call.params);
+      }
       None if !call.seq.is_empty() => self.eval(&bridge::reply_eval(&call.seq, 1, &bridge::removed_binding_message(&call.name))),
       None => {}
     }

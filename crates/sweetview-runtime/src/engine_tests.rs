@@ -1196,3 +1196,36 @@ fn a_webview_whose_drop_script_is_refused_is_a_failed_setup() {
     }
   });
 }
+
+#[test]
+fn a_destroy_from_inside_a_bound_function_waits_until_it_has_returned() {
+  on_ui_thread(|runtime| {
+    let _finish = Finish(&runtime);
+    // W4 (D16): the C++ library's binding withheld native teardown while a native call was on
+    // the stack. A page's call to a bound function that destroys its webview: inside the call
+    // the webview's container is still there; once the call has returned it is gone.
+    let window = host_window("engine test: destroy inside a call");
+    let handle = window.handle();
+    let engine = Engine::create(false, Host::Fill(handle), None).expect("fill");
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let sink = seen.clone();
+    let target = engine.clone();
+    assert_eq!(
+      engine.bind("closeMe", Rc::new(move |_seq, _args| {
+        target.destroy();
+        sink.borrow_mut().push(BorrowedWindow::with_handle_value(handle, test_support::widget_children));
+      })),
+      ErrorCode::Ok
+    );
+    load(&runtime, &engine, PAGE);
+    engine.eval("closeMe()");
+    assert!(pump_until(&runtime, Duration::from_secs(5), || !seen.borrow().is_empty()), "the page called");
+    settle(&runtime, Duration::from_millis(300));
+    let inside = seen.borrow().first().copied().flatten();
+    let after = BorrowedWindow::with_handle_value(handle, test_support::widget_children);
+    eprintln!("-- containers inside the call {inside:?}, after it {after:?}");
+    assert_eq!(inside, Some(1), "inside the call the webview is still there");
+    assert_eq!(after, Some(0), "once the call has returned it is gone");
+    drop(window);
+  });
+}
