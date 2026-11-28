@@ -137,7 +137,8 @@ fn a_person_closes_a_framed_window_with_its_close_button_and_with_alt_f4() {
 /// Section 3 row "Per-pixel transparency of a `transparent` window": the screen through a
 /// frameless `transparent` window whose webview has a transparent background, as `WebView.attach`
 /// gives one (alpha 0), over a window of a known colour: the page's opaque square shows its own
-/// colour, and everywhere else the window behind shows through.
+/// colour at its four corners and its centre, and the window behind shows through just outside
+/// each of its sides and far from it.
 #[test]
 fn a_transparent_window_shows_its_pages_opaque_shape_and_the_window_behind_everywhere_else() {
   on_ui_thread(|runtime| {
@@ -158,17 +159,27 @@ fn a_transparent_window_shows_its_pages_opaque_shape_and_the_window_behind_every
     let page = "<style>html,body{background:transparent;margin:0}#box{position:absolute;left:0;top:0;width:120px;height:120px;background:#ff00ff}</style><div id=box></div>";
     engine.navigate(&format!("data:text/html,{}", page.replace('#', "%23")));
     glass.show().expect("show");
-    let (inside, outside) = ((at.x + 60, at.y + 60), (at.x + 260, at.y + 180));
+    // The square is 120 CSS pixels at the window's top-left corner: in physical pixels, `side`.
+    let side = (120.0 * glass.scale()).round() as i32;
+    let (x0, y0, x1, y1) = (at.x, at.y, at.x + side - 1, at.y + side - 1);
+    // Inside the square: its four corners (two pixels in) and its centre.
+    let inside = [(x0 + 2, y0 + 2), (x1 - 2, y0 + 2), (x0 + 2, y1 - 2), (x1 - 2, y1 - 2), ((x0 + x1) / 2, (y0 + y1) / 2)];
+    // Just outside each side of it (its left and top sides are the window's edges, so the window
+    // behind shows there too), and far from it inside the transparent window.
+    let mid = ((x0 + x1) / 2, (y0 + y1) / 2);
+    let outside = [(x0 - 4, mid.1), (mid.0, y0 - 4), (x1 + 4, mid.1), (mid.0, y1 + 4), (at.x + at.width - 20, at.y + at.height - 20)];
     let pixel = |(x, y): (i32, i32)| os::screen_pixel(x, y);
-    pump_until(runtime.as_ref(), 8000, || pixel(inside) == Some(0xff_00_ff));
-    for (name, point) in [("inside", inside), ("outside", outside)] {
+    pump_until(runtime.as_ref(), 8000, || inside.iter().all(|&p| pixel(p) == Some(0xff_00_ff)));
+    for point in inside.iter().chain(outside.iter()) {
       let over = os::window_at(point.0, point.1);
       if over != glass.handle() && over != behind.handle() {
-        panic!("not run: another window ({over:#x}) is over the test's at {name} {point:?}");
+        panic!("not run: another window ({over:#x}) is over the test's at {point:?}");
       }
     }
-    pump_until(runtime.as_ref(), 3000, || pixel(outside) == Some(0x20_a0_40));
-    assert_eq!((pixel(inside), pixel(outside)), (Some(0xff_00_ff), Some(0x20_a0_40)), "the page's square, and the window behind through the rest");
+    pump_until(runtime.as_ref(), 3000, || outside.iter().all(|&p| pixel(p) == Some(0x20_a0_40)));
+    let read = |points: &[(i32, i32)]| points.iter().map(|&p| pixel(p)).collect::<Vec<_>>();
+    assert_eq!(read(&inside), vec![Some(0xff_00_ff); inside.len()], "the page's square at its corners and centre {inside:?}");
+    assert_eq!(read(&outside), vec![Some(0x20_a0_40); outside.len()], "the window behind just outside each side of the square, and far from it {outside:?}");
     engine.destroy();
     glass.dispose();
     behind.dispose();
@@ -203,14 +214,24 @@ fn a_held_button_freezes_click_through_across_a_hit_regions_edge_until_it_is_let
     os::send_left_button(true);
     pump_until(runtime.as_ref(), 100, || false);
     assert!(os::buttons_down() && !passing(), "pressed over the solid part");
+    // A sample counts only when the real cursor is where the test put it and the real left button
+    // is down, read together with the window's state: another session moving the pointer back, or
+    // letting go of the button, makes the crossing not a valid one.
+    let held_at = |x: i32, y: i32| {
+      let (cursor, down, solid) = (os::cursor(), os::key_is_down(0x01), !passing()); // VK_LBUTTON
+      if cursor != (x, y) || !down {
+        panic!("not run: the crossing was not a valid one at {x},{y}: the cursor read {cursor:?}, the left button {}", if down { "down" } else { "up" });
+      }
+      solid
+    };
     // Across the edge, the button still down: no flip.
     for x in (inside.0..=outside.0).step_by(20) {
       os::set_cursor(x, inside.1);
       pump_until(runtime.as_ref(), 30, || false);
-      assert!(!passing(), "the button is down at x {x}: the window stays solid");
+      assert!(held_at(x, inside.1), "the button is down at x {x}: the window stays solid");
     }
     pump_until(runtime.as_ref(), 200, || false);
-    assert!(!passing(), "held outside the region: still solid");
+    assert!(held_at(outside.0, outside.1), "held outside the region: still solid");
     // Let go: the next poll lets clicks through where there is no region.
     os::send_left_button(false);
     assert!(pump_until(runtime.as_ref(), 1000, passing), "let go outside the region: clicks fall through");
@@ -234,18 +255,42 @@ fn a_tab_frame_maximises_restores_and_snaps_with_win_and_the_arrows_and_has_its_
     let _back = InputBack::here();
     let area = crate::screen::primary().expect("primary").work_area;
     let start = Rect::new(area.x + 200, area.y + 120, 700, 480);
-    let window = Window::create(WindowInit { tab_strip_height: Some(40), bounds: Some(start), ..init("rt person snap") }).expect("tab frame");
+    if os::window_shadows_drawn() != Some(true) {
+      panic!("not run: the system draws no window shadows (\"Show shadows under windows\" is off or unreadable)");
+    }
+    // A white window behind the frame, larger than it: what the shadow darkens.
+    let behind = Window::create(WindowInit {
+      frame: false,
+      topmost: true,
+      no_activate: true,
+      background_color: Some("#ffffff".into()),
+      bounds: Some(Rect::new(start.x - 60, start.y - 60, start.width + 120, start.height + 120)),
+      ..init("rt person snap behind")
+    })
+    .expect("behind");
+    behind.show().expect("show");
+    let window = Window::create(WindowInit { tab_strip_height: Some(40), topmost: true, bounds: Some(start), ..init("rt person snap") }).expect("tab frame");
     let handle = window.handle();
     window.show().expect("show");
-    pump_until(runtime.as_ref(), 300, || false);
+    pump_until(runtime.as_ref(), 500, || false);
     let visible = || os::visible_frame(handle).expect("the visible frame");
     let (left, top, right, bottom) = visible();
     let outer = window.bounds();
-    assert!(
-      outer.x < left && outer.y <= top && outer.x + outer.width > right && outer.y + outer.height > bottom,
-      "the visible frame {:?} inside the window rectangle {outer:?}: the shadow's borders",
-      (left, top, right, bottom)
-    );
+    // The shadow: just below and just right of the visible frame, the white behind it reads darker.
+    let below = ((left + right) / 2, bottom + 3);
+    let beside = (right + 3, (top + bottom) / 2);
+    let mut shade = Vec::new();
+    for (name, (x, y)) in [("below", below), ("beside", beside)] {
+      let over = os::window_at(x, y);
+      if over != handle && over != behind.handle() {
+        panic!("not run: another window ({over:#x}) is over the test's {name} the frame at {x},{y}");
+      }
+      let Some(rgb) = os::screen_pixel(x, y) else { panic!("not run: no screen shows {x},{y}") };
+      shade.push((name, rgb));
+    }
+    let sum = |rgb: u32| (rgb >> 16) + ((rgb >> 8) & 0xff) + (rgb & 0xff);
+    assert!(shade.iter().all(|&(_, rgb)| sum(rgb) < 3 * 0xff), "the white behind reads darker just outside the visible frame (the shadow): {shade:x?}");
+    behind.dispose();
     // Win plus an arrow, with the frame holding the foreground for each.
     let win_and = |arrow: u16| {
       if !pump_until(runtime.as_ref(), 3000, || os::take_foreground(handle)) {
