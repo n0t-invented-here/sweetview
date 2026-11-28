@@ -570,6 +570,17 @@ pub fn uses_dark_title_bar(window: isize) -> Option<bool> {
   read.ok().map(|()| value != 0)
 }
 
+/// Whether the system draws shadows under windows ("Show shadows under windows",
+/// `SPI_GETDROPSHADOW`); `None` when it cannot be read.
+pub fn window_shadows_drawn() -> Option<bool> {
+  use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETDROPSHADOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+  let mut on = windows::core::BOOL::default();
+  let address = (&raw mut on).cast::<c_void>();
+  // SAFETY: `on` is a BOOL owned by this frame for the call to fill, as SPI_GETDROPSHADOW asks.
+  let read = unsafe { SystemParametersInfoW(SPI_GETDROPSHADOW, 0, Some(address), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+  read.ok().map(|()| on.as_bool())
+}
+
 /// The window's visible frame on the screen, as the compositor draws it (`DWMWA_EXTENDED_FRAME_BOUNDS`):
 /// its rectangle less the invisible resize borders that carry its shadow, as (left, top, right, bottom).
 pub fn visible_frame(window: isize) -> Option<(i32, i32, i32, i32)> {

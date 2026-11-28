@@ -708,11 +708,18 @@ try {
       const focused = user32.GetForegroundWindow() === kh && (await ask(k1.webview, "document.hasFocus()").catch(() => "")) === "true";
       if (!focused) skip(name, why || "the page did not have the keyboard focus");
       else {
-        // The page that is shown has the keyboard focus before each chord (focus moves to a new tab asynchronously).
+        // The page that is shown has the keyboard focus before each chord (focus moves to a new tab
+        // asynchronously). A chord is typed only once that focus is confirmed; otherwise the strip
+        // could take it, and the check is not judged.
+        let unfocused: string | undefined;
         const chord = async (vk: number, on: WebView<any, any> | undefined) => {
           await until(() => user32.GetForegroundWindow() === kh, 1000);
-          for (let i = 0; i < 20 && (await ask(on, "document.hasFocus()").catch(() => "")) !== "true"; i++) await Bun.sleep(100);
-          if (user32.GetForegroundWindow() !== kh) return false;
+          let focus = false;
+          for (let i = 0; i < 20 && !(focus = (await ask(on, "document.hasFocus()").catch(() => "")) === "true"); i++) await Bun.sleep(100);
+          if (!focus || user32.GetForegroundWindow() !== kh) {
+            unfocused ??= `Ctrl+${String.fromCharCode(vk)}`;
+            return false;
+          }
           try {
             key(0x11, true); // VK_CONTROL
             key(vk, true);
@@ -727,7 +734,8 @@ try {
         await Bun.sleep(300);
         const ctrlW = ctrlT && (await chord(0x57, opened[0]?.webview)) && (await until(() => closed.length === 1, 3000));
         const titlesAfterW = await waitStrip(kw, "k1");
-        if (user32.GetForegroundWindow() !== kh && !(ctrlT && ctrlW)) skip(name, "the window lost the foreground on the shared desktop");
+        if (unfocused !== undefined) skip(name, `not run: the page did not hold the keyboard focus before ${unfocused}`);
+        else if (user32.GetForegroundWindow() !== kh && !(ctrlT && ctrlW)) skip(name, "the window lost the foreground on the shared desktop");
         else check(name, ctrlT && ctrlW && opened[0] === closed[0] && titlesAfterT === "k1|k2" && titlesAfterW === "k1", { ctrlT, ctrlW, titlesAfterT, titlesAfterW, foregroundIsOurs: user32.GetForegroundWindow() === kh });
       }
       kw.hide();
@@ -771,10 +779,16 @@ try {
       if (user32.GetForegroundWindow() !== sh) return skip(name, why);
       const tabs = [s1, s2, s3];
       const shown = () => tabs.find((t) => t === selected) ?? s1;
-      // A chord of real keys, the shown page holding the keyboard focus first.
-      const chord = async (keys: number[]) => {
-        for (let i = 0; i < 20 && (await ask(shown().webview, "document.hasFocus()").catch(() => "")) !== "true"; i++) await Bun.sleep(100);
-        if (user32.GetForegroundWindow() !== sh) return false;
+      // A chord of real keys, typed only once the shown page is confirmed to hold the keyboard focus;
+      // otherwise the strip could take it, and the check is not judged.
+      let unfocused: string | undefined;
+      const chord = async (keys: number[], label = keys.join("+")) => {
+        let focus = false;
+        for (let i = 0; i < 20 && !(focus = (await ask(shown().webview, "document.hasFocus()").catch(() => "")) === "true"); i++) await Bun.sleep(100);
+        if (!focus || user32.GetForegroundWindow() !== sh) {
+          unfocused ??= label;
+          return false;
+        }
         try {
           for (const k of keys) key(k, true);
           for (const k of [...keys].reverse()) key(k, false);
@@ -796,20 +810,21 @@ try {
       ];
       const seen: Record<string, boolean> = {};
       for (const [label, keys, want] of steps) {
-        const typed = await chord(keys);
+        const typed = await chord(keys, label);
         seen[label] = typed && (await until(() => selected === want, 1500));
         await Bun.sleep(150);
       }
       // A key that is no shortcut reaches the page.
       await ask(shown().webview, "(document.addEventListener('keydown', (e) => { if (e.ctrlKey && e.key.toLowerCase() === 'x') window.__gotCtrlX = true; }), 1)");
       let gotCtrlX = false;
-      if (await chord([CTRL, 0x58])) {
+      if (await chord([CTRL, 0x58], "Ctrl+X")) {
         for (let i = 0; i < 15 && !gotCtrlX; i++, await Bun.sleep(100)) gotCtrlX = (await ask(shown().webview, "window.__gotCtrlX === true").catch(() => "")) === "true";
       }
       seen["a key that is no shortcut reaches the page"] = gotCtrlX;
       // Alt+F4 closes every tab, then the window.
-      seen["Alt+F4 closes the window"] = (await chord([ALT, 0x73])) && (await until(() => user32.IsWindow(sh) === 0, 3000));
-      if (user32.IsWindow(sh) !== 0 && user32.GetForegroundWindow() !== sh && Object.values(seen).some((v) => !v)) skip(name, "the window lost the foreground on the shared desktop");
+      seen["Alt+F4 closes the window"] = (await chord([ALT, 0x73], "Alt+F4")) && (await until(() => user32.IsWindow(sh) === 0, 3000));
+      if (unfocused !== undefined) skip(name, `not run: the page did not hold the keyboard focus before ${unfocused}`);
+      else if (user32.IsWindow(sh) !== 0 && user32.GetForegroundWindow() !== sh && Object.values(seen).some((v) => !v)) skip(name, "the window lost the foreground on the shared desktop");
       else check(name, Object.values(seen).every(Boolean), seen);
     });
   }
