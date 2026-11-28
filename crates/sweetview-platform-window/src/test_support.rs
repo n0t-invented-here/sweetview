@@ -173,10 +173,56 @@ fn hwnd_of(value: isize) -> HWND {
 
 // ---- messages and windows by handle value ---------------------------------------------
 
+/// A message [`send`] and [`post`] deliver. Each one's parameters are integers, so the window
+/// that takes it reads no parameter as an address; a message whose parameters point at memory has
+/// a helper of its own ([`send_file_drop`], [`open_popup_menu`], [`press_keys`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+  /// `WM_CLOSE`.
+  Close,
+  /// `WM_ACTIVATE`: `WA_ACTIVE` when true, `WA_INACTIVE` when false, naming no other window.
+  Activate(bool),
+  /// `WM_SYSCOMMAND` with the `SC_*` command and no cursor position.
+  SysCommand(usize),
+  /// `WM_NCLBUTTONDOWN` on the hit-test area `hit` (`HTCAPTION` and the like) at the screen point `at`.
+  NcLeftButtonDown { hit: usize, at: (i32, i32) },
+  /// `WM_NCHITTEST` at the screen point `at`.
+  NcHitTest { at: (i32, i32) },
+  /// The message the shell sends a tray icon's window (6002, the tray-icon crate's
+  /// `WM_USER_TRAYICON`), for icon 0, with the mouse message it reports (`WM_LBUTTONUP` and the like).
+  TrayIcon(isize),
+  /// The registered `TaskbarCreated` message Explorer broadcasts once the taskbar is recreated.
+  TaskbarCreated,
+}
+
+impl Message {
+  /// The message number and its two integer parameters.
+  fn parts(self) -> (u32, usize, isize) {
+    let point = |(x, y): (i32, i32)| (((y & 0xffff) << 16) | (x & 0xffff)) as isize;
+    match self {
+      Self::Close => (0x0010, 0, 0),
+      Self::Activate(on) => (0x0006, usize::from(on), 0),
+      Self::SysCommand(command) => (0x0112, command, 0),
+      Self::NcLeftButtonDown { hit, at } => (0x00a1, hit, point(at)),
+      Self::NcHitTest { at } => (0x0084, 0, point(at)),
+      Self::TrayIcon(mouse) => (6002, 0, mouse),
+      Self::TaskbarCreated => (registered_message("TaskbarCreated"), 0, 0),
+    }
+  }
+}
+
 /// Posts `message` to the window with handle value `window`, as the shell or another process
 /// would. False when the OS refused it (no such window, or a full queue).
-pub fn post(window: isize, message: u32, wparam: usize, lparam: isize) -> bool {
-  // SAFETY: `PostMessageW` validates the handle value; the parameters are integers.
+pub fn post(window: isize, message: Message) -> bool {
+  let (message, wparam, lparam) = message.parts();
+  post_integers(window, message, wparam, lparam)
+}
+
+/// `PostMessageW`, for this module's helpers, each of which passes only integer parameters.
+fn post_integers(window: isize, message: u32, wparam: usize, lparam: isize) -> bool {
+  // SAFETY: `PostMessageW` validates the handle value; the parameters are integers, which every
+  // caller (`post`, with a `Message`, and this module's typed helpers) passes only for messages
+  // that take integers.
   unsafe { PostMessageW(Some(hwnd_of(window)), message, WPARAM(wparam), LPARAM(lparam)) }.is_ok()
 }
 
@@ -539,12 +585,19 @@ pub fn keep_com_loaded_for_the_test_process() {
 
 // ---- read back from the OS ---------------------------------------------------------------
 
-/// Sends `message` with integer parameters to the window with handle value `window` and returns
-/// its answer, as the OS or another application would send it. Only for messages whose
-/// parameters are integers.
-pub fn send(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
-  // SAFETY: `SendMessageW` validates the handle value; the parameters are integers, which callers
-  // pass only for messages that take integers.
+/// Sends `message` to the window with handle value `window` and returns its answer, as the OS or
+/// another application would send it.
+pub fn send(window: isize, message: Message) -> isize {
+  let (message, wparam, lparam) = message.parts();
+  send_integers(window, message, wparam, lparam)
+}
+
+/// `SendMessageW`, for this module's helpers, each of which passes only integer parameters or a
+/// handle the message's receiver owns from then on.
+fn send_integers(window: isize, message: u32, wparam: usize, lparam: isize) -> isize {
+  // SAFETY: `SendMessageW` validates the handle value; the parameters are integers, which every
+  // caller (`send`, with a `Message`, and this module's typed helpers) passes only for messages
+  // that take integers or a handle.
   unsafe { SendMessageW(hwnd_of(window), message, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }.0
 }
 
@@ -707,7 +760,7 @@ pub fn shell_drop(paths: &[&str]) -> windows::Win32::Foundation::HGLOBAL {
 pub fn send_file_drop(window: isize, paths: &[&str]) -> bool {
   use windows::Win32::System::Memory::GlobalSize;
   let drop = shell_drop(paths);
-  send(window, WM_DROPFILES, drop.0 as usize, 0);
+  send_integers(window, WM_DROPFILES, drop.0 as usize, 0);
   // SAFETY: GlobalSize takes a handle value by value and only reports on it, 0 for a value that
   // names no block; nothing of ours is read or written.
   let size = unsafe { GlobalSize(drop) };
@@ -754,7 +807,7 @@ pub fn open_popup_menu() -> isize {
 
 /// The menu a popup menu window shows (`MN_GETHMENU`), as a handle value.
 pub fn menu_of_window(menu_window: isize) -> isize {
-  send(menu_window, 0x01e1, 0, 0)
+  send_integers(menu_window, 0x01e1, 0, 0)
 }
 
 fn hmenu_of(menu: isize) -> HMENU {
@@ -805,7 +858,7 @@ pub fn read_menu(menu: isize) -> Vec<MenuEntry> {
 /// Posts key presses to a popup menu window, which its menu loop takes as the keyboard.
 pub fn press_keys(menu_window: isize, keys: &[u16]) {
   for &key in keys {
-    post(menu_window, 0x0100, usize::from(key), 1); // WM_KEYDOWN
+    post_integers(menu_window, 0x0100, usize::from(key), 1); // WM_KEYDOWN
   }
 }
 
@@ -902,4 +955,117 @@ pub fn delete_shell_icon(window: isize, uid: u32) -> bool {
   let data = notify_icon_data(window, uid, NOTIFY_ICON_DATA_FLAGS(0));
   // SAFETY: `data` is a fully initialised NOTIFYICONDATAW on this frame for the call.
   unsafe { Shell_NotifyIconW(NIM_DELETE, &data) }.as_bool()
+}
+
+// ---- system menus of windows the application made, and the folder dialog ------------------
+
+impl OwnWindow {
+  /// A window of the application's own with a caption, a system menu, a minimise box and the
+  /// styles in `style` (`WS_THICKFRAME`, `WS_MAXIMIZEBOX`, ...), shown at `rect` and not activated,
+  /// as an application makes one outside Sweetview.
+  pub fn styled(title: &str, rect: (i32, i32, i32, i32), style: u32) -> Option<OwnWindow> {
+    use windows::Win32::UI::WindowsAndMessaging::{WINDOW_EX_STYLE, WINDOW_STYLE, WS_CAPTION, WS_MINIMIZEBOX, WS_SYSMENU};
+    Self::make(title, rect, WINDOW_EX_STYLE(0), WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WINDOW_STYLE(style), false, |_| {})
+  }
+}
+
+/// Greys the Close item of the window's own system menu, as an application that may not be
+/// closed does. False when the window has no system menu or the item was not there.
+pub fn disable_system_close(window: isize) -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::{EnableMenuItem, SC_CLOSE};
+  // SAFETY: the OS validates the handle value; `false` asks for the window's own menu, not a copy.
+  let menu = unsafe { GetSystemMenu(hwnd_of(window), false) };
+  if menu.is_invalid() {
+    return false;
+  }
+  // SAFETY: `menu` is the window's system menu, just read; the item and flags are constants.
+  let previous = unsafe { EnableMenuItem(menu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED) };
+  previous.0 != -1
+}
+
+/// The window's class name, as `GetClassNameW` reads it.
+pub fn class_of(window: isize) -> String {
+  use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+  let mut name = [0u16; 256];
+  // SAFETY: `name` is a buffer owned by this frame for the call; its length comes from the slice.
+  let length = unsafe { GetClassNameW(hwnd_of(window), &mut name) };
+  String::from_utf16_lossy(&name[..usize::try_from(length).unwrap_or(0)])
+}
+
+/// The dialog (class `#32770`) of this process titled `title`; 0 when there is none.
+pub fn own_dialog_titled(title: &str) -> isize {
+  own_top_level_windows().into_iter().find(|&window| class_of(window) == "#32770" && title_of(window) == title).unwrap_or(0)
+}
+
+/// The window's owner (`GW_OWNER`); 0 when it has none.
+pub fn owner_of(window: isize) -> isize {
+  use windows::Win32::UI::WindowsAndMessaging::{GetWindow, GW_OWNER};
+  // SAFETY: the OS validates the handle value and answers an error for one with no owner.
+  unsafe { GetWindow(hwnd_of(window), GW_OWNER) }.map_or(0, |owner| owner.0 as isize)
+}
+
+/// Types `path` into the folder dialog's folder field and presses its OK button, as a user does.
+/// The field is the common item dialog's Edit with control id 1152 (`edt1`), a visible direct
+/// child of the dialog; OK is its button with id 1 (`IDOK`). False when either is not there yet.
+pub fn choose_in_folder_dialog(dialog: isize, path: &str) -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, WM_SETTEXT};
+  // SAFETY: the OS validates the handle value; an error for an id no child has.
+  let child = |id: i32| unsafe { GetDlgItem(Some(hwnd_of(dialog)), id) }.map_or(0, |child| child.0 as isize);
+  let (edit, ok) = (child(1152), child(1));
+  // SAFETY: the OS validates the handle value; it reads no memory of ours.
+  if edit == 0 || ok == 0 || class_of(edit) != "Edit" || class_of(ok) != "Button" || !unsafe { IsWindowVisible(hwnd_of(edit)) }.as_bool() {
+    return false;
+  }
+  let text = HSTRING::from(path);
+  // SAFETY: `text` is a NUL-terminated wide string owned by this frame, alive for the whole
+  // (synchronous) call, which is what `WM_SETTEXT` reads.
+  unsafe { SendMessageW(hwnd_of(edit), WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize))) };
+  post_integers(ok, 0x00f5, 0, 0) // BM_CLICK
+}
+
+/// A system metric (`GetSystemMetrics`): `SM_CXSCREEN` (0), `SM_CMONITORS` (80), the virtual
+/// screen's `SM_XVIRTUALSCREEN` to `SM_CYVIRTUALSCREEN` (76 to 79), and the like.
+pub fn system_metric(index: i32) -> i32 {
+  use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SYSTEM_METRICS_INDEX};
+  // SAFETY: takes a metric index by value and touches no memory of ours; an unknown index answers 0.
+  unsafe { GetSystemMetrics(SYSTEM_METRICS_INDEX(index)) }
+}
+
+// ---- a DPI change, a menu's default item and selection, message-only windows ----------------
+
+/// Sends the window with handle value `window` a `WM_DPICHANGED` as the OS does when it moves to a
+/// screen of another scale: `dpi` in both words of wParam and, in lParam, the address of the
+/// rectangle (left, top, right, bottom) the system suggests. Returns the window's answer.
+pub fn send_dpi_changed(window: isize, dpi: u32, suggested: (i32, i32, i32, i32)) -> isize {
+  use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
+  let rect = RECT { left: suggested.0, top: suggested.1, right: suggested.2, bottom: suggested.3 };
+  let wparam = ((dpi & 0xffff) << 16 | (dpi & 0xffff)) as usize;
+  let address = (&raw const rect) as isize;
+  // SAFETY: `rect` is a RECT owned by this frame for the whole (synchronous) call; the message's
+  // lParam is its address, which the window's procedure only reads, as the OS sends it.
+  unsafe { SendMessageW(hwnd_of(window), WM_DPICHANGED, Some(WPARAM(wparam)), Some(LPARAM(address))) }.0
+}
+
+/// The command id of `menu`'s default item (`GetMenuDefaultItem` by command); `None` when it has
+/// none.
+pub fn menu_default_item(menu: isize) -> Option<u32> {
+  use windows::Win32::UI::WindowsAndMessaging::{GetMenuDefaultItem, GET_MENU_DEFAULT_ITEM_FLAGS};
+  // SAFETY: the OS validates the menu handle value and answers -1 (as a u32) for none.
+  let id = unsafe { GetMenuDefaultItem(hmenu_of(menu), 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)) };
+  (id != u32::MAX).then_some(id)
+}
+
+/// Selects the item at `position` of the menu a popup menu window shows (`MN_SELECTITEM`), as the
+/// keyboard does; Enter (see [`press_keys`]) then chooses it.
+pub fn select_menu_item(menu_window: isize, position: u32) {
+  send_integers(menu_window, 0x01e5, position as usize, 0);
+}
+
+/// The message-only window (`HWND_MESSAGE`) of class `class` titled `title`; 0 when there is none.
+pub fn message_window(class: &str, title: &str) -> isize {
+  use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+  let (class, title) = (HSTRING::from(class), HSTRING::from(title));
+  // SAFETY: the class and window names are NUL-terminated wide strings owned by this frame for
+  // the call; HWND_MESSAGE searches message-only windows.
+  unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, &title) }.map_or(0, |window| window.0 as isize)
 }

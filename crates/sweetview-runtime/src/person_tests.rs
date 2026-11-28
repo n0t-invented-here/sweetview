@@ -17,7 +17,6 @@ use crate::runtime::Runtime;
 use crate::window::{Window, WindowInit};
 use crate::Rect;
 
-const WM_NCHITTEST: u32 = 0x0084;
 const HTCLOSE: isize = 20;
 const VK_MENU: u16 = 0x12;
 const VK_F4: u16 = 0x73;
@@ -71,8 +70,7 @@ fn close_button(handle: isize, bounds: Rect) -> Option<(i32, i32)> {
   let mut hits = Vec::new();
   for y in bounds.y + 1..bounds.y + 60 {
     for x in (bounds.x + bounds.width - 120..bounds.x + bounds.width).step_by(2) {
-      let lparam = (((y as u32) & 0xffff) << 16 | ((x as u32) & 0xffff)) as isize;
-      if os::send(handle, WM_NCHITTEST, 0, lparam) == HTCLOSE {
+      if os::send(handle, os::Message::NcHitTest { at: (x, y) }) == HTCLOSE {
         hits.push((x, y));
       }
     }

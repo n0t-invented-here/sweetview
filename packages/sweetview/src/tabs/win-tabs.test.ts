@@ -23,7 +23,6 @@ import { fileURLToPath } from "node:url";
 type Check = { ok: boolean; detail?: unknown } | { skipped: string };
 
 const CHECKS = [
-  "system menu",
   "strip and page rectangles: the strip across the top, one tab over the page area",
   "a new tab is selected",
   "moving the window tells the strip's and every tab's webview",
@@ -93,11 +92,6 @@ const CHECKS = [
   "strip.drag and strip.resize do nothing while the left button is up",
   "focus returns to the page after a strip action",
   "file drops on the frame",
-  "topmost",
-  "opacity",
-  "hideFromTaskbar",
-  "noActivate",
-  "minimum size given as the outer frame",
   "a system frame follows the strip's report of the system theme",
   "an explicit appearance ignores the system",
   "tear-off: the new window takes the source's title, appearance, icon, resizable, topmost, opacity, hideFromTaskbar, noActivate and minimum size",

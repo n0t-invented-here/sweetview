@@ -41,5 +41,10 @@ mod reclaim_tests;
 pub use error::{Error, Result};
 /// Which binding owns this process, and this binding's own file (D50).
 pub use sweetview_platform_loop::process_owner::{binding_file, claim as claim_process};
+
+/// Webviews made through the public API, read back from the OS and the screen, with real keys.
+#[cfg(all(test, windows, feature = "webview"))]
+#[path = "engine_os_tests.rs"]
+mod engine_os_tests;
 pub use sweetview_window_logic::{Point, Rect, ResizeEdge};
 pub use runtime::{wake, Runtime, TimeoutId};

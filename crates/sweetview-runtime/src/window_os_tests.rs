@@ -23,8 +23,6 @@ use crate::{Rect, ResizeEdge};
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
-const WM_CLOSE: u32 = 0x0010;
-const WM_SYSCOMMAND: u32 = 0x0112;
 const SC_MINIMIZE: usize = 0xf020;
 const SC_MAXIMIZE: usize = 0xf030;
 const SC_RESTORE: usize = 0xf120;
@@ -81,7 +79,7 @@ fn until_desktop_is_ours(runtime: &Runtime, what: &str, ready: impl Fn() -> bool
       between();
     }
   }
-  panic!("refused to judge: {what}, after 5 attempts (the desktop is shared with other sessions); run again");
+  panic!("not run: {what}, after 5 attempts (the desktop is shared with other sessions); run again");
 }
 
 /// Puts the cursor back, and lets go of the left button if the test left it down, when dropped.
@@ -217,6 +215,49 @@ fn a_tab_frame_takes_topmost_resizability_opacity_taskbar_activation_and_minimum
   });
 }
 
+/// `win-tabs.ts` "window options on a tabbed window with tabs open": "system menu", "topmost",
+/// "opacity", "hideFromTaskbar", "noActivate" and "minimum size given as the outer frame", read
+/// once the strip and a tab are in the frame: child webviews at the frame's strip and page
+/// rectangles, where `win-tabs.ts` places them.
+#[cfg(feature = "webview")]
+#[test]
+fn a_tab_frame_with_its_strip_and_a_tab_open_keeps_its_system_menu_and_window_options() {
+  use crate::engine::{Bounds, Engine, Host};
+  crate::loop_tests::use_test_webview_profile();
+  on_ui_thread(|runtime| {
+    let window = Window::create(WindowInit {
+      topmost: true,
+      opacity: Some(0.75),
+      hide_from_taskbar: true,
+      no_activate: true,
+      min_width: Some(700),
+      min_height: Some(500),
+      ..tabbed("rt os tab options with tabs")
+    })
+    .expect("tabbed");
+    let handle = window.handle();
+    let frame = TabFrame::of(handle).expect("a tab frame");
+    let bounds = |r: Rect| Bounds { x: r.x, y: r.y, width: r.width.max(0) as u32, height: r.height.max(0) as u32 };
+    let strip = Engine::create(false, Host::Child(handle, bounds(frame.strip_rect())), None).expect("the strip");
+    let tab = Engine::create(false, Host::Child(handle, bounds(frame.page_rect())), None).expect("a tab");
+    strip.set_html("<!doctype html><p>strip</p>");
+    tab.set_html("<!doctype html><p>options</p>");
+    pump_until(runtime.as_ref(), 300, || false);
+
+    let menu = BorrowedWindow::with_handle_value(handle, |w| os::system_menu_enabled(w)).flatten();
+    assert!(menu.is_some(), "system menu");
+    let ex = ex_style(handle);
+    assert!(ex & WS_EX_TOPMOST != 0, "topmost");
+    assert!(ex & WS_EX_LAYERED != 0 && os::layered_attributes(handle).map(|(_, alpha, _)| alpha) == Some((0.75f64 * 255.0).round() as u8), "opacity");
+    assert!(ex & WS_EX_TOOLWINDOW != 0, "hideFromTaskbar");
+    assert!(ex & WS_EX_NOACTIVATE != 0, "noActivate");
+    assert_eq!(os::min_track_size(handle), (700, 500), "minimum size given as the outer frame");
+    tab.destroy();
+    strip.destroy();
+    window.dispose();
+  });
+}
+
 /// `window.test.ts` "contentSize is the page area in DIPs at the window's scale, centred on the
 /// primary work area and kept on it; a tabbed window's page is below its strip" (the framed case
 /// is `window_tests.rs`'s).
@@ -320,7 +361,7 @@ fn a_windows_background_colour_is_what_the_screen_shows_where_nothing_has_painte
       pump_until(runtime.as_ref(), 5000, || os::screen_pixel(at.0, at.1) == Some(want));
       let seen = os::screen_pixel(at.0, at.1);
       if seen != Some(want) && os::window_at(at.0, at.1) != window.handle() {
-        panic!("refused to judge: another window ({:#x}) covers the test's window at {at:?}; run again", os::window_at(at.0, at.1));
+        panic!("not run: another window ({:#x}) covers the test's window at {at:?}; run again", os::window_at(at.0, at.1));
       }
       seen
     };
@@ -405,7 +446,7 @@ fn the_systems_own_commands_report_maximise_changes_once_for_framed_frameless_an
     let (a, b) = (framed_seen.clone(), wrapper_seen.clone());
     framed.on_maximize_change(framed.id, Some(Rc::new(move |m| a.borrow_mut().push(m)))).expect("listener");
     wrapped.on_maximize_change(wrapped.id, Some(Rc::new(move |m| b.borrow_mut().push(m)))).expect("listener");
-    let command = |sc: usize| os::send(framed.handle(), WM_SYSCOMMAND, sc, 0);
+    let command = |sc: usize| os::send(framed.handle(), os::Message::SysCommand(sc));
     framed.show().expect("show");
     framed.toggle_maximize().expect("maximise");
     framed.toggle_maximize().expect("restore");
@@ -477,7 +518,7 @@ fn a_frameless_window_maximised_stays_maximised_when_moved_or_sized_and_its_next
 fn an_applications_own_popup_window_wrapped_after_maximise_and_minimise_reads_as_not_maximised() {
   on_ui_thread(|_runtime| {
     let own = os::OwnWindow::new("rt os own popup", (80, 80, 300, 200), |_| {}).expect("the application's own popup");
-    let command = |sc: usize| os::send(own.handle_value(), WM_SYSCOMMAND, sc, 0);
+    let command = |sc: usize| os::send(own.handle_value(), os::Message::SysCommand(sc));
     command(SC_MAXIMIZE);
     command(SC_MINIMIZE);
     let wrapped = Window::adopt(own.handle_value()).expect("adopt");
@@ -498,7 +539,7 @@ fn an_applications_own_popup_window_wrapped_after_maximise_and_minimise_reads_as
 fn an_applications_own_framed_window_wrapped_while_minimised_from_maximised_reports_only_the_real_change() {
   on_ui_thread(|_runtime| {
     let own = os::OwnWindow::framed("rt os own framed wrapped minimised", (60, 60, 300, 200), |_| {}).expect("the application's own framed window");
-    let command = |sc: usize| os::send(own.handle_value(), WM_SYSCOMMAND, sc, 0);
+    let command = |sc: usize| os::send(own.handle_value(), os::Message::SysCommand(sc));
     command(SC_MAXIMIZE);
     command(SC_MINIMIZE);
     let wrapped = Window::adopt(own.handle_value()).expect("adopt");
@@ -524,7 +565,7 @@ fn an_applications_own_framed_window_reports_each_maximise_change_of_the_systems
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
     wrapped.on_maximize_change(wrapped.id, Some(Rc::new(move |m| sink.borrow_mut().push(m)))).expect("listener");
-    let command = |sc: usize| os::send(own.handle_value(), WM_SYSCOMMAND, sc, 0);
+    let command = |sc: usize| os::send(own.handle_value(), os::Message::SysCommand(sc));
     command(SC_MAXIMIZE);
     assert_eq!((wrapped.is_maximized(), seen.borrow().clone()), (true, vec![true]));
     command(SC_MINIMIZE);
@@ -559,7 +600,7 @@ fn an_applications_own_window_reports_resize_move_close_and_drops_and_outlives_i
     wrapped.set_bounds(Rect::new(70, 80, 320, 210));
     assert!(seen.borrow().contains(&"resize 320x210".to_owned()), "{:?}", seen.borrow());
     assert!(seen.borrow().contains(&"move 70,80".to_owned()), "{:?}", seen.borrow());
-    os::send(handle, WM_CLOSE, 0, 0);
+    os::send(handle, os::Message::Close);
     assert!(seen.borrow().contains(&"close".to_owned()));
     assert!(own.is_alive(), "the listener took the request");
     let paths = [r"C:\example\one.txt", r"C:\example\two.txt"];
@@ -568,7 +609,7 @@ fn an_applications_own_window_reports_resize_move_close_and_drops_and_outlives_i
     wrapped.dispose();
     assert!(own.is_alive(), "dispose leaves the application's window alive");
     // Unhooked: the window's own procedure gets the close request again, and destroys the window.
-    os::send(handle, WM_CLOSE, 0, 0);
+    os::send(handle, os::Message::Close);
     assert_eq!(seen.borrow().iter().filter(|s| *s == "close").count(), 1);
     assert!(!own.is_alive());
   });
@@ -614,7 +655,7 @@ fn a_window_closed_with_no_listener_goes_and_the_loop_goes_on() {
     let closing = Window::create(init("rt os close me")).expect("window");
     let staying = Window::create(init("rt os stay alive")).expect("window");
     let handle = closing.handle();
-    os::send(handle, WM_CLOSE, 0, 0);
+    os::send(handle, os::Message::Close);
     assert!(!alive(handle));
     assert_eq!(tracked_count(handle), 0);
     assert!(alive(staying.handle()));
@@ -666,7 +707,7 @@ fn both_loop_modes_deliver_a_close_request_and_run_the_hit_region_poll() {
               next
                 .set_timeout(250, move || {
                   r2.borrow_mut().push(("outside", passing()));
-                  os::post(handle, WM_CLOSE, 0, 0);
+                  os::post(handle, os::Message::Close);
                 })
                 .expect("outside");
             })
@@ -832,9 +873,8 @@ fn the_os_runs_a_move_loop_here(runtime: &Rc<Runtime>, input: &InputBack) -> boo
     return false;
   }
   let from = outer(handle);
-  let at = (grip.0 & 0xffff) | ((grip.1 & 0xffff) << 16);
   let during = drag_by_the_move_loop(runtime, handle, grip, input, || {
-    os::send(handle, 0x00a1, 2, at as isize); // WM_NCLBUTTONDOWN, HTCAPTION
+    os::send(handle, os::Message::NcLeftButtonDown { hit: 2, at: grip }); // HTCAPTION
   });
   during.is_some_and(|r| (r.x, r.y) == (from.x + 60, from.y + 45))
 }
@@ -867,7 +907,7 @@ fn start_drag_hands_the_window_to_the_os_move_loop_until_the_button_is_released(
     let during = drag_by_the_move_loop(&runtime, handle, grip, &input, || window.start_drag());
     let moved = Rect::new(bounds.x + 60, bounds.y + 45, 300, 200);
     if during != Some(moved) && !the_os_runs_a_move_loop_here(&runtime, &input) {
-      panic!("refused to judge: the session's OS ran no move loop for the control window either; run again");
+      panic!("not run: the session's OS ran no move loop for the control window either; run again");
     }
     assert_eq!(during, Some(moved), "the window followed the cursor inside the move loop");
     assert_eq!(window.bounds(), moved);
@@ -911,7 +951,7 @@ fn a_maximised_frameless_window_dragged_by_start_drag_stays_maximised_and_its_ne
     let during = drag_by_the_move_loop(&runtime, handle, grip, &input, || window.start_drag());
     let moved = Rect { x: maximised.x + 60, y: maximised.y + 45, ..maximised };
     if during != Some(moved) && !the_os_runs_a_move_loop_here(&runtime, &input) {
-      panic!("refused to judge: the session's OS ran no move loop for the control window either; run again");
+      panic!("not run: the session's OS ran no move loop for the control window either; run again");
     }
     assert_eq!(during, Some(moved), "the window followed the cursor inside the move loop");
     assert_eq!(window.bounds(), moved);
@@ -964,7 +1004,7 @@ fn a_tab_frame_with_no_tab_paints_its_strip_and_page_in_the_appearances_colours(
       });
       let (ours, seen) = last.get();
       if !ours {
-        panic!("refused to judge: another window covers the frame on the shared desktop; run again");
+        panic!("not run: another window covers the frame on the shared desktop; run again");
       }
       assert_eq!(seen, want, "{appearance:?}: the strip and the page in their own colours, read where the frame is the window");
       frame.dispose();
@@ -1011,7 +1051,6 @@ fn a_tab_frame_keeps_its_title_system_styles_border_resize_edges_and_default_min
   const WS_SYSMENU: u32 = 0x0008_0000;
   const WS_MINIMIZEBOX: u32 = 0x0002_0000;
   const WS_CLIPCHILDREN: u32 = 0x0200_0000;
-  const WM_NCHITTEST: u32 = 0x0084;
   on_ui_thread(|_runtime| {
     let title = format!("rt os tab frame {}", std::process::id());
     let frame = Window::create(WindowInit { appearance: Appearance::Dark, ..tabbed(&title) }).expect("tabbed");
@@ -1028,7 +1067,7 @@ fn a_tab_frame_keeps_its_title_system_styles_border_resize_edges_and_default_min
     assert_eq!(outer.x + outer.width - (origin.0 + client_w), edge, "the right border");
     assert_eq!(outer.y + outer.height - (origin.1 + client_h), edge, "the bottom border");
 
-    let hit = |x: i32, y: i32| os::send(handle, WM_NCHITTEST, 0, (((y & 0xffff) << 16) | (x & 0xffff)) as isize);
+    let hit = |x: i32, y: i32| os::send(handle, os::Message::NcHitTest { at: (x, y) });
     let mid = (outer.x + outer.width / 2, outer.y + outer.height / 2);
     let right = outer.x + outer.width - 3;
     let bottom = outer.y + outer.height - 3;
@@ -1139,7 +1178,7 @@ fn a_topmost_overlay_as_the_first_window_of_a_process_started_hidden_is_shown_ab
     }
   }
   if let Some(why) = last.get("skipped") {
-    panic!("refused to judge: {why}; run again on a session with a visible taskbar");
+    panic!("not run: {why}; run again on a session with a visible taskbar");
   }
   assert_eq!(last["before"], 0, "no window of the process before the first Sweetview window: {last}");
   assert!(last["withIt"].as_u64().unwrap_or(0) > 1, "with it comes the loop's own hidden window: {last}");

@@ -286,7 +286,6 @@ try {
   // ---- the frame, read back from the OS ----------------------------------------------
   const win = make({ tabs: true, appearance: "dark" });
   const hwnd = BigInt(win.handle!);
-  check("system menu", user32.GetSystemMenu(hwnd, 0) !== 0n);
   const dpi = user32.GetDpiForWindow(hwnd);
   const scale = dpi / 96;
   const client = clientRect(hwnd);
@@ -901,18 +900,8 @@ try {
   check("file drops on the frame", JSON.stringify(delivered) === JSON.stringify([paths]) && kernel32.GlobalSize(drop) === 0n, delivered);
   offDrop();
 
-  // ---- window options on a tabbed window with tabs open ------------------------------------------
-  const opt = make({ tabs: true, topmost: true, opacity: 0.75, hideFromTaskbar: true, noActivate: true, minWidth: 700, minHeight: 500 });
-  await WebView.openTab(opt, page("options"));
-  const optHwnd = BigInt(opt.handle!);
-  const ex = exStyle(optHwnd);
-  const alpha = new Uint8Array(1);
-  user32.GetLayeredWindowAttributes(optHwnd, null, ptr(alpha), null);
-  check("topmost", (ex & WS_EX_TOPMOST) !== 0n);
-  check("opacity", (ex & WS_EX_LAYERED) !== 0n && alpha[0] === Math.round(0.75 * 255), alpha[0]);
-  check("hideFromTaskbar", (ex & WS_EX_TOOLWINDOW) !== 0n);
-  check("noActivate", (ex & WS_EX_NOACTIVATE) !== 0n);
-  check("minimum size given as the outer frame", JSON.stringify(minTrack(optHwnd)) === "[700,500]", minTrack(optHwnd));
+  // The window options on a tabbed window with tabs open (and its system menu) are proven in Rust:
+  // window_os_tests.rs, a_tab_frame_with_its_strip_and_a_tab_open_keeps_its_system_menu_and_window_options.
 
   // ---- appearance following the system -------------------------------------------------------------
   const sys = make({ tabs: true, appearance: "system" });

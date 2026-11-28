@@ -10,7 +10,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RUNNERS, scratch, type DesktopCtx } from "./row-runners";
-import { Window, installKeyboardHook, installMouseHook, quitEventLoop, runEventLoop } from "@n1h/sweetview-native";
+import { Window, quitEventLoop, runEventLoop } from "@n1h/sweetview-native";
 import { RawWebview as Webview } from "@n1h/sweetview";
 import { scheduleNativeTimeout } from "../../../packages/sweetview-native/src/internal";
 
@@ -30,7 +30,6 @@ const finish = (code: number) => {
 };
 // The whole run's limit: a native timeout, so it fires inside a modal loop too.
 scheduleNativeTimeout(240_000, () => {
-  releaseInput();
   os.endMenu();
   results["(run)"] = "error: the run passed its limit";
   finish(1);
@@ -98,138 +97,11 @@ const pageApp = () =>
     return { app, report };
   })());
 
-// ---- the input hooks: injected input over a window of the run's own ------------------------------------------------
-// Nothing is swallowed: a hook that swallows an up it gets in time, after the OS passed the down on
-// unseen (a hook past its time), leaves the button down for the whole desktop. Instead the cursor is
-// put over a topmost window of this run's own, so the clicks and the wheel land there; F24 (no
-// keyboard has it) goes to whichever window has the focus and means nothing to it. Each button or
-// key sent down is let go on every way out: the injection's own finally, the run's limit (released
-// first) and the process's exit.
-const held = new Set<string>();
-let sendRelease: (what: string) => void = () => {};
-function releaseInput(): void {
-  for (const what of [...held]) sendRelease(what);
-  held.clear();
-}
-process.on("exit", releaseInput);
-let hooks: Promise<{ mouse: number[]; keys: number[]; keyCodes: string[] }> | undefined;
-const hookRun = () =>
-  (hooks ??= (async () => {
-    const mouse: number[] = [];
-    const keys: number[] = [];
-    const keyCodes: string[] = [];
-    let recording = false;
-    const mouseHook = installMouseHook((m) => {
-      if (recording) mouse.push(m.event);
-      return false;
-    });
-    const keyHook = installKeyboardHook((k) => {
-      if (recording && k.raw === 0x87) {
-        keys.push(k.event);
-        keyCodes.push(k.code);
-      }
-      return false;
-    });
-    // The window the clicks land on: topmost, never activated, nothing in it acts on a click.
-    const target = new Window({ title: `sweetview compat input ${process.pid}`, noActivate: true, topmost: true, frame: false, bounds: { x: 200, y: 200, width: 240, height: 160 } });
-    target.show();
-    const targetHwnd = BigInt(target.handle!);
-    const original = os.cursor();
-    const { Screen } = await import("@n1h/sweetview-native");
-    // Another session's input on the shared desktop can be in the way: such an attempt is
-    // dropped and made again (up to four times), each with the desktop's buttons up first.
-    const allMouse = [0, 1, 2, 3, 4, 5, 6, 7];
-    try {
-      await Bun.sleep(300); // the hooks are in place before the first event
-      for (let attempt = 0; attempt < 4; attempt++) {
-        for (let i = 0; i < 30 && os.buttonsDown(); i++) await Bun.sleep(100);
-        os.injectCursorMove(320, 280, Screen.bounds());
-        await Bun.sleep(60);
-        if (os.buttonsDown() || os.windowAt(320, 280) !== targetHwnd) {
-          say(`hooks: attempt ${attempt + 1} not made: a button was down or another window was over the run's own`);
-          await Bun.sleep(700);
-          continue;
-        }
-        mouse.length = 0;
-        keys.length = 0;
-        keyCodes.length = 0;
-        await injectOnce();
-        if (allMouse.every((e) => mouse.includes(e)) && keys.length === 3) break;
-        say(`hooks: attempt ${attempt + 1} saw mouse ${JSON.stringify(mouse)} keys ${JSON.stringify(keys)}; another session's input may have been in the way`);
-        await Bun.sleep(700);
-      }
-    } finally {
-      releaseInput();
-      recording = false;
-      mouseHook.dispose();
-      keyHook.dispose();
-      target.dispose();
-      os.user32.SetCursorPos(original.x, original.y);
-    }
-    return { mouse, keys, keyCodes };
-
-    async function injectOnce() {
-      const rawMouse = (flags: number, data = 0) => {
-        const input = new Uint8Array(40);
-        const view = new DataView(input.buffer);
-        view.setUint32(0, 0, true); // INPUT_MOUSE
-        view.setInt32(16, data, true); // mouseData
-        view.setUint32(20, flags, true);
-        os.user32.SendInput(1, input, 40);
-      };
-      const rawKey = (up: boolean) => {
-        const input = new Uint8Array(40);
-        const view = new DataView(input.buffer);
-        view.setUint32(0, 1, true); // INPUT_KEYBOARD
-        view.setUint16(8, 0x87, true); // VK_F24
-        view.setUint32(12, up ? 0x2 : 0, true); // KEYEVENTF_KEYUP
-        os.user32.SendInput(1, input, 40);
-      };
-      // Each down's up: LEFTDOWN 0x2 -> 0x4, RIGHTDOWN 0x8 -> 0x10, MIDDLEDOWN 0x20 -> 0x40.
-      const ups: Record<number, number> = { 0x2: 0x4, 0x8: 0x10, 0x20: 0x40 };
-      sendRelease = (what) => (what === "F24" ? rawKey(true) : rawMouse(Number(what)));
-      recording = true;
-      try {
-        // A move onto the window, each button down and straight up again, one notch of the wheel.
-        os.injectCursorMove(321, 281, Screen.bounds());
-        await Bun.sleep(40);
-        for (const [down, up] of [[0x2, 0x4], [0x8, 0x10], [0x20, 0x40]] as const) {
-          held.add(String(ups[down]));
-          try {
-            rawMouse(down);
-            await Bun.sleep(30);
-          } finally {
-            rawMouse(up);
-            held.delete(String(up));
-          }
-          await Bun.sleep(30);
-        }
-        rawMouse(0x800, 120);
-        held.add("F24");
-        try {
-          rawKey(false);
-          await Bun.sleep(40);
-          rawKey(false); // held: a repeat
-          await Bun.sleep(40);
-        } finally {
-          rawKey(true);
-          held.delete("F24");
-        }
-        await until(() => keys.length >= 3 && mouse.includes(7), 2000);
-        await Bun.sleep(100);
-      } finally {
-        releaseInput();
-        recording = false;
-      }
-    }
-  })());
-
 const ctx: DesktopCtx = {
   os,
   tmp: work.tmp,
   until,
   pageApp,
-  hookRun,
   window(options = {}) {
     const win = new Window({ title: `sweetview compat row ${process.pid}`, noActivate: true, ...options });
     made.windows.push(win);

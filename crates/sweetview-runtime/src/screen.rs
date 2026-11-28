@@ -102,6 +102,29 @@ mod tests {
   use crate::runtime::testing::on_ui_thread;
   use crate::window::{Window, WindowInit};
 
+  /// `Screen.*`'s rows of docs/upgrading.md, against the OS's own numbers: the primary screen is
+  /// the OS's primary at the origin (`SM_CXSCREEN` by `SM_CYSCREEN`); there is one screen per
+  /// monitor (`SM_CMONITORS`); the virtual screen is `SM_XVIRTUALSCREEN` to `SM_CYVIRTUALSCREEN`;
+  /// the cursor is where `GetCursorPos` says; the screen at a point and of a window holds them.
+  #[test]
+  fn the_screens_are_the_oss_own_numbers() {
+    use sweetview_platform_window::test_support as os;
+    on_ui_thread(|_runtime| {
+      let primary = primary().expect("primary");
+      assert_eq!(primary.bounds, Rect::new(0, 0, os::system_metric(0), os::system_metric(1)), "the OS's primary screen at the origin");
+      assert_eq!(all().expect("screens").len(), usize::try_from(os::system_metric(80)).expect("a count"), "one screen per monitor");
+      let virtual_bounds = virtual_screen().expect("virtual screen");
+      assert_eq!(virtual_bounds, Rect::new(os::system_metric(76), os::system_metric(77), os::system_metric(78), os::system_metric(79)));
+      let (cursor, os_cursor) = (cursor().expect("cursor"), os::cursor());
+      assert!((cursor.x - os_cursor.0).abs() <= 2 && (cursor.y - os_cursor.1).abs() <= 2, "the cursor where GetCursorPos says: {cursor:?} {os_cursor:?}");
+      assert!(at(Point { x: 10, y: 10 }).expect("at").bounds.contains(Point { x: 10, y: 10 }), "the screen at a point holds it");
+      let window = Window::create(WindowInit { bounds: Some(Rect::new(100, 100, 300, 200)), ..Default::default() }).expect("window");
+      let of = of_window(window.handle()).expect("of");
+      assert!(of.bounds.contains(Point { x: 100, y: 100 }) && of.scale > 0.0, "the screen of a window holds it: {of:?}");
+      window.dispose();
+    });
+  }
+
   #[test]
   fn screens_without_a_window() {
     on_ui_thread(|_runtime| {
