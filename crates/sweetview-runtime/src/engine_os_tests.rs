@@ -653,6 +653,277 @@ fn a_transparent_page_shows_the_window_behind_it_on_the_screen_and_an_opaque_bac
   });
 }
 
+/// `app.test.ts` "a window's backgroundColor is what shows behind a page that paints nothing, and
+/// after its webview has gone; ... a tab of a tabbed window takes the window's backgroundColor behind
+/// its page too", on the screen. The webview is made as the binding makes it: with the colour
+/// `window::background_of` reads from the window it fills, or, for a tab, from its tabbed window.
+/// A page with a transparent background and a green stripe at its top (seen there, the webview is
+/// shown): below the stripe the screen shows the window's colour; with the webview destroyed, the
+/// window shows its colour everywhere.
+#[test]
+fn a_page_that_paints_nothing_shows_its_windows_background_colour_and_the_window_shows_it_once_the_webview_is_gone() {
+  const MARK: u32 = 0x00ff00;
+  const PAGE: &str = "<!doctype html><html style='background:transparent'><body style='margin:0;background:transparent'>\
+     <div style='height:16px;background:#00ff00'></div>\
+     <script>requestAnimationFrame(() => requestAnimationFrame(() => window.painted()));</script></body></html>";
+  with_webviews(|runtime| {
+    let tag = format!("sweetview engine os window colour {}", std::process::id());
+    // What the screen shows at a client point of `window`, judged only where the window is in front.
+    let at = |window: isize, x: i32, y: i32| {
+      let (px, py) = support::client_to_screen(window, x, y);
+      let there = desktop::top_level_at(px, py);
+      if there != window {
+        refuse_to_judge(&format!("the point ({px}, {py}) of the test's window is covered by {:?}", support::title_of(there)));
+      }
+      support::screen_pixel(px, py)
+    };
+    // Samples (top, middle) of `area` (client x, y, width, height) until they are `want` or 5 s pass.
+    let settled = |window: isize, area: (i32, i32, i32, i32), want: (Option<u32>, Option<u32>)| {
+      let (x, y, width, height) = area;
+      let mut seen = (None, None);
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while Instant::now() < deadline {
+        settle(runtime, Duration::from_millis(20));
+        seen = (at(window, x + width / 2, y + 8), at(window, x + width / 2, y + height / 2));
+        if seen == want {
+          break;
+        }
+      }
+      seen
+    };
+
+    let window = shown_window(WindowInit {
+      title: format!("{tag} plain"),
+      bounds: Some(Rect::new(140, 140, 360, 240)),
+      background_color: Some("#305070".into()),
+      topmost: true,
+      no_activate: true,
+      ..Default::default()
+    });
+    let handle = window.handle();
+    let colour = crate::window::background_of(handle);
+    assert_eq!(colour, Some((0x30, 0x50, 0x70)), "the binding's reading of the window's colour");
+    let view = Engine::create(false, Host::Fill(handle), colour).expect("webview");
+    let painted = record(&view, "painted");
+    open_page(&view, PAGE);
+    assert!(pump_until(runtime, Duration::from_secs(20), || !painted.borrow().is_empty()), "the page painted");
+    let (width, height) = support::client_size(handle);
+    let area = (0, 0, width, height);
+    assert_eq!(settled(handle, area, (Some(MARK), Some(0x305070))), (Some(MARK), Some(0x305070)), "the window's colour behind the page");
+    view.destroy();
+    assert_eq!(settled(handle, area, (Some(0x305070), Some(0x305070))), (Some(0x305070), Some(0x305070)), "the window's colour once the webview is gone");
+    window.dispose();
+
+    // A tab: a child webview over the page area of a tabbed window, with the tabbed window's colour.
+    let tabbed = shown_window(WindowInit {
+      title: format!("{tag} tabbed"),
+      bounds: Some(Rect::new(140, 140, 520, 340)),
+      background_color: Some("#507030".into()),
+      tab_strip_height: Some(40),
+      topmost: true,
+      no_activate: true,
+      ..Default::default()
+    });
+    let frame = tabbed.handle();
+    let page = crate::window::tab_frame::TabFrame::of(frame).expect("a tab frame").page_rect();
+    let bounds = engine::Bounds { x: page.x, y: page.y, width: page.width.max(0) as u32, height: page.height.max(0) as u32 };
+    let tab = Engine::create(false, Host::Child(frame, bounds), crate::window::background_of(frame)).expect("tab");
+    let painted = record(&tab, "painted");
+    open_page(&tab, PAGE);
+    assert!(pump_until(runtime, Duration::from_secs(20), || !painted.borrow().is_empty()), "the tab's page painted");
+    let area = (page.x, page.y, page.width, page.height);
+    assert_eq!(settled(frame, area, (Some(MARK), Some(0x507030))).1, Some(0x507030), "the tabbed window's colour behind the tab's page");
+    tab.destroy();
+    tabbed.dispose();
+  });
+}
+
+/// `app.test.ts` "a webview attached to a visible window with a backgroundColor, and a tab opened in
+/// a visible tabbed window, never show WebView2's white while they start, and the page paints during
+/// the interval sampled", on the screen. Sampled every 2 ms from a native interval (it fires inside
+/// the loops WebView2 pumps while it starts): the stripe's place and the middle of the page area.
+/// No white anywhere, the page's own stripe seen (so the interval sampled is the one the webview
+/// started and painted in), and the page area settled on the window's colour. Three windows, each in
+/// a place of its own, then a second tab of a visible tabbed window. Also `app.test.ts` "the start
+/// colour, in a process with no WEBVIEW2_DEFAULT_BACKGROUND_COLOR": this process must have none.
+#[test]
+fn a_webview_starting_in_a_visible_window_or_tab_never_shows_white_and_settles_on_the_windows_colour() {
+  if std::env::var_os("WEBVIEW2_DEFAULT_BACKGROUND_COLOR").is_some() {
+    refuse_to_judge("this process has WEBVIEW2_DEFAULT_BACKGROUND_COLOR set, which WebView2 starts with");
+  }
+  const COLOUR: u32 = 0x304050;
+  const STRIPE: u32 = 0xff00ff;
+  const WHITE: u32 = 0xffffff;
+  const PAGE: &str = "<!doctype html><html style='background:transparent'><body style='margin:0;background:transparent'>\
+     <div style='height:16px;background:#ff00ff'></div></body></html>";
+  const BLANK: &str = "<!doctype html><html style='background:transparent'><body style='background:transparent'></body></html>";
+  type Seen = Rc<RefCell<(Vec<Option<u32>>, Vec<Option<u32>>)>>;
+  with_webviews(|runtime| {
+    let tag = format!("sweetview engine os start colour {}", std::process::id());
+    // Samples (the stripe's place, the middle) of `window`'s client area below `top`.
+    let sampler = |window: isize, top: i32| -> (Seen, crate::runtime::TimeoutId) {
+      let seen: Seen = Rc::default();
+      let into = seen.clone();
+      let id = runtime
+        .set_interval(2, move || {
+          let (width, height) = support::client_size(window);
+          let stripe = support::client_to_screen(window, width / 2, top + 8);
+          let middle = support::client_to_screen(window, width / 2, top + (height - top) / 2);
+          let mut seen = into.borrow_mut();
+          seen.0.push(support::screen_pixel(stripe.0, stripe.1));
+          seen.1.push(support::screen_pixel(middle.0, middle.1));
+        })
+        .expect("sampler");
+      (seen, id)
+    };
+    let in_front = |window: isize, top: i32| {
+      let (width, height) = support::client_size(window);
+      for (x, y) in [support::client_to_screen(window, width / 2, top + 8), support::client_to_screen(window, width / 2, top + (height - top) / 2)] {
+        let there = desktop::top_level_at(x, y);
+        if there != window {
+          refuse_to_judge(&format!("the point ({x}, {y}) of the test's window is covered by {:?}", support::title_of(there)));
+        }
+      }
+    };
+    let judge = |what: &str, seen: &Seen| {
+      let seen = seen.borrow();
+      let white = seen.0.iter().chain(seen.1.iter()).any(|pixel| *pixel == Some(WHITE));
+      let stripe = seen.0.contains(&Some(STRIPE));
+      assert_eq!((white, stripe, seen.1.last().copied().flatten()), (false, true, Some(COLOUR)), "{what}: no white, the stripe seen, settled on the window's colour ({} samples)", seen.1.len());
+    };
+
+    for round in 0..3 {
+      // Each round in a place of its own: a window closed at the same place fades out over the next one.
+      let window = shown_window(WindowInit {
+        title: format!("{tag} {round}"),
+        bounds: Some(Rect::new(120 + round * 400, 160, 360, 260)),
+        background_color: Some("#304050".into()),
+        topmost: true,
+        no_activate: true,
+        ..Default::default()
+      });
+      let handle = window.handle();
+      settle(runtime, Duration::from_millis(400)); // the window's own fade-in, before the webview starts
+      in_front(handle, 0);
+      let (seen, id) = sampler(handle, 0);
+      let view = Engine::create(false, Host::Fill(handle), crate::window::background_of(handle)).expect("webview");
+      open_page(&view, PAGE);
+      pump_until(runtime, Duration::from_secs(15), || seen.borrow().0.contains(&Some(STRIPE)));
+      settle(runtime, Duration::from_millis(200));
+      runtime.clear_timeout(id);
+      in_front(handle, 0);
+      view.destroy();
+      window.dispose();
+      judge(&format!("window {round}"), &seen);
+    }
+
+    // A second tab opened in a visible tabbed window: its page area, below the strip.
+    let tabbed = shown_window(WindowInit {
+      title: format!("{tag} tabbed"),
+      bounds: Some(Rect::new(140, 480, 560, 380)),
+      background_color: Some("#304050".into()),
+      tab_strip_height: Some(40),
+      topmost: true,
+      no_activate: true,
+      ..Default::default()
+    });
+    let frame = tabbed.handle();
+    let page = crate::window::tab_frame::TabFrame::of(frame).expect("a tab frame").page_rect();
+    let bounds = engine::Bounds { x: page.x, y: page.y, width: page.width.max(0) as u32, height: page.height.max(0) as u32 };
+    let colour = crate::window::background_of(frame);
+    let first = Engine::create(false, Host::Child(frame, bounds), colour).expect("the first tab");
+    open_page(&first, BLANK);
+    settle(runtime, Duration::from_millis(600));
+    in_front(frame, page.y);
+    let (seen, id) = sampler(frame, page.y);
+    let second = Engine::create(false, Host::Child(frame, bounds), colour).expect("the second tab");
+    open_page(&second, PAGE);
+    pump_until(runtime, Duration::from_secs(15), || seen.borrow().0.contains(&Some(STRIPE)));
+    settle(runtime, Duration::from_millis(200));
+    runtime.clear_timeout(id);
+    in_front(frame, page.y);
+    second.destroy();
+    first.destroy();
+    tabbed.dispose();
+    judge("the second tab", &seen);
+  });
+}
+
+/// `app.test.ts` "a webview made from inside WebView.attach's creation of another (a native timer
+/// fires there) takes nothing of the other's colour". A native interval that runs while another
+/// window's webview is being made (one filling a window, then a tab's) makes a webview in a window
+/// of its own colour (green); the screen below its page's stripe shows green, never the other's.
+#[test]
+fn a_webview_made_from_inside_anothers_creation_takes_its_own_windows_colour() {
+  const GREEN: u32 = 0x30a050;
+  const STRIPE: u32 = 0xff00ff;
+  const PAGE: &str = "<!doctype html><html style='background:transparent'><body style='margin:0;background:transparent'>\
+     <div style='height:16px;background:#ff00ff'></div></body></html>";
+  with_webviews(|runtime| {
+    let tag = format!("sweetview engine os nested creation {}", std::process::id());
+    for (colour, tabbed) in [("#2040a0", false), ("#a02020", true)] {
+      let other = Window::create(WindowInit {
+        title: format!("{tag} other {colour}"),
+        bounds: Some(Rect::new(100, 140, 520, 340)),
+        background_color: Some(colour.into()),
+        tab_strip_height: tabbed.then_some(40),
+        no_activate: true,
+        ..Default::default()
+      })
+      .expect("the other window");
+      let plain = shown_window(WindowInit {
+        title: format!("{tag} own colour"),
+        bounds: Some(Rect::new(700, 140, 320, 220)),
+        background_color: Some("#30a050".into()),
+        topmost: true,
+        no_activate: true,
+        ..Default::default()
+      });
+      let (other_handle, plain_handle) = (other.handle(), plain.handle());
+      // Every native tick until one runs inside the other's creation; that one makes the webview.
+      let creating = Rc::new(Cell::new(false));
+      let made: Rc<RefCell<Option<Engine>>> = Rc::default();
+      let (during, into) = (creating.clone(), made.clone());
+      let tick = runtime
+        .set_interval(1, move || {
+          if during.get() && into.borrow().is_none() {
+            let view = Engine::create(false, Host::Fill(plain_handle), crate::window::background_of(plain_handle)).expect("the webview made inside");
+            *into.borrow_mut() = Some(view);
+          }
+        })
+        .expect("tick");
+      creating.set(true);
+      let other_view = if tabbed {
+        let page = crate::window::tab_frame::TabFrame::of(other_handle).expect("a tab frame").page_rect();
+        let bounds = engine::Bounds { x: page.x, y: page.y, width: page.width.max(0) as u32, height: page.height.max(0) as u32 };
+        Engine::create(false, Host::Child(other_handle, bounds), crate::window::background_of(other_handle))
+      } else {
+        Engine::create(false, Host::Fill(other_handle), crate::window::background_of(other_handle))
+      }
+      .expect("the other's webview");
+      creating.set(false);
+      runtime.clear_timeout(tick);
+      let view = made.borrow_mut().take().expect("a native tick ran inside the other's creation and made a webview there");
+      open_page(&view, PAGE);
+      let (mark, below) = (support::client_to_screen(plain_handle, 150, 8), support::client_to_screen(plain_handle, 150, 120));
+      let read = || (support::screen_pixel(mark.0, mark.1), support::screen_pixel(below.0, below.1));
+      // Judged only once the page has painted its stripe: before it, the screen says nothing of the
+      // browser's background.
+      pump_until(runtime, Duration::from_secs(20), || read().0 == Some(STRIPE));
+      if read().0 != Some(STRIPE) {
+        let there = desktop::top_level_at(mark.0, mark.1);
+        refuse_to_judge(&format!("the page's stripe never showed at {mark:?} (the window there is {:?})", support::title_of(there)));
+      }
+      pump_until(runtime, Duration::from_secs(3), || read().1 == Some(GREEN));
+      assert_eq!(read(), (Some(STRIPE), Some(GREEN)), "made inside the creation of a {} with {colour}: its own window's colour", if tabbed { "tab" } else { "webview" });
+      view.destroy();
+      other_view.destroy();
+      plain.dispose();
+      other.dispose();
+    }
+  });
+}
+
 // ---- requests ---------------------------------------------------------------------------------
 
 /// A page that fetches each path in turn and reports `[{path, status, body}]` to `done`.

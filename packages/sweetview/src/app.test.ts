@@ -6,7 +6,6 @@
 import { describe, expect, test } from "bun:test";
 import { createApp, WebView } from "./index";
 import { Window, closeToTrayOnLastWindow, onOpenUrl, pumpEvents } from "@n1h/sweetview-native";
-import { RawWebview, SizeHint } from "./raw-webview";
 import { emitActivationUrl } from "../../sweetview-native/src/internal";
 import { _resetActivationForTest } from "../../sweetview-native/src/activation";
 
@@ -193,48 +192,37 @@ describe.if(liveDesktop)("desktop startup & deferred RPC", () => {
 });
 
 describe.if(onWindows)("WebView & createApp (win32)", () => {
-  test("a window's backgroundColor is what shows behind a page that paints nothing, and after its webview has gone; createApp takes contentSize and backgroundColor", async () => {
+  // What the screen shows behind a page that paints nothing (the window's backgroundColor, also once
+  // the webview has gone, and a tab's tabbed window's) is proven in Rust, where the binding reads the
+  // colour of the window an engine is made in: engine_os_tests.rs
+  // a_page_that_paints_nothing_shows_its_windows_background_colour_and_the_window_shows_it_once_the_webview_is_gone.
+  // Here, TypeScript's part: attach makes the engine in its window, a tab asks for its tabbed window's
+  // colour (the strip does not), and createApp takes contentSize and backgroundColor.
+  test("attach makes the engine in its window and a tab asks for its tabbed window's colour; createApp takes contentSize and backgroundColor", async () => {
     const { clientSize, clientToScreen, screenPixel } = await import("../../sweetview-native/test/win32-os");
-    const win = new Window({ title: "app.test background", backgroundColor: "#305070", topmost: true, noActivate: true, contentSize: { width: 360, height: 240 } });
-    const hwnd = BigInt(win.handle!);
-    // The page draws a green stripe at its top: seen there, the webview is shown, so the colour below is the browser's.
+    const { binding } = await import("./binding");
     const MARK = "#00ff00";
-    const sampled = () => {
-      const size = clientSize(hwnd);
-      const top = clientToScreen(hwnd, size.width >> 1, 8);
-      const middle = clientToScreen(hwnd, size.width >> 1, size.height >> 1);
-      return { top: screenPixel(top.x, top.y), middle: screenPixel(middle.x, middle.y) };
-    };
-    const settle = (want: { top: string; middle: string }) => {
-      let seen = { top: "", middle: "" };
-      const deadline = performance.now() + 5000;
-      do {
-        pumpEvents();
-        seen = sampled();
-        if (seen.top === want.top && seen.middle === want.middle) break;
-        Bun.sleepSync(20);
-      } while (performance.now() < deadline);
-      return seen;
-    };
-    let loaded = false;
-    let view: WebView | undefined;
+    // A stand-in whose prototype is the binding's class (its own statics are read-only), two of them wrapped.
+    const native = binding() as unknown as { Engine: Record<string, (...args: unknown[]) => unknown> };
+    const RealEngine = native.Engine;
+    const made: [string, unknown, unknown?][] = [];
+    const facade = Object.create(RealEngine);
+    Object.defineProperty(facade, "create", { value: (...args: unknown[]) => (made.push(["create", args[1]]), RealEngine.create!.apply(RealEngine, args)) });
+    Object.defineProperty(facade, "createChild", { value: (...args: unknown[]) => (made.push(["child", args[1], args[3]]), RealEngine.createChild!.apply(RealEngine, args)) });
+    native.Engine = facade;
+    const win = new Window({ title: "app.test background", backgroundColor: "#305070", noActivate: true });
+    const tabbed = new Window({ tabs: true, backgroundColor: "#507030", noActivate: true });
     try {
-      // A page with no background of its own: what shows is the browser's background behind it.
-      view = await WebView.attach(win, {
-        assets: { "index.html": htmlBytes(`<style>html,body{background:transparent;margin:0}#m{height:16px;background:${MARK}}</style><div id="m"></div><script>window.__sweetview_rpc("loaded", null)</script>`) },
-        uiMethods: { loaded: () => { loaded = true; } },
-      });
-      win.show();
-      pumpUntil(() => loaded, 15_000);
-      expect(loaded).toBe(true);
-      expect(settle({ top: MARK, middle: "#305070" })).toEqual({ top: MARK, middle: "#305070" });
+      const view = await WebView.attach(win, { assets: { "index.html": htmlBytes("<!doctype html>") } });
+      expect(made).toContainEqual(["create", BigInt(win.handle!)]);
       view.dispose();
-      view = undefined;
-      // The webview is gone (no stripe) and the window shows its colour everywhere.
-      expect(settle({ top: "#305070", middle: "#305070" })).toEqual({ top: "#305070", middle: "#305070" });
+      await WebView.openTab(tabbed, { title: "background", assets: { "index.html": htmlBytes("<!doctype html>") } });
+      const children = made.filter(([kind, host]) => kind === "child" && host === BigInt(tabbed.handle!)).map(([, , page]) => page === true);
+      expect(children.sort()).toEqual([false, true]);
     } finally {
-      view?.dispose();
+      native.Engine = RealEngine;
       win.dispose();
+      tabbed.dispose();
     }
 
     // createApp: the page area is contentSize at the screen's scale, and the browser shows backgroundColor behind the page.
@@ -270,35 +258,6 @@ describe.if(onWindows)("WebView & createApp (win32)", () => {
       app.dispose();
     }
 
-    // A tab of a tabbed window takes the window's backgroundColor behind its page too.
-    const tabbed = new Window({ tabs: true, backgroundColor: "#507030", topmost: true, noActivate: true, contentSize: { width: 520, height: 340 } });
-    const frame = BigInt(tabbed.handle!);
-    let tabLoaded = false;
-    try {
-      await WebView.openTab(tabbed, {
-        title: "background",
-        assets: { "index.html": htmlBytes(`<style>html,body{background:transparent;margin:0}</style><script>window.__sweetview_rpc("loaded", null)</script>`) },
-        uiMethods: { loaded: () => { tabLoaded = true; } },
-      });
-      tabbed.show();
-      pumpUntil(() => tabLoaded, 15_000);
-      expect(tabLoaded).toBe(true);
-      const size = clientSize(frame);
-      const { STRIP_HEIGHT } = await import("../../sweetview-native/src/win32/strip-shared");
-      const strip = Math.round(STRIP_HEIGHT * tabbed.scale());
-      let seen = "";
-      const deadline = performance.now() + 5000;
-      do {
-        pumpEvents();
-        const at = clientToScreen(frame, size.width >> 1, strip + ((size.height - strip) >> 1));
-        seen = screenPixel(at.x, at.y);
-        if (seen === "#507030") break;
-        Bun.sleepSync(20);
-      } while (performance.now() < deadline);
-      expect(seen).toBe("#507030");
-    } finally {
-      tabbed.dispose();
-    }
   }, 90_000);
 
   test("the browser's background is the colour of the window the page is in: through a wrapper of a coloured window, for a tab moved into another tabbed window, for a tab opened in a torn-off window", async () => {
@@ -477,186 +436,14 @@ describe.if(onWindows)("WebView & createApp (win32)", () => {
     }
   }, 60_000);
 
-  test("a webview attached to a visible window with a backgroundColor, and a tab opened in a visible tabbed window, never show WebView2's white while they start, and the page paints during the interval sampled", async () => {
-    // Review N9, and round 2's findings 8 and 9 and M7. Sampled while the webview starts: no white
-    // (WebView2's own default background) anywhere, the target page's own stripe seen during the
-    // sampling (so the interval sampled is the one it started and painted in), and the page area
-    // settled on the window's colour once it has. A page's own canvas, before its stylesheet applies,
-    // follows its colour scheme (#121212 in a dark one): that is the page's, not the browser's
-    // background (docs/native/windows.md says so). The colour is WebView2's before the webview is
-    // first shown.
-    const { clientSize, clientToScreen, screenPixel } = await import("../../sweetview-native/test/win32-os");
-    const { scheduleNativeTimeout } = await import("../../sweetview-native/src/internal");
-    const { STRIP_HEIGHT } = await import("../../sweetview-native/src/win32/strip-shared");
-    const colour = "#304050";
-    const STRIPE = "#ff00ff";
-    const stripePage = (loaded: () => void) => ({
-      assets: { "index.html": htmlBytes(`<style>html,body{background:transparent;margin:0}#m{height:16px;background:${STRIPE}}</style><div id="m"></div><script>window.__sweetview_rpc("loaded", null)</script>`) },
-      uiMethods: { loaded },
-    });
-    // Samples the stripe's place and the middle of the page area of `win` (below `top`), from native
-    // timers, which fire inside the loops WebView2 pumps while it starts.
-    const sampler = (win: Window, top: () => number) => {
-      const hwnd = BigInt(win.handle!);
-      const stripe = new Set<string>();
-      const middle = new Set<string>();
-      let lastMiddle = "";
-      let on = true;
-      const tick = () => {
-        if (!on) return;
-        const size = clientSize(hwnd);
-        const t = top();
-        const a = clientToScreen(hwnd, size.width >> 1, t + 8);
-        const b = clientToScreen(hwnd, size.width >> 1, t + ((size.height - t) >> 1));
-        stripe.add(screenPixel(a.x, a.y));
-        lastMiddle = screenPixel(b.x, b.y);
-        middle.add(lastMiddle);
-        scheduleNativeTimeout(2, tick);
-      };
-      return { start: tick, stop: () => void (on = false), stripe, middle, lastMiddle: () => lastMiddle };
-    };
-    const settle = (ms: number) => {
-      const until = performance.now() + ms;
-      pumpUntil(() => performance.now() > until, ms + 500);
-    };
-    for (let round = 0; round < 3; round++) {
-      // Each round in a place of its own: a window closed at the same place fades out over the next one.
-      const win = new Window({ title: `app.test start colour ${round}`, backgroundColor: colour, topmost: true, noActivate: true, bounds: { x: 120 + round * 400, y: 160, width: 360, height: 260 } });
-      const s = sampler(win, () => 0);
-      let view: WebView | undefined;
-      try {
-        win.show();
-        settle(400); // the window's own fade-in, before the webview starts
-        s.start();
-        let loaded = false;
-        view = await WebView.attach(win, stripePage(() => { loaded = true; }));
-        pumpUntil(() => loaded && s.stripe.has(STRIPE), 15_000);
-        settle(200);
-      } finally {
-        s.stop();
-        view?.dispose();
-        win.dispose();
-      }
-      const last = s.lastMiddle();
-      expect({ round, white: s.middle.has("#ffffff") || s.stripe.has("#ffffff"), stripeSeen: s.stripe.has(STRIPE), settled: last }).toEqual({ round, white: false, stripeSeen: true, settled: colour });
-    }
+  // A webview attached to a visible window with a backgroundColor, and a tab opened in a visible
+  // tabbed window, never show WebView2's white while they start, and settle on the window's colour:
+  // proven in Rust, engine_os_tests.rs
+  // a_webview_starting_in_a_visible_window_or_tab_never_shows_white_and_settles_on_the_windows_colour.
 
-    // A tab opened in a visible tabbed window: its page area, below the strip, as the tab starts.
-    const tabbed = new Window({ tabs: true, title: "app.test start colour tab", backgroundColor: colour, topmost: true, noActivate: true, bounds: { x: 140, y: 480, width: 560, height: 380 } });
-    const s = sampler(tabbed, () => Math.round(STRIP_HEIGHT * tabbed.scale()));
-    try {
-      // The first tab makes the strip and paints nothing (no stripe): the stripe seen is the second tab's.
-      let firstLoaded = false;
-      await WebView.openTab(tabbed, { title: "first", assets: { "index.html": htmlBytes(`<style>html,body{background:transparent;margin:0}</style><script>window.__sweetview_rpc("loaded", null)</script>`) }, uiMethods: { loaded: () => { firstLoaded = true; } } });
-      tabbed.show();
-      pumpUntil(() => firstLoaded, 15_000);
-      settle(400);
-      s.start();
-      let loaded = false;
-      await WebView.openTab(tabbed, { title: "second", ...stripePage(() => { loaded = true; }) });
-      pumpUntil(() => loaded && s.stripe.has(STRIPE), 15_000);
-      settle(200);
-    } finally {
-      s.stop();
-      tabbed.dispose();
-    }
-    expect({ white: s.middle.has("#ffffff") || s.stripe.has("#ffffff"), stripeSeen: s.stripe.has(STRIPE), settled: s.lastMiddle() }).toEqual({ white: false, stripeSeen: true, settled: colour });
-  }, 90_000);
-
-  test("a webview made from inside WebView.attach's creation of another (a native timer fires there) takes nothing of the other's colour", async () => {
-    // Review round 2's finding 2, round 3's D and round 4's P7. The tick that makes the second webview
-    // is proved to run inside the first's creation: the binding's Engine.create or Engine.createChild
-    // for the other window is on the stack (wrapped here, as popup-direction.ts wraps popupMenu). What
-    // it took is read from the screen: its window has a colour of its own (green), its page is
-    // transparent below a stripe, so the pixel below the stripe is the browser's background the
-    // binding applied, green and never the other window's.
-    const { scheduleNativeTimeout } = await import("../../sweetview-native/src/internal");
-    const { clientToScreen, screenPixel, windowAt } = await import("../../sweetview-native/test/win32-os");
-    const { binding } = await import("../../sweetview-native/src/binding");
-    const native = binding() as unknown as { Engine: Record<string, (...args: unknown[]) => unknown> };
-    const RealEngine = native.Engine;
-    let creating = 0;
-    const calls: { key: string; args: unknown[]; inside: boolean }[] = [];
-    const during = (key: string) => (...args: unknown[]) => {
-      calls.push({ key, args: args.map((a) => (typeof a === "bigint" ? String(a) : a)), inside: creating > 0 });
-      creating++;
-      try {
-        return RealEngine[key]!.apply(RealEngine, args);
-      } finally {
-        creating--;
-      }
-    };
-    // A stand-in whose prototype is the binding's class (its own statics are read-only): two of them wrapped.
-    const facade = Object.create(RealEngine);
-    for (const key of ["create", "createChild"]) Object.defineProperty(facade, key, { value: during(key) });
-    native.Engine = facade;
-    const inner = async (open: () => Promise<unknown>) => {
-      const plain = new Window({ title: "app.test own colour", backgroundColor: "#30a050", topmost: true, noActivate: true, bounds: { x: 700, y: 140, width: 320, height: 220 } });
-      let made: RawWebview | undefined;
-      calls.length = 0;
-      try {
-        // Every native tick until one runs inside the other creation; that one makes a webview in the plain window.
-        let done = false;
-        const tick = () => {
-          if (done) return;
-          if (creating > 0) {
-            done = true;
-            made = new RawWebview(false, { width: 300, height: 200, hint: SizeHint.NONE }, plain.handle);
-            return;
-          }
-          scheduleNativeTimeout(1, tick);
-        };
-        scheduleNativeTimeout(1, tick);
-        await open();
-        done = true;
-        const madeInside = calls.some((c) => c.inside);
-        // What the browser shows below its page's stripe, once the stripe is there.
-        // A data: URL: a page set with setHTML (NavigateToString) paints a canvas of its own in a dark scheme.
-        made?.navigate("data:text/html," + encodeURIComponent(`<style>html,body{background:transparent;margin:0}#m{height:16px;background:#ff00ff}</style><div id="m"></div>`));
-        plain.show();
-        const hwnd = BigInt(plain.handle!);
-        const [mark, below] = [clientToScreen(hwnd, 150, 8), clientToScreen(hwnd, 150, 120)];
-        const read = () => ({ mark: screenPixel(mark.x, mark.y), below: screenPixel(below.x, below.y) });
-        // Judged only once the page has painted its stripe: until then the screen shows the state
-        // before the page (or another window), which says nothing of the browser's background.
-        let seen = read();
-        for (const end = performance.now() + 20_000; seen.mark !== "#ff00ff" && performance.now() < end; Bun.sleepSync(20)) {
-          pumpEvents();
-          seen = read();
-        }
-        if (seen.mark !== "#ff00ff") {
-          const over = windowAt(mark.x, mark.y);
-          throw new Error(`not judged: the page's stripe never showed at ${mark.x},${mark.y} (read ${seen.mark}; the window there is ${over === hwnd ? "the test's own" : `0x${over.toString(16)}, not the test's`})`);
-        }
-        for (const end = performance.now() + 3000; seen.below !== "#30a050" && performance.now() < end; Bun.sleepSync(20)) {
-          pumpEvents();
-          seen = read();
-        }
-        return { madeInside, seen };
-      } finally {
-        made?.destroy();
-        plain.dispose();
-      }
-    };
-    try {
-      const blue = new Window({ title: "app.test blue attach", backgroundColor: "#2040a0", noActivate: true, bounds: { x: 100, y: 140, width: 320, height: 220 } });
-      try {
-        const r = await inner(() => WebView.attach(blue, { url: "about:blank" }));
-        expect(r).toEqual({ madeInside: true, seen: { mark: "#ff00ff", below: "#30a050" } });
-      } finally {
-        blue.dispose();
-      }
-      const red = new Window({ tabs: true, title: "app.test red tab", backgroundColor: "#a02020", noActivate: true, bounds: { x: 100, y: 400, width: 520, height: 340 } });
-      try {
-        const r = await inner(() => WebView.openTab(red, { title: "tab", url: "about:blank" }));
-        expect(r).toEqual({ madeInside: true, seen: { mark: "#ff00ff", below: "#30a050" } });
-      } finally {
-        red.dispose();
-      }
-    } finally {
-      native.Engine = RealEngine;
-    }
-  }, 90_000);
+  // A webview made from inside another's creation (a native timer fires there) takes nothing of the
+  // other's colour: proven in Rust, engine_os_tests.rs
+  // a_webview_made_from_inside_anothers_creation_takes_its_own_windows_colour.
 
   test("a tabbed window's strip is made without the page's backgroundColor, and its tabs with it", async () => {
     // Round 2's M5, and round 3's D: what each child webview of the frame asks the binding for when it
@@ -748,23 +535,6 @@ describe.if(onWindows)("WebView & createApp (win32)", () => {
       other.dispose();
       app.dispose();
     }
-  }, 120_000);
-
-  test("the start colour, in a process with no WEBVIEW2_DEFAULT_BACKGROUND_COLOR: no white while the webview starts, and the window's colour behind the page once it paints", async () => {
-    // Review round 2's finding 8, and round 3's D: a process of its own, whose environment has no
-    // override of WebView2's start colour (the variable is removed, not inherited). What the
-    // variable does when set is Microsoft's to say
-    // (docs/native/windows.md cites it); this machine could not show its colour, so no test claims it.
-    const fixture = new URL("../test/fixtures/start-background.ts", import.meta.url);
-    const env: Record<string, string | undefined> = { ...process.env };
-    delete env.WEBVIEW2_DEFAULT_BACKGROUND_COLOR;
-    const child = Bun.spawn([process.execPath, require("node:url").fileURLToPath(fixture)], { env, stdout: "pipe", stderr: "pipe" });
-    const out = await new Response(child.stdout).text();
-    await child.exited;
-    const line = out.split(/\r?\n/).find((l) => l.startsWith("RESULT "));
-    expect(line).toBeDefined();
-    const r = JSON.parse(line!.slice(7)) as { mark: string; below: string; during: string[] };
-    expect({ mark: r.mark, below: r.below, white: r.during.includes("#ffffff"), sampled: r.during.length > 0 }).toEqual({ mark: "#ff00ff", below: "#304050", white: false, sampled: true });
   }, 120_000);
 
   test("close-to-tray can intercept the default close on a createApp window", async () => {

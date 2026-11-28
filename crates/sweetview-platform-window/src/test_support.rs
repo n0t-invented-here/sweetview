@@ -996,3 +996,42 @@ pub fn system_metric(index: i32) -> i32 {
   // SAFETY: takes a metric index by value and touches no memory of ours; an unknown index answers 0.
   unsafe { GetSystemMetrics(SYSTEM_METRICS_INDEX(index)) }
 }
+
+// ---- a DPI change, a menu's default item and selection, message-only windows ----------------
+
+/// Sends the window with handle value `window` a `WM_DPICHANGED` as the OS does when it moves to a
+/// screen of another scale: `dpi` in both words of wParam and, in lParam, the address of the
+/// rectangle (left, top, right, bottom) the system suggests. Returns the window's answer.
+pub fn send_dpi_changed(window: isize, dpi: u32, suggested: (i32, i32, i32, i32)) -> isize {
+  use windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED;
+  let rect = RECT { left: suggested.0, top: suggested.1, right: suggested.2, bottom: suggested.3 };
+  let wparam = ((dpi & 0xffff) << 16 | (dpi & 0xffff)) as usize;
+  let address = (&raw const rect) as isize;
+  // SAFETY: `rect` is a RECT owned by this frame for the whole (synchronous) call; the message's
+  // lParam is its address, which the window's procedure only reads, as the OS sends it.
+  unsafe { SendMessageW(hwnd_of(window), WM_DPICHANGED, Some(WPARAM(wparam)), Some(LPARAM(address))) }.0
+}
+
+/// The command id of `menu`'s default item (`GetMenuDefaultItem` by command); `None` when it has
+/// none.
+pub fn menu_default_item(menu: isize) -> Option<u32> {
+  use windows::Win32::UI::WindowsAndMessaging::{GetMenuDefaultItem, GET_MENU_DEFAULT_ITEM_FLAGS};
+  // SAFETY: the OS validates the menu handle value and answers -1 (as a u32) for none.
+  let id = unsafe { GetMenuDefaultItem(hmenu_of(menu), 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)) };
+  (id != u32::MAX).then_some(id)
+}
+
+/// Selects the item at `position` of the menu a popup menu window shows (`MN_SELECTITEM`), as the
+/// keyboard does; Enter (see [`press_keys`]) then chooses it.
+pub fn select_menu_item(menu_window: isize, position: u32) {
+  send_integers(menu_window, 0x01e5, position as usize, 0);
+}
+
+/// The message-only window (`HWND_MESSAGE`) of class `class` titled `title`; 0 when there is none.
+pub fn message_window(class: &str, title: &str) -> isize {
+  use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+  let (class, title) = (HSTRING::from(class), HSTRING::from(title));
+  // SAFETY: the class and window names are NUL-terminated wide strings owned by this frame for
+  // the call; HWND_MESSAGE searches message-only windows.
+  unsafe { FindWindowExW(Some(HWND_MESSAGE), None, &class, &title) }.map_or(0, |window| window.0 as isize)
+}
