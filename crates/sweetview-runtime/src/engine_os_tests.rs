@@ -33,7 +33,6 @@ const ORIGIN: &str = "http://webview.localhost";
 const FRAMES: &str = "http://frames.webview.localhost";
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
-const WM_CLOSE: u32 = 0x0010;
 const VK_F12: u16 = 0x7b;
 /// A port nothing listens on: a navigation to it fails without a response.
 const REFUSED: &str = "http://127.0.0.1:9/";
@@ -222,7 +221,7 @@ fn an_own_window_is_a_real_window_each_size_hint_sizes_styles_or_bounds_and_clos
     let _watch = watchdog(Duration::from_secs(30), "run() after the own window's WM_CLOSE");
     runtime
       .set_timeout(300, move || {
-        assert!(support::post(hwnd, WM_CLOSE, 0, 0));
+        assert!(support::post(hwnd, support::Message::Close));
       })
       .expect("timeout");
     engine.run().expect("run");
@@ -1252,7 +1251,7 @@ fn f12_opens_the_developer_tools_with_debug_on_and_none_with_debug_off() {
         settle(runtime, Duration::from_millis(100));
       }
       if let Some(window) = devtools {
-        support::post(window, WM_CLOSE, 0, 0);
+        support::post(window, support::Message::Close);
       }
       assert_eq!(devtools.is_some(), debug, "debug {debug}: F12 opened the developer tools: {devtools:?}");
       engine.destroy();

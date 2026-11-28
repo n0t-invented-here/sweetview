@@ -49,6 +49,44 @@ fn run_loop(runtime: &Rc<Runtime>, mode: Mode, done: &Cell<bool>, pump_every: Du
   }
 }
 
+/// Set, with the mode's name, in the environment of a child process of this test executable.
+const MODE_CHILD: &str = "SWEETVIEW_RUNTIME_TEST_LOOP_MODE";
+
+/// Printed by a child that could not judge, with the reason; the parent runs it again.
+const NOT_RUN: &str = "NOT RUN: ";
+
+/// Runs `body` once per loop mode, each in a fresh child process of this test executable, as the
+/// TypeScript fixtures ran each mode in a process of its own: no state of one mode's run (the
+/// runtime, its tick thread, WebView2's environment, a tray icon) is there for the other's. In the
+/// child, `body` runs the mode its environment names; a failing assertion fails the child, and the
+/// parent fails with its output. A child that prints [`NOT_RUN`] (the shared desktop kept it from
+/// judging) is run again, up to three times; then the test says `not run` and why.
+fn in_a_fresh_process_per_mode(test: &str, body: impl Fn(Mode)) {
+  if let Ok(name) = std::env::var(MODE_CHILD) {
+    return body(if name == "blocking" { Mode::Blocking } else { Mode::Pumped });
+  }
+  for name in ["blocking", "pumped"] {
+    let mut reason = None;
+    for _ in 0..3 {
+      let output = std::process::Command::new(std::env::current_exe().expect("the test executable"))
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(MODE_CHILD, name)
+        .output()
+        .expect("the child process");
+      let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+      eprintln!("{name}: {stdout}");
+      assert!(output.status.success() && stdout.contains("1 passed"), "the {name} loop, in a process of its own:\n{stdout}\n{stderr}");
+      reason = stdout.split(NOT_RUN).nth(1).and_then(|rest| rest.lines().next()).map(str::to_owned);
+      if reason.is_none() {
+        break;
+      }
+    }
+    if let Some(reason) = reason {
+      panic!("not run: the {name} loop, in three processes of its own: {reason}");
+    }
+  }
+}
+
 /// Marks the run done; the blocking run is asked to end.
 fn finish(runtime: &Runtime, mode: Mode, done: &Cell<bool>) {
   done.set(true);
@@ -66,9 +104,6 @@ pub(crate) fn use_test_webview_profile() {
 
 // ---- a tray's menu, opened by a right click, with timers due (D38) -------------------------------
 
-/// The message `tray-icon` gives the shell for its icon's mouse events, with the mouse message
-/// in the low word of `lParam` (`tray-icon`'s own constant, not exported).
-const WM_USER_TRAYICON: u32 = 6002;
 const WM_RBUTTONDOWN: isize = 0x0204;
 const WM_RBUTTONUP: isize = 0x0205;
 
@@ -111,7 +146,7 @@ fn an_interval_set_just_before_a_right_click_ticks_inside_every_tray_menu_in_bot
   use crate::tray::{Tray, TrayInit};
   const ROUNDS: usize = 8;
   const FIRST_TICK_LIMIT: Duration = Duration::from_millis(250);
-  on_ui_thread(|runtime| {
+  in_a_fresh_process_per_mode("loop_tests::an_interval_set_just_before_a_right_click_ticks_inside_every_tray_menu_in_both_loop_modes", |only| on_ui_thread(|runtime| {
     let start = Instant::now();
     let armed = Arc::new(AtomicI64::new(-1));
     let rescues = Arc::new(AtomicUsize::new(0));
@@ -130,7 +165,8 @@ fn an_interval_set_just_before_a_right_click_ticks_inside_every_tray_menu_in_bot
       })
     };
     let mut report = Vec::new();
-    for mode in [Mode::Blocking, Mode::Pumped] {
+    {
+      let mode = only;
       let state = Rc::new(TrayMenuState::default());
       let (opening, armed_by_menu) = (state.clone(), armed.clone());
       let tray = Tray::new(TrayInit {
@@ -179,7 +215,7 @@ fn an_interval_set_just_before_a_right_click_ticks_inside_every_tray_menu_in_bot
             }
           })
           .expect("interval");
-        assert!(os::post(tray_window, WM_USER_TRAYICON, 0, WM_RBUTTONDOWN) && os::post(tray_window, WM_USER_TRAYICON, 0, WM_RBUTTONUP), "the right click was posted to the tray's window");
+        assert!(os::post(tray_window, os::Message::TrayIcon(WM_RBUTTONDOWN)) && os::post(tray_window, os::Message::TrayIcon(WM_RBUTTONUP)), "the right click was posted to the tray's window");
         let watch_id: Rc<Cell<Option<TimeoutId>>> = Rc::default();
         let (own_id, inner) = (watch_id.clone(), runtime.clone());
         let watch = runtime
@@ -225,7 +261,7 @@ fn an_interval_set_just_before_a_right_click_ticks_inside_every_tray_menu_in_bot
         assert!(played.first_tick.is_some_and(|first| first <= FIRST_TICK_LIMIT), "{mode:?} round {i}: the first tick came within {FIRST_TICK_LIMIT:?} of the opening: {played:?}");
       }
     }
-  });
+  }));
 }
 
 // ---- a busy interval and the application's own window (D38) --------------------------------------
@@ -260,10 +296,11 @@ fn a_busy_interval_leaves_the_applications_own_window_its_input_and_paint_in_bot
   const LIMIT: Duration = Duration::from_millis(100);
   const AT: (i32, i32, i32, i32) = (240, 240, 320, 220);
   const CENTRE: (i32, i32) = (AT.0 + AT.2 / 2, AT.1 + AT.3 / 2);
-  on_ui_thread(|runtime| {
+  in_a_fresh_process_per_mode("loop_tests::a_busy_interval_leaves_the_applications_own_window_its_input_and_paint_in_both_loop_modes", |only| on_ui_thread(|runtime| {
     let original = os::cursor();
     let mut report = Vec::new();
-    for mode in [Mode::Blocking, Mode::Pumped] {
+    {
+      let mode = only;
       let state = Rc::new(BusyState::default());
       let seen = state.clone();
       let own = Rc::new(
@@ -350,7 +387,7 @@ fn a_busy_interval_leaves_the_applications_own_window_its_input_and_paint_in_bot
         assert!(*waited <= LIMIT, "{mode:?}: a request waited {waited:?} behind the interval: input {input:?}, paint {paint:?}");
       }
     }
-  });
+  }));
 }
 
 // ---- the application's own modal loops, opened from a page's call (W1.8) ----------------------------
@@ -395,6 +432,10 @@ struct ModalState {
   inside_menu: Cell<Inside>,
   box_returned: Cell<bool>,
   menu_returned: Cell<Option<i32>>,
+  /// The test's own closer ended the popup menu (and not something else on the shared desktop).
+  menu_ended_by_test: Cell<bool>,
+  /// How long the popup menu was open.
+  menu_open_for: Cell<Duration>,
   /// What the other thread wrote, in the order the drains read it.
   frames: RefCell<Vec<String>>,
   done: Cell<bool>,
@@ -435,8 +476,9 @@ const DRAIN_TOKEN: u64 = 7801;
 fn page_calls_wakes_and_timeouts_are_served_inside_the_applications_own_modal_loops_in_both_loop_modes() {
   use crate::engine::{Engine, Host, SizeHint};
   use_test_webview_profile();
-  on_ui_thread(|runtime| {
-    for mode in [Mode::Blocking, Mode::Pumped] {
+  in_a_fresh_process_per_mode("loop_tests::page_calls_wakes_and_timeouts_are_served_inside_the_applications_own_modal_loops_in_both_loop_modes", |only| on_ui_thread(|runtime| {
+    {
+      let mode = only;
       let state = Rc::new(ModalState::default());
       let box_title = format!("sweetview runtime modal test {} {mode:?}", std::process::id());
       // The other thread: writes what it is asked to, then wakes the UI thread, as a Worker does.
@@ -541,7 +583,7 @@ fn page_calls_wakes_and_timeouts_are_served_inside_the_applications_own_modal_lo
               Rc::new(move || {
                 let found = os::window_titled(&title);
                 if found != 0 {
-                  os::post(found, 0x0010, 0, 0); // WM_CLOSE
+                  os::post(found, os::Message::Close);
                 }
               }),
             );
@@ -558,17 +600,21 @@ fn page_calls_wakes_and_timeouts_are_served_inside_the_applications_own_modal_lo
           "openMenu",
           Rc::new(move |seq, _| {
             state.open.set(Some(Modal::Menu));
+            let ended = state.clone();
             inside_loop(
               Modal::Menu,
-              Rc::new(|| {
+              Rc::new(move || {
+                ended.menu_ended_by_test.set(true);
                 end_menu_for_tests();
               }),
             );
+            let opened = Instant::now();
             // In front first, as an application does before `TrackPopupMenu`: a menu whose owner is
             // not in front is closed by the next activation anywhere on the shared desktop.
             let owner = Engine::from_id(id).map_or(0, |engine| engine.window_handle());
             os::take_foreground(owner);
             let chosen = os::own_popup_menu(owner);
+            state.menu_open_for.set(opened.elapsed());
             state.open.set(None);
             state.menu_returned.set(Some(chosen));
             reply(seq, "\"closed\"");
@@ -614,8 +660,15 @@ fn page_calls_wakes_and_timeouts_are_served_inside_the_applications_own_modal_lo
       assert!(state.box_returned.get(), "{mode:?}: the message box closed and returned");
       assert!(in_box.complete(), "{mode:?}: inside the message box, page calls were answered and seen by the page, a wake drained and a timeout fired: {in_box:?}");
       assert_eq!(state.menu_returned.get(), Some(0), "{mode:?}: the popup menu was ended with nothing chosen");
+      if !state.menu_ended_by_test.get() && !in_menu.complete() {
+        // The menu closed before the test's closer ran: an activation elsewhere on the shared
+        // desktop closes a menu (the foreground was not this process's to keep). What happens inside
+        // a menu that is not open cannot be judged.
+        println!("{NOT_RUN}{mode:?}: the popup menu was closed by something other than the test after {:?}: {in_menu:?}", state.menu_open_for.get());
+        return;
+      }
       assert!(in_menu.complete(), "{mode:?}: inside the popup menu, the same: {in_menu:?}");
       assert_eq!(*state.frames.borrow(), ["written while the box was open", "written while the menu was open"], "{mode:?}");
     }
-  });
+  }));
 }
