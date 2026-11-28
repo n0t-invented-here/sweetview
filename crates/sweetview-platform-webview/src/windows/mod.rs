@@ -182,7 +182,12 @@ impl WebviewExtras {
             scripts_registered: RefCell::new(None),
         });
         // On failure `inner` drops here, and with it every registration and filter made so far.
-        inner.register().map_err(|_| ErrorCode::Unspecified)?;
+        inner.register(webview).map_err(|_| ErrorCode::Unspecified)?;
+        // The drop script's wait pumped this thread's messages: a host that destroyed its window
+        // meanwhile took the webview's container with it, and nothing of it may be handed out.
+        if !webview.container_is_live() {
+            return Err(ErrorCode::InvalidState);
+        }
         Ok(Self { inner })
     }
 
@@ -481,7 +486,7 @@ impl Drop for WebviewExtras {
 }
 
 impl Inner {
-    fn register(self: &Rc<Self>) -> windows::core::Result<()> {
+    fn register(self: &Rc<Self>, webview: &Webview) -> windows::core::Result<()> {
         // Every request to either origin reaches the handler. Each filter is
         // owned: if anything below fails, the filters added so far are removed
         // as this frame unwinds its locals, with the handlers.
@@ -585,7 +590,17 @@ impl Inner {
         let handler = ScriptAdded::create(move |id| seen.set(Some(id.is_some())));
         self.add_script(FILE_DROP_SCRIPT, Some(&handler))?;
         drop(handler);
-        match self::pump::pump_while(|| registered.get().is_none()) {
+        #[cfg(any(test, feature = "test-support"))]
+        let mut during = test_support::DURING_DROP_SCRIPT_WAIT.with(|during| during.borrow_mut().take());
+        match self::pump::pump_while(|| {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(during) = during.take() {
+                during();
+            }
+            // A host that destroyed its window meanwhile took the container with it, and
+            // WebView2 then never answers: the wait ends, and the setup fails below.
+            registered.get().is_none() && webview.container_is_live()
+        }) {
             self::pump::PumpEnd::Done => {}
             // A `WM_QUIT` meanwhile ends the wait, consumed, as the controller's creation does.
             self::pump::PumpEnd::Quit | self::pump::PumpEnd::Failed => return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT)),

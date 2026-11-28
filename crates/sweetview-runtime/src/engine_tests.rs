@@ -1235,3 +1235,21 @@ fn a_destroy_from_inside_a_bound_function_waits_until_it_has_returned() {
     drop(window);
   });
 }
+
+#[test]
+fn a_window_destroyed_while_the_drop_script_is_awaited_gets_no_engine() {
+  on_ui_thread(|runtime| {
+    let _finish = Finish(&runtime);
+    // V3: the host destroys its window while creation waits (pumping) for the drop script's
+    // registration, after the controller is ready: the creation fails, and no engine is
+    // published whose container is gone.
+    let window = test_support::BareWindow::new("engine test: destroyed during setup");
+    let handle = window.handle_value();
+    let holder = Rc::new(RefCell::new(Some(window)));
+    let taken = holder.clone();
+    test_support::during_next_drop_script_wait(move || drop(taken.borrow_mut().take()));
+    let made = Engine::create(false, Host::Fill(handle), None);
+    assert!(holder.borrow().is_none(), "the window was destroyed during the wait");
+    assert!(made.is_err(), "no engine for a window that went during its setup");
+  });
+}
