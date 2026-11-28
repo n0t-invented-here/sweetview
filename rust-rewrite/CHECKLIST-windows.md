@@ -498,43 +498,76 @@ Source of truth for behaviour: the bindings repository's `docs/` and `test/`, an
 
 - [x] W8.1 The package holds the prebuilt binding for Windows x64 and the loader finds it after `bun add` from a packed tarball in an empty project.
 
-    `rust-rewrite/evidence/w8-packaging.txt`, `bun rust-rewrite/checks/pack-install.ts`: all eight packages packed; the native tarball holds `package/prebuilt/sweetview.win32-x64-msvc.node` and `binding.d.ts`; `bun install` of the tarballs in an empty project in the temp directory exits 0; a script there imports `@n1h/sweetview/native` and `@n1h/sweetview`, creates a window and reports:
+    ```
+    $ bun rust-rewrite/checks/pack-install.ts
+    packed 8 packages: n1h-sweetview-1.0.0.tgz, n1h-sweetview-build-1.0.0.tgz, n1h-sweetview-ipc-1.0.0.tgz, n1h-sweetview-ipc-electron-1.0.0.tgz, n1h-sweetview-ipc-tauri-1.0.0.tgz, n1h-sweetview-ipc-ws-1.0.0.tgz, n1h-sweetview-native-1.0.0.tgz, n1h-sweetview-settings-1.0.0.tgz
+    prebuilt files inside n1h-sweetview-native-1.0.0.tgz:
+      package/prebuilt/binding.d.ts
+      package/prebuilt/sweetview.win32-x64-msvc.node
+    prebuilt files inside n1h-sweetview-1.0.0.tgz:
+      package/prebuilt/binding.d.ts
+      package/prebuilt/sweetview-webview.win32-x64-msvc.node
+    PROBE {"platform":"win32-x64","bindingInstalled":true,"webviewBindingInstalled":true,"primaryScreenHasSize":true,"windowHandleIsBigint":true,"windowBounds":{"x":80,"y":80,"width":320,"height":200},"clipboardIsCallable":true,"rawWebviewIsAClass":true,"assetOrigin":"http://webview.localhost"}
+    OK: the packed native package and @n1h/sweetview carry their bindings and the loader finds them after install
+    ```
 
-    ```
-    PROBE {"platform":"win32-x64","bindingInstalled":true,"primaryScreenHasSize":true,"windowHandleIsBigint":true,"windowBounds":{"x":80,"y":80,"width":320,"height":200},"clipboardIsCallable":true,"rawWebviewIsAClass":true,"assetOrigin":"http://webview.localhost"}
-    OK: the packed native package carries the binding and the loader finds it after install
-    ```
+    The tarballs are installed with `bun install` into an empty project under the system temp directory; a script there imports `@n1h/sweetview/native` and `@n1h/sweetview`, makes a window and reports. Since the webview moved out of the native package, `@n1h/sweetview` carries a binding of its own (the webview), which the probe loads too.
 
 - [x] W8.2 `just compile` builds every demo that has the recipe. `just pack` lists what would publish.
 
-    `rust-rewrite/evidence/w8-compile-pack.txt`: `just compile` exits 0 and builds the four demos that have the recipe (`web-app`, `desktop-pet`, `menubar-only`, `menubar-notify`), each as a Windows executable, a macOS arm64 binary and its `.app` bundle. That the binding is inside each Windows executable is shown by `rust-rewrite/evidence/w1-compiled-alone.txt` (each runs copied alone into an empty folder), not by this file; that `demos/native-tabs` has no compile recipe is in the root `README.md`'s recipe table, not in this file.
-
     ```
+    $ just compile
+    bun build --compile --target=bun-windows-x64 ... --outfile dist/web-app-windows-x64.exe
+    bun build --compile --target=bun-darwin-arm64 ... --outfile dist/web-app-macos-arm64
+    wrote dist\Web App.app
+    bun build --compile --target=bun-windows-x64 ... --outfile dist/desktop-pet-windows-x64.exe
+    bun build --compile --target=bun-darwin-arm64 ... --outfile dist/desktop-pet-macos-arm64
+    wrote dist\Pet.app
+    bun build --compile --target=bun-windows-x64 ... --outfile dist/menubar-only-windows-x64.exe
+    bun build --compile --target=bun-darwin-arm64 ... --outfile dist/menubar-only-macos-arm64
+    wrote dist\Menubar Only.app
+    bun build --compile --target=bun-windows-x64 ... --outfile dist/menubar-notify-windows-x64.exe
+    bun build --compile --target=bun-darwin-arm64 ... --outfile dist/menubar-notify-macos-arm64
+    wrote dist\Menubar Notify.app
+    compile exit 0
     $ ls -la demos/*/dist/*.exe
-    127484928 demos/desktop-pet/dist/desktop-pet-windows-x64.exe
-    119138304 demos/menubar-notify/dist/menubar-notify-windows-x64.exe
-    118429696 demos/menubar-only/dist/menubar-only-windows-x64.exe
-    120235520 demos/web-app/dist/web-app-windows-x64.exe
-    ```
-
-    `just pack` exits 0, builds the binding first and lists what each of the eight packages would publish (`bun pm pack --dry-run`); the native package's list holds the binding and its declarations:
-
-    ```
-    packed 24.80KB prebuilt/binding.d.ts
-    packed 2.97MB prebuilt/sweetview.win32-x64-msvc.node
+    129579008 demos/desktop-pet/dist/desktop-pet-windows-x64.exe
+    121235456 demos/menubar-notify/dist/menubar-notify-windows-x64.exe
+    117586432 demos/menubar-only/dist/menubar-only-windows-x64.exe
+    122333184 demos/web-app/dist/web-app-windows-x64.exe
+    $ just pack
+    packed 28.34KB prebuilt/binding.d.ts
+    packed 2.78MB prebuilt/sweetview-webview.win32-x64-msvc.node
+    n1h-sweetview-1.0.0.tgz
+    Total files: 43
+    n1h-sweetview-build-1.0.0.tgz        Total files: 5
+    n1h-sweetview-ipc-1.0.0.tgz          Total files: 6
+    n1h-sweetview-ipc-electron-1.0.0.tgz Total files: 6
+    n1h-sweetview-ipc-tauri-1.0.0.tgz    Total files: 3
+    n1h-sweetview-ipc-ws-1.0.0.tgz       Total files: 4
+    packed 22.81KB prebuilt/binding.d.ts
+    packed 2.27MB prebuilt/sweetview.win32-x64-msvc.node
     n1h-sweetview-native-1.0.0.tgz
-    Total files: 60
+    Total files: 66
+    n1h-sweetview-settings-1.0.0.tgz     Total files: 4
+    pack exit 0
     ```
+
+    `just compile` builds the four demos that have the recipe (`web-app`, `desktop-pet`, `menubar-only`, `menubar-notify`), each as a Windows executable, a macOS arm64 binary and its `.app` bundle; `demos/native-tabs` has none, as the root `README.md`'s recipe table says. That the bindings are inside a Windows executable is `packages/sweetview/src/compiled-app.test.ts`, which runs the web-app's executable copied alone into an empty folder. `just pack` builds the bindings first and lists what each of the eight packages would publish.
 
 - [x] W8.3 `refreshWindowsIcons` and the rest of `packages/sweetview-build` work with no `bun:ffi`.
 
-    `rust-rewrite/evidence/w8-build.txt`: 12 pass, 0 fail, 2 skip (macOS-only signing). `refreshWindowsIcons` goes through the binding (`refreshShellIcons`), does nothing on another OS, a test asserts no source of `packages/sweetview-build` imports `bun:ffi`, and the refresh is seen arriving: "refreshWindowsIcons() reaches the shell: a window registered for SHCNE_ASSOCCHANGED receives the notification".
-
     ```
+    $ bun test packages/sweetview-build
+     13 pass
+     2 skip
+     0 fail
+    Ran 15 tests across 1 file.
     $ git grep -l "bun:ffi" -- packages/sweetview-build/src ':!*.test.ts' | wc -l
     0
     ```
 
+    `packages/sweetview-build/src/build.test.ts`: "goes through the native binding, with no bun:ffi in the build package" (no source of the package imports `bun:ffi`), "refreshWindowsIcons() reaches the shell: a window registered for SHCNE_ASSOCCHANGED receives the notification", and `writeIconFiles`'s test; the two skips are macOS-only signing.
 
 ## WT. IPC transports for Tauri 2 and Electron
 
