@@ -15,11 +15,11 @@ Items name today's API members to say which behaviour is meant. The API may chan
     ```
     $ git rev-parse pre-rust-rewrite
     0cb0f2e6c71f7c104537b2f82d50abd9b7546522
-    $ git push origin pre-rust-rewrite
-     * [new tag]         pre-rust-rewrite -> pre-rust-rewrite
     $ git ls-remote --tags origin pre-rust-rewrite
     0cb0f2e6c71f7c104537b2f82d50abd9b7546522	refs/tags/pre-rust-rewrite
     ```
+
+    The tag names the commit before the first change, and the remote has it.
 
 - [x] W0.2 Baseline recorded: `bun run typecheck` and `bun test` on that tag, output saved to `rust-rewrite/evidence/baseline-windows.txt`. Every test that passes here passes at the end.
 
@@ -27,7 +27,7 @@ Items name today's API members to say which behaviour is meant. The API may chan
 
 - [x] W0.3 A Cargo workspace exists at the repository root, under `crates/`. Each crate has one job that its `README.md` states in a sentence. The binding (the `napi` crate) and the logic crates forbid `unsafe`; only crates named `sweetview-platform` or `sweetview-platform-<name>` may hold it. The crate layout and the reason for each boundary are in `rust-rewrite/DECISIONS.md`.
 
-    The workspace is the root `Cargo.toml` (`members = ["crates/*"]`); twelve crates, each with a `README.md` whose first line after the title states its job. The layout and the reason for each boundary: `rust-rewrite/DECISIONS.md`, D1 and D2.
+    The workspace is the root `Cargo.toml` (`members = ["crates/*"]`); thirteen crates, each with a `README.md` whose first line after the title states its job. The layout and the reason for each boundary: `rust-rewrite/DECISIONS.md`, D1 and D2 (and D48 for the webview crate, which no longer uses `wry`).
 
     ```
     $ for c in crates/*/; do echo "$c: $(grep -m1 '^Job' $c/README.md)"; done
@@ -39,33 +39,35 @@ Items name today's API members to say which behaviour is meant. The API may chan
     crates/sweetview-platform-node/: Job: the export table of the binding, the items that carry the `#[napi]` attribute.
     crates/sweetview-platform-notify/: Job: desktop notifications with a click that comes back.
     crates/sweetview-platform-shell/: Job: the shell integrations that are one OS conversation each: clipboard text, URL schemes, single instance, icon refresh.
-    crates/sweetview-platform-webview/: Job: what the webview needs on top of `wry` that `wry` has no API for.
+    crates/sweetview-platform-webview/: Job: the webview on Windows, made and driven as the C++ fork's `win32_edge.hh` makes and drives it, and what Sweetview adds to it, through the typed WebView2 interfaces of `webview2-com`. `wry` is not used: its creation path sets and registers what the fork never did, with no way to leave it out (DECISIONS D48).
     crates/sweetview-platform-window/: Job: the window-level OS calls `tao` has no API for, and the events of any window by subclass.
     crates/sweetview-runtime/: Job: everything that lives on Sweetview's UI thread, with no JavaScript in sight.
+    crates/sweetview-shell-data/: Job: the data the shell integrations and notifications write, read and check, built and checked without an OS call.
     crates/sweetview-window-logic/: Job: what a window should do next, decided from cursor positions, button states and bounds.
     $ grep -n "^#!\[forbid(unsafe_code)\]" crates/*/src/lib.rs
     crates/sweetview-http/src/lib.rs:8:#![forbid(unsafe_code)]
     crates/sweetview-keycodes/src/lib.rs:16:#![forbid(unsafe_code)]
     crates/sweetview-napi/src/lib.rs:7:#![forbid(unsafe_code)]
     crates/sweetview-runtime/src/lib.rs:5:#![forbid(unsafe_code)]
+    crates/sweetview-shell-data/src/lib.rs:6:#![forbid(unsafe_code)]
     crates/sweetview-window-logic/src/lib.rs:6:#![forbid(unsafe_code)]
     ```
 
-    The binding's logic (`sweetview-napi`) and every logic crate forbid `unsafe`; the seven crates that do not are all named `sweetview-platform-<name>`. `sweetview-platform-node` holds no hand-written `unsafe`: it is the export table, split off because the `#[napi]` attribute's own expansion cannot compile under `forbid` (D2). The `unsafe` check of `bun rust-rewrite/verify.ts windows` enforces all of this on every run.
+    The binding's logic (`sweetview-napi`) and every logic crate forbid `unsafe`; the seven that do not are all named `sweetview-platform-<name>`. `sweetview-platform-node` holds no hand-written `unsafe`: it is the export table, split off because the `#[napi]` attribute's own expansion cannot compile under `forbid` (D2). The `unsafe` check of `bun rust-rewrite/verify.ts windows` enforces this on every run.
 
 - [x] W0.4 Every crate comes from crates.io at a version pinned in `Cargo.lock`. `cargo metadata` shows no git dependency and no path dependency outside this repository: no crate is forked.
 
     ```
     $ bun rust-rewrite/checks/cargo-sources.ts
-    packages in the dependency graph: 311 (cargo metadata --locked: Cargo.lock is current)
-    from crates.io: 299
+    packages in the dependency graph: 252 (cargo metadata --locked: Cargo.lock is current)
+    from crates.io: 239
     git dependencies: 0
     other registries: 0
-    path packages: 12: sweetview-http, sweetview-keycodes, sweetview-napi, sweetview-platform-input, sweetview-platform-loop, sweetview-platform-node, sweetview-platform-notify, sweetview-platform-shell, sweetview-platform-webview, sweetview-platform-window, sweetview-runtime, sweetview-window-logic
+    path packages: 13: sweetview-http, sweetview-keycodes, sweetview-napi, sweetview-platform-input, sweetview-platform-loop, sweetview-platform-node, sweetview-platform-notify, sweetview-platform-shell, sweetview-platform-webview, sweetview-platform-window, sweetview-runtime, sweetview-shell-data, sweetview-window-logic
     path packages outside this repository: 0
     versions of the crates the design names:
       tao: 0.38.0
-      wry: 0.58.2
+      wry: not a dependency yet
       muda: 0.22.0
       tray-icon: 0.27.0
       rfd: 0.18.0
@@ -77,29 +79,38 @@ Items name today's API members to say which behaviour is meant. The API may chan
     OK: no crate is forked
     ```
 
+    `wry` is no longer in the graph: the webview crate drives WebView2 itself (D48).
+
 - [x] W0.5 `just native` builds the binding for the host and places it where the loader finds it. `just check` builds it first.
 
-    `rust-rewrite/evidence/w0-build.txt`: `just native` runs `bunx napi build --platform --release --cwd packages/sweetview-native --manifest-path ../../crates/sweetview-platform-node/Cargo.toml --output-dir prebuilt --no-js --dts binding.d.ts`, which leaves `sweetview.win32-x64-msvc.node` and `binding.d.ts` in `packages/sweetview-native/prebuilt/`, the folder the loader's literal `require` names; a one-line script that loads it through `packages/sweetview-native/src/binding.ts` (the command is in the evidence file) prints `binding loaded: true exports: 56`. `just check` is declared as `check: native typecheck test` in the root `justfile`, and its run shows the build first:
+    Since decision D34 the recipe this item calls `just native` is the `build` recipe of the `native` module, `just native build`; it builds two bindings, one per package, each into the `prebuilt/` folder its package's loader `require`s by a literal path (`packages/sweetview-native/src/binding.ts` line 50, `packages/sweetview/src/binding.ts` line 19).
 
     ```
-    $ just check
-    exit code: 0
+    $ just native build
+    bun install --cwd ../..
+    bunx napi build --platform --release --no-default-features --target-dir ../../target/native-binding --manifest-path ../../crates/sweetview-platform-node/Cargo.toml --output-dir prebuilt --no-js --dts binding.d.ts
+        Finished `release` profile [optimized] target(s) in 0.21s
+    bunx napi build --platform --release --cwd ../sweetview --target-dir ../../target/webview-binding --manifest-path ../../crates/sweetview-platform-node/Cargo.toml --output-dir prebuilt --no-js --dts binding.d.ts
+        Finished `release` profile [optimized] target(s) in 0.18s
+    $ ls packages/sweetview-native/prebuilt/ packages/sweetview/prebuilt/
+    packages/sweetview-native/prebuilt/:
+    binding.d.ts
+    sweetview.win32-x64-msvc.node
+    packages/sweetview/prebuilt/:
+    binding.d.ts
+    sweetview-webview.win32-x64-msvc.node
+    $ grep -n "^check" justfile
+    26:check: native::build typecheck test
+    $ just -n check
+    bun install --cwd ../..
+    bunx napi build --platform --release --no-default-features --target-dir ../../target/native-binding ...
+    bunx napi build --platform --release --cwd ../sweetview --target-dir ../../target/webview-binding ...
     bun install
-    bun install v1.4.4 (38afee6c8)
-    bunx napi build --platform --release --cwd packages/sweetview-native --manifest-path ../../crates/sweetview-platform-node/Cargo.toml --output-dir prebuilt --no-js --dts binding.d.ts
-        Finished `release` profile [optimized] target(s) in 0.12s
     bun run typecheck
-    $ tsc --noEmit
     bun test
-    bun test v1.4.4 (38afee6c8)
-     472 pass
-     15 skip
-     0 fail
-     2100 expect() calls
-    Ran 487 tests across 45 files. [211.19s]
     ```
 
-    Since decision D34 the recipe this item calls `just native` is the `build` recipe of the `native` module, `just native build`, and `just check` is declared as `check: native::build typecheck test`.
+    `just check` builds both bindings first, then typechecks and tests (the dry run lists its steps in order; the run itself is the coordinator's full run of each landing).
 
 - [x] W0.6 A GitHub Actions workflow builds the binding and runs `cargo test`, `cargo clippy`, `bun run typecheck` and `bun test` on `windows-latest`.
 
