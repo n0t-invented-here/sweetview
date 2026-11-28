@@ -7,8 +7,9 @@
 
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { createHitRelay, createNotifier, createTray, Screen, setAppIcon, unpackRegions, Window, type MenuTemplate, type Notifier } from "@n1h/sweetview/native";
+// @n1h/sweetview first: it holds the process's binding, the one with the webview (D50).
 import { indexHtml, WebView, windowChromeEvents, windowChromeMethods, type Asset } from "@n1h/sweetview";
+import { createHitRelay, createNotifier, createTray, Screen, setAppIcon, unpackRegions, Window, type MenuTemplate, type Notifier } from "@n1h/sweetview/native";
 import type { WindowChromeMethodTable } from "@n1h/sweetview/window-chrome";
 import { demoWindowSize } from "../window-size";
 import { SettingsStore } from "@n1h/sweetview/settings-store";

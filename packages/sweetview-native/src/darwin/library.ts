@@ -17,11 +17,16 @@
 // load is kept and thrown by `library()`, at the first use of the webview, a hook or a permission,
 // never at the import of `@n1h/sweetview-native`.
 
+import { onUnload } from "../unload";
+
 let loaded: Record<string, unknown> | undefined;
 let failure: Error | undefined;
 if (process.platform === "darwin") {
   try {
     loaded = (await import("@n1h/sweetview-webview-bun")) as Record<string, unknown>;
+    // `unload()` closes the library, as it did at the tag, whether or not @n1h/sweetview is imported.
+    const library = loaded;
+    onUnload(() => (library.unload as () => void)());
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     failure = new Error(`sweetview: on macOS the webview needs the package @n1h/sweetview-webview-bun, which could not be loaded: ${reason}`);

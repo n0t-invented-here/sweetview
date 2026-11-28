@@ -5,6 +5,7 @@
 //
 //   bun test/fixtures/macos-seam.ts absent   the package is not installed
 //   bun test/fixtures/macos-seam.ts fake     the package is the stand-in below
+//   bun test/fixtures/macos-seam.ts unload   the stand-in, and only the native package's unload()
 //
 // Prints `RESULT <json>`.
 
@@ -88,6 +89,13 @@ try {
 }
 
 const result: Record<string, unknown> = { platform: process.platform, importError: imported };
+
+// An application that never imports @n1h/sweetview: unload() still closes the library (Z4).
+if (scenario === "unload" && native) {
+  native.unload();
+  console.log(`RESULT ${JSON.stringify({ ...result, calls })}`);
+  process.exit(0);
+}
 
 if (native && internal) {
   const { installMouseHook, installKeyboardHook, permissions } = native;

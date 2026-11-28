@@ -301,7 +301,8 @@ export function createChildWebview(debug: boolean, window: bigint, bounds: { x: 
 
 // What the native package's `unload()` releases: every webview made here that is still alive.
 onUnload(() => {
-  if (onDarwin) return darwin().unload();
+  // On macOS the native package's seam closes the library itself (review round 1 of the split, Z4).
+  if (onDarwin) return;
   for (const instance of [...instances]) instance.destroy();
 });
 

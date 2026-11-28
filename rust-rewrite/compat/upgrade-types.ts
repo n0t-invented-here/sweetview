@@ -348,6 +348,7 @@ import type { DarwinTabGroupController as NoPublic_DarwinTabGroupController___n1
 import type { FileDropHandler as FileDropHandler__sweetview } from "@n1h/sweetview";
 import type { RequestHandler as RequestHandler__sweetview } from "@n1h/sweetview";
 import type { Size as Size__sweetview } from "@n1h/sweetview";
+import type { WebviewHandle as WebviewHandle__sweetview } from "@n1h/sweetview";
 import type { WebviewRequest as WebviewRequest__sweetview } from "@n1h/sweetview";
 import type { WebviewResponse as WebviewResponse__sweetview } from "@n1h/sweetview";
 import type { WebviewResponseHead as WebviewResponseHead__sweetview } from "@n1h/sweetview";

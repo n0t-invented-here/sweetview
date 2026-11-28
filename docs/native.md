@@ -22,7 +22,13 @@ icon encoders from the same module.
 On Windows the OS entry points are Rust crates (`tao`, `muda`, `tray-icon`
 and this project's own `sweetview-platform-*` crates) compiled into one
 N-API binding, `prebuilt/sweetview.win32-x64-msvc.node`, which ships inside
-`@n1h/sweetview-native` and loads on the first call. `SWEETVIEW_NATIVE_PATH`
+`@n1h/sweetview-native`, has no webview, and loads on the first call.
+`@n1h/sweetview` ships the same calls with the webview
+(`prebuilt/sweetview-webview.win32-x64-msvc.node`), and a process loads one of
+the two for all its threads (D50). An application that uses both packages
+imports `@n1h/sweetview` before its first native call: a process whose first
+call loaded this package's binding has no webview, and `@n1h/sweetview` then
+throws saying so.  `SWEETVIEW_NATIVE_PATH`
 names a binding you built yourself. A clone of this repository does not
 contain the binding: `just native build` builds it from source with the Rust
 toolchain, and the recipes that run the demos and the tests build it first

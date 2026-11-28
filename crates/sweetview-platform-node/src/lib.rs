@@ -31,15 +31,23 @@ use napi_derive::napi;
 /// takes no `catch_unwind` attribute, so the panic is caught here and the load fails with an error.
 #[napi(module_exports)]
 pub fn on_load(_exports: napi::bindgen_prelude::Object, env: napi::Env) -> napi::Result<()> {
-  std::panic::catch_unwind(sweetview_napi::on_load).map_err(|_| napi::Error::from_reason("sweetview: the binding panicked while it was loading"))?;
+  let main_thread = sweetview_napi::is_main_js_thread(&env);
+  std::panic::catch_unwind(move || sweetview_napi::on_load(main_thread)).map_err(|_| napi::Error::from_reason("sweetview: the binding panicked while it was loading"))?;
   sweetview_napi::prepare_environment(env)
 }
 
-/// The file of the binding that owns this process: `file` when this is the process's first claim,
-/// else the file the first claim recorded, which the loader then uses on every thread (D50).
+/// The file of the binding that owns this process: this binding's own on the process's first
+/// claim, else the file the first claim recorded, which the loader then uses on every thread (D50).
 #[napi(catch_unwind)]
-pub fn claim_process(file: String) -> napi::Result<String> {
-  sweetview_napi::claim_process(&file)
+pub fn claim_process() -> napi::Result<String> {
+  sweetview_napi::claim_process()
+}
+
+/// This binding's own file, as the OS names the loaded module: the path on disk, or the file a
+/// compiled executable extracted it to (D50).
+#[napi(catch_unwind)]
+pub fn binding_file() -> napi::Result<String> {
+  sweetview_napi::binding_file()
 }
 
 /// True on the thread that loaded the binding first.

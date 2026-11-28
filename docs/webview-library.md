@@ -354,7 +354,9 @@ On Windows, `@n1h/sweetview-native` loads a binding on first use: the one
 `prebuilt/sweetview-webview.win32-x64-msvc.node` there), or else its own, a
 literal `require` of `prebuilt/sweetview.win32-x64-msvc.node`. Both are the
 form `bun build --compile` embeds in the executable, so an executable of
-`@n1h/sweetview` carries both and loads one. A `bun build --compile` for
+`@n1h/sweetview` carries both and loads one, for all its threads. An application that uses both packages imports `@n1h/sweetview` before its
+first native call: a process whose first call loaded the native package's
+binding has no webview, and `@n1h/sweetview` then throws saying so. A `bun build --compile` for
 Windows made without that file fails at build time with
 `Could not resolve: "../prebuilt/sweetview.win32-x64-msvc.node"`; a build for
 macOS does not need it. `SWEETVIEW_NATIVE_PATH`

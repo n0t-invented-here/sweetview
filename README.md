@@ -87,7 +87,9 @@ Name the major version, so the command cannot fall back to 0.2.1. On
 Windows a desktop application installs the package alone: the webview's
 binding, WebView2 driven by Rust, ships inside `@n1h/sweetview`, and the
 native package it depends on ships a binding of its own with no webview, which
-an application of `@n1h/sweetview-native` alone takes (D50).
+an application of `@n1h/sweetview-native` alone takes (D50). An application that uses both packages imports `@n1h/sweetview` before its
+first native call: a process whose first call loaded the native package's
+binding has no webview, and `@n1h/sweetview` then throws saying so.
 
 ```bash
 bun add @n1h/sweetview@^1.0.0
@@ -107,7 +109,10 @@ works without it, so a browser page, a web server or a tray-only app
 installs `@n1h/sweetview` alone on either OS.
 
 `SWEETVIEW_NATIVE_PATH` names a custom build of the Rust binding (a `.node`
-file); it is read once, when the binding first loads. On Windows it replaces
+file); it is read once, when the binding first loads, by both packages. For an
+application of `@n1h/sweetview` it must name a build with the webview (the
+binding `@n1h/sweetview` ships); one without it is refused with an error that
+says so. On Windows it replaces
 `WEBVIEW_PATH`, which has no effect there; see
 [Upgrading](docs/upgrading.md).
 

@@ -279,6 +279,23 @@ describe.skipIf(!onWindows)("Windows behaviour an application notices", () => {
     expect(String(failed.error)).toStartWith(`sweetview: the native binding could not be loaded from ${missing} (SWEETVIEW_NATIVE_PATH): `);
   }, 60_000);
 
+  // D50, review round 1 of the split (Z5): in an application that uses both packages the override is
+  // one, for both loaders, in either order of first call; one without the webview is refused clearly.
+  test("SWEETVIEW_NATIVE_PATH, in an application of both packages, is the binding of both loaders in either order; one without the webview is refused", async () => {
+    const dir = tempDir("binding");
+    const webview = join(dir, "custom-webview.node");
+    copyFileSync(join(root, "packages", "sweetview", "prebuilt", "sweetview-webview.win32-x64-msvc.node"), webview);
+    const nativeOnly = join(dir, "custom-native.node");
+    copyFileSync(join(root, "packages", "sweetview-native", "prebuilt", "sweetview.win32-x64-msvc.node"), nativeOnly);
+    const both = { facadeHasWebview: true, oneBinding: true, isTheOverride: true, screens: true };
+    expect({
+      nativeFirst: await runChild(fixture("native-path-order.ts"), ["native-first"], { SWEETVIEW_NATIVE_PATH: webview }),
+      facadeFirst: await runChild(fixture("native-path-order.ts"), ["facade-first"], { SWEETVIEW_NATIVE_PATH: webview }),
+    }).toEqual({ nativeFirst: both, facadeFirst: both });
+    const refused = await runChild(fixture("native-path-order.ts"), ["facade-first"], { SWEETVIEW_NATIVE_PATH: nativeOnly });
+    expect(String(refused.error)).toStartWith(`sweetview: the binding ${nativeOnly} (SWEETVIEW_NATIVE_PATH) has no webview: `);
+  }, 90_000);
+
   // "What changed for every application", the macOS engine: with @n1h/sweetview-webview-bun installed
   // (this workspace has it, for macOS), a compile for Windows bundles none of it, and one for macOS
   // bundles its sources and its native library. The bundled inputs are read from the metafile.
@@ -300,6 +317,30 @@ describe.skipIf(!onWindows)("Windows behaviour an application notices", () => {
     };
     expect(inputs("bun-windows-x64")).toEqual([]);
     expect(inputs("bun-darwin-arm64")).toEqual(["build/libwebview.dylib", "src/ffi.ts", "src/index.ts", "src/input-hooks.ts", "src/keyboard-hook.ts", "src/mouse-hook.ts", "src/permissions.ts", "src/webview.ts"]);
+  }, 300_000);
+
+  // D50, review round 1 of the split (Z9): the facade's binding is required as the native package's
+  // is, so a compile for Windows embeds both bindings and one for macOS embeds neither.
+  test("an executable of @n1h/sweetview embeds both Windows bindings for Windows and neither for macOS", () => {
+    const dir = tempDir("bindings");
+    const bindings = (target: string) => {
+      const meta = join(dir, `${target}.json`);
+      const built = Bun.spawnSync([process.execPath, "build", "--compile", `--target=${target}`, "--minify", `--metafile=${meta}`, "fixtures/facade-binding.ts", "--outfile", join(dir, target)], {
+        cwd: join(root, "rust-rewrite", "compat"),
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 120_000,
+      });
+      expect({ target, exit: built.exitCode, stderr: built.exitCode === 0 ? "" : built.stderr.toString() }).toEqual({ target, exit: 0, stderr: "" });
+      return Object.keys(JSON.parse(readFileSync(meta, "utf8")).inputs as Record<string, unknown>)
+        .filter((input) => input.endsWith(".node"))
+        .map((input) => input.split("/").pop()!)
+        .sort();
+    };
+    expect({ windows: bindings("bun-windows-x64"), macos: bindings("bun-darwin-arm64") }).toEqual({
+      windows: ["sweetview-webview.win32-x64-msvc.node", "sweetview.win32-x64-msvc.node"],
+      macos: [],
+    });
   }, 300_000);
 
   // "Exceptions thrown by your callbacks" (docs/native.md, docs/app.md) and its bullet and step in

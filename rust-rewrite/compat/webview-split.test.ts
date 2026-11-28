@@ -38,6 +38,16 @@ function webview2NamesIn(file: string): string[] {
   return ["CoreWebView2", "WebView2Loader", "wry", "WebView2 client dll", "WebView2 environment"].filter((name) => bytes.includes(name));
 }
 
+/** Every occurrence of `WebView2`, in any case, as one-byte or two-byte (UTF-16) text, with what surrounds it. */
+function anyWebView2In(file: string): string[] {
+  const bytes = readFileSync(file);
+  const found: string[] = [];
+  for (const [text, step] of [[bytes.toString("latin1"), 1], [bytes.toString("utf16le"), 2]] as const) {
+    for (const m of text.matchAll(/.{0,24}webview2.{0,24}/gis)) found.push(`${step === 1 ? "bytes" : "utf-16"}: ${m[0].replace(/[^\x20-\x7e]/g, ".")}`);
+  }
+  return found;
+}
+
 /** The Sweetview bindings a process has loaded, by file name. */
 function loadedBindings(pid: number): string[] {
   const listed = Bun.spawnSync(["powershell", "-NoProfile", "-Command", `(Get-Process -Id ${pid}).Modules | ForEach-Object { $_.FileName }`], { stdout: "pipe" });
@@ -69,6 +79,18 @@ async function bindingsLoadedBy(args: string[], cwd: string): Promise<string[]> 
 }
 
 describe("the webview is not in the native package (D50)", () => {
+  test("the pages say where the webview ships and state the import-first rule, and the demos import @n1h/sweetview before the native entry", () => {
+    const flat = (file: string) => readFileSync(join(root, file), "utf8").replace(/\s+/g, " ");
+    const RULE = "imports `@n1h/sweetview` before its first native call";
+    const pages = ["README.md", "docs/app.md", "docs/native.md", "docs/webview-library.md"];
+    const firstImport = (file: string, spec: RegExp) => readFileSync(join(root, file), "utf8").split(/\r?\n/).findIndex((line) => /^import /.test(line) && spec.test(line));
+    expect({
+      withoutRule: pages.filter((p) => !flat(p).includes(RULE)),
+      engineInNative: [...pages, "docs/README.md"].filter((p) => /(webview|Webview)[^.]{0,120}(ships inside|re-exported from) `@n1h\/sweetview-native`/.test(flat(p))),
+      nativeFirst: ["demos/desktop-pet/app.ts", "demos/menubar-notify/app.ts", "demos/web-app/app.ts"].filter((d) => firstImport(d, /from "@n1h\/sweetview"/) > firstImport(d, /from "@n1h\/sweetview\/native"/)),
+    }).toEqual({ withoutRule: [], engineInNative: [], nativeFirst: [] });
+  });
+
   test("the bundle of demos/menubar-only holds no webview module and no reference to the webview binding; an application of @n1h/sweetview holds both", async () => {
     expect({ menubarOnly: await bundleOf("demos/menubar-only/app.ts"), facade: await bundleOf("rust-rewrite/compat/fixtures/facade-binding.ts") }).toEqual({
       menubarOnly: { webviewModules: [], bindings: ["native"] },
@@ -78,6 +100,8 @@ describe("the webview is not in the native package (D50)", () => {
 
   test.skipIf(!onWindows)("the binding the native package ships holds no CoreWebView2, WebView2Loader, wry or WebView2 loader line; the facade's holds the loader's lines", () => {
     expect({ native: webview2NamesIn(NATIVE_BINDING), webview: webview2NamesIn(WEBVIEW_BINDING) }).toEqual({ native: [], webview: ["WebView2 client dll", "WebView2 environment"] });
+    // Not only the chosen names: no `WebView2` at all, in any case (review round 1, Z3).
+    expect({ native: anyWebView2In(NATIVE_BINDING), webviewHasSome: anyWebView2In(WEBVIEW_BINDING).length > 0 }).toEqual({ native: [], webviewHasSome: true });
   });
 
   test.skipIf(!onWindows)("demos/menubar-only running loads the native binding only", async () => {
@@ -105,6 +129,28 @@ describe("the webview is not in the native package (D50)", () => {
       rmSync(alone, { recursive: true, force: true });
     }
   }, 180_000);
+
+  test.skipIf(!onWindows)("a Worker of an application of @n1h/sweetview that imports only the native package calls the one runtime, from source and in the single-file executable copied alone", () => {
+    const fixture = join(import.meta.dir, "fixtures/compiled-worker");
+    const run = (cmd: string[], cwd: string) => {
+      const p = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe", timeout: 60_000, env: { ...process.env, SWEETVIEW_NATIVE_PATH: "" } });
+      const line = p.stdout.toString().split(/\r?\n/).find((l) => l.startsWith("RESULT "));
+      return line === undefined ? p.stdout.toString() + p.stderr.toString() : JSON.parse(line.slice(7));
+    };
+    const alone = mkdtempSync(join(tmpdir(), "sweetview-worker-alone-"));
+    try {
+      const exe = join(alone, "compiled-worker.exe");
+      const built = Bun.spawnSync([process.execPath, "build", "--compile", "app.ts", "worker.ts", "--outfile", exe], { cwd: fixture, stdout: "pipe", stderr: "pipe" });
+      if (built.exitCode !== 0) throw new Error(built.stdout.toString() + built.stderr.toString());
+      expect({ fromSource: run([process.execPath, "app.ts"], fixture), compiled: run([exe], alone), folder: readdirSync(alone) }).toEqual({
+        fromSource: { refused: "sweetview: this call must be made on the UI thread", sameBinding: true, mainHasWebview: true },
+        compiled: { refused: "sweetview: this call must be made on the UI thread", sameBinding: true, mainHasWebview: true },
+        folder: ["compiled-worker.exe"],
+      });
+    } finally {
+      rmSync(alone, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 /** Starts `args`, waits up to 40 s for its main window, and returns the window's title and the `.node` files it loaded. */

@@ -1,5 +1,6 @@
-// `unload()`: what it releases is made by `@n1h/sweetview`, which holds the webview (D50), and
-// registers itself here when it loads. With only this package loaded there is nothing to release.
+// `unload()`: what it releases registers itself here. On Windows that is `@n1h/sweetview`'s webviews
+// (D50); on macOS, until its goal, the native package's own seam closes the webview library, as at
+// the tag, whether or not `@n1h/sweetview` is imported.
 
 const unloaders = new Set<() => void>();
 

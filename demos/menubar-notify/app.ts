@@ -11,9 +11,10 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+// @n1h/sweetview first: it holds the process's binding, the one with the webview (D50).
+import { createApp, indexHtml, type App } from "@n1h/sweetview";
 import { closeToTrayOnLastWindow, createNotifier, createTray, Screen, setActivationPolicy, type MenuTemplate } from "@n1h/sweetview/native";
 import { demoWindowSize } from "../window-size";
-import { createApp, indexHtml, type App } from "@n1h/sweetview";
 import pageCss from "./build/frontend/main.css" with { type: "file" };
 import pageJs from "./build/frontend/main.js" with { type: "file" };
 import { TRAY_ICON } from "./icon";

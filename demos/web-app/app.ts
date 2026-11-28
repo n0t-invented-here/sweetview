@@ -7,9 +7,10 @@
 
 import type { ColorScheme, Events, FsChange, Methods, NotifyStatus, WatchStatus } from "web-app-backend/protocol";
 import { basename } from "node:path";
+// @n1h/sweetview first: it holds the process's binding, the one with the webview (D50).
+import { createApp, indexHtml, WEBVIEW_VERSION, type App } from "@n1h/sweetview";
 import { closeToTrayOnLastWindow, createNotifier, createTray, pickFolder, Screen, setAppIcon, setAppMenu, type Notifier } from "@n1h/sweetview/native";
 import { demoWindowSize } from "../window-size";
-import { createApp, indexHtml, WEBVIEW_VERSION, type App } from "@n1h/sweetview";
 import appCss from "./build/frontend/main.css" with { type: "file" };
 import appJs from "./build/frontend/main.js" with { type: "file" };
 import { APP_ICON, TRAY_ICON } from "./icon";

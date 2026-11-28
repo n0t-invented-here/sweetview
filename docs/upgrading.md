@@ -162,8 +162,12 @@ after them give every export its row.
 - **Environment variables.** `WEBVIEW_PATH`, which named a custom build of
   the C++ webview library, has no effect on Windows. `SWEETVIEW_NATIVE_PATH`
   names a custom build of the Rust binding (a `.node` file); it is read once,
-  when the binding first loads, and a file that cannot be loaded throws
+  when the binding first loads, by both packages, and a file that cannot be
+  loaded throws
   `sweetview: the native binding could not be loaded from <path> (SWEETVIEW_NATIVE_PATH): <reason>`.
+  For an application of `@n1h/sweetview` it must name a build with the webview
+  (the binding `@n1h/sweetview` ships); one without it throws
+  `sweetview: the binding <path> (SWEETVIEW_NATIVE_PATH) has no webview: …`.
 - **Handles.** `Window.handle` and `Webview.unsafeWindowHandle` are still
   the real `HWND` (the `NSWindow` pointer on macOS), for your own native
   calls. `Webview.unsafeHandle` is an opaque number that names the webview to
@@ -1795,6 +1799,7 @@ throws saying so.
 | `WEBVIEW_VERSION` | `import { WEBVIEW_VERSION } from "@n1h/sweetview"`; `WEBVIEW_VERSION === "0.12.0"` | unchanged: the C API version whose calls and error codes the class keeps |
 | `Webview` | `import { RawWebview } from "@n1h/sweetview"`; `new RawWebview(debug, size, window)` | the same class, as `RawWebview` of `@n1h/sweetview`, which has the webview (the native package has none: D50); the members that changed are in the next table |
 | `WebviewError` | `import { WebviewError } from "@n1h/sweetview"`; `new WebviewError(fn, code)` | unchanged |
+| `WebviewHandle` | `import type { WebviewHandle } from "@n1h/sweetview"` | the type of `RawWebview#unsafeHandle`: an opaque number that names the webview to the worker functions, not a pointer; from `@n1h/sweetview` with the class (D50) |
 | `WebviewRequest` | `import type { WebviewRequest } from "@n1h/sweetview"` | unchanged |
 | `WebviewResponse` | `import type { WebviewResponse } from "@n1h/sweetview"` | unchanged |
 | `WebviewResponseHead` | `import type { WebviewResponseHead } from "@n1h/sweetview"` | unchanged |

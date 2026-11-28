@@ -519,3 +519,7 @@ What the macOS goal inherits: the runtime's engine (`crates/sweetview-runtime/sr
 | the extras | `WebviewExtras::attach(&Webview, ExtrasOptions) -> Result<WebviewExtras, ErrorCode>`; `set_page_message_handler(Option<PageMessageHandler>)` where `PageMessageHandler = Rc<dyn Fn(&str)>` gets each string the page posts; `set_new_window_handler(Option<Rc<dyn Fn(String)>>) -> ErrorCode` (none set: the engine's own popup behaviour); the rest as before |
 
 Whether the macOS module builds on `wry` (re-added for macOS only), on `objc2-web-kit`, or on the C++ library's own behaviour as the measure, as Windows now does, is the macOS goal's choice; on Windows the measure was the C++ library's behaviour, step by step, and the engine tests in `engine_tests.rs` read it back for each kind of host.
+
+## 10. The webview left the native package on Windows (D50); macOS keeps the tag's arrangement
+
+On Windows the webview class and its companions are `@n1h/sweetview`'s, and the native package's binding has no webview. On macOS, until its goal, the native package's tarball still carries the macOS webview adapter (`packages/sweetview-native/src/darwin/webview.ts`), which `RawWebview` of `@n1h/sweetview` loads there through the native package's internal entry (`loadDarwinWebview`), and the native package's `unload()` closes the webview library itself (`darwin/library.ts`), as at the tag. The macOS goal moves the adapter to `@n1h/sweetview` with the webview, as on Windows, when it replaces the library; the review of the split declined that move for now.

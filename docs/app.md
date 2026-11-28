@@ -7,8 +7,11 @@ application's `Service`, and provides built-in native tabs and the Layer 2
 process. Install and the overview are in the [package README](../README.md).
 
 Each section below imports what it uses. On Windows the webview is WebView2
-driven by the Rust binding that ships inside `@n1h/sweetview-native`; nothing
-else is installed. On macOS, until the macOS goal of the Rust rewrite, the
+driven by the Rust binding that ships inside `@n1h/sweetview` (the native
+package's own binding has no webview, D50); nothing else is installed.
+An application that uses both packages imports `@n1h/sweetview` before its
+first native call: a process whose first call loaded the native package's
+binding has no webview, and `@n1h/sweetview` then throws saying so. On macOS, until the macOS goal of the Rust rewrite, the
 root module requires the native webview library from the optional peer
 `@n1h/sweetview-webview-bun` ([the webview](webview-library.md)).
 `WebView.attach` and `createApp` support Windows and macOS.
