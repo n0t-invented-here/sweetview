@@ -1125,9 +1125,15 @@ fn a_script_after_a_navigation_within_the_document_runs_at_once() {
     let url = serve_page(&engine, "first");
     engine.navigate(&url);
     assert!(pump_until(&runtime, Duration::from_secs(10), || reports.borrow().iter().any(|r| r.contains("ready first"))), "the page loaded");
-    for round in 0..3 {
+    // Spelt as WebView2 would not spell them: an upper-case scheme and host, the default port. Each stays in the document for WebView2.
+    let spellings = [
+      format!("{url}#part0"),
+      url.replace("http://webview.localhost", "HTTP://WEBVIEW.LOCALHOST") + "#upper",
+      url.replace("http://webview.localhost", "http://webview.localhost:80") + "#port",
+    ];
+    for (round, target) in spellings.iter().enumerate() {
       reports.borrow_mut().clear();
-      engine.navigate(&format!("{url}#part{round}"));
+      engine.navigate(target);
       engine.eval("report('after ' + location.hash + ' in ' + document.title)");
       let ran = pump_until(&runtime, Duration::from_secs(5), || reports.borrow().iter().any(|r| r.contains("after")));
       eprintln!("-- round {round}: {:?}", reports.borrow());
@@ -1194,5 +1200,38 @@ fn a_webview_whose_drop_script_is_refused_is_a_failed_setup() {
         break;
       }
     }
+  });
+}
+
+#[test]
+fn a_destroy_from_inside_a_bound_function_waits_until_it_has_returned() {
+  on_ui_thread(|runtime| {
+    let _finish = Finish(&runtime);
+    // W4 (D16): the C++ library's binding withheld native teardown while a native call was on
+    // the stack. A page's call to a bound function that destroys its webview: inside the call
+    // the webview's container is still there; once the call has returned it is gone.
+    let window = host_window("engine test: destroy inside a call");
+    let handle = window.handle();
+    let engine = Engine::create(false, Host::Fill(handle), None).expect("fill");
+    let seen: Rc<RefCell<Vec<Option<usize>>>> = Rc::default();
+    let sink = seen.clone();
+    let target = engine.clone();
+    assert_eq!(
+      engine.bind("closeMe", Rc::new(move |_seq, _args| {
+        target.destroy();
+        sink.borrow_mut().push(BorrowedWindow::with_handle_value(handle, test_support::widget_children));
+      })),
+      ErrorCode::Ok
+    );
+    load(&runtime, &engine, PAGE);
+    engine.eval("closeMe()");
+    assert!(pump_until(&runtime, Duration::from_secs(5), || !seen.borrow().is_empty()), "the page called");
+    settle(&runtime, Duration::from_millis(300));
+    let inside = seen.borrow().first().copied().flatten();
+    let after = BorrowedWindow::with_handle_value(handle, test_support::widget_children);
+    eprintln!("-- containers inside the call {inside:?}, after it {after:?}");
+    assert_eq!(inside, Some(1), "inside the call the webview is still there");
+    assert_eq!(after, Some(0), "once the call has returned it is gone");
+    drop(window);
   });
 }

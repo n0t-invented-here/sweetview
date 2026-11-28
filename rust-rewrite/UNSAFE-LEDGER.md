@@ -1,6 +1,6 @@
 # Unsafe ledger
 
-Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 490 uses in 26 files.
+Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 492 uses in 26 files.
 
 | File | Uses of `unsafe` |
 |---|---|
@@ -15,7 +15,7 @@ Rewritten by `bun rust-rewrite/verify.ts <platform> --ledger`. 490 uses in 26 fi
 | `crates/sweetview-platform-shell/src/single_instance.rs` | 9 |
 | `crates/sweetview-platform-shell/src/win.rs` | 2 |
 | `crates/sweetview-platform-webview/src/windows/environment.rs` | 2 |
-| `crates/sweetview-platform-webview/src/windows/handlers.rs` | 22 |
+| `crates/sweetview-platform-webview/src/windows/handlers.rs` | 24 |
 | `crates/sweetview-platform-webview/src/windows/host.rs` | 38 |
 | `crates/sweetview-platform-webview/src/windows/istream.rs` | 13 |
 | `crates/sweetview-platform-webview/src/windows/mod.rs` | 48 |
@@ -139,12 +139,12 @@ What `wry::WebViewBuilder::build` and `wry::WebView`'s methods did, done as `win
 - **The page's messages and dropped files** (5: `TryGetWebMessageAsString`, `AdditionalObjects`, `Count`, `GetValueAtIndex`, `Path`); the one `WebMessageReceived` registration carries both, as the fork's did, and replaces `wry`'s IPC handler and the `window.ipc` object it defined in every frame.
 - **The clipboard-read permission** (2: `PermissionKind`, `SetState`), the fork's `PermissionRequested` handler; replaces `wry`'s `with_clipboard`.
 - **Popups** (2: `SetHandled`, `Uri`), only while the tabs library has a popup handler; replaces `wry`'s `NewWindowRequested` handler, which was registered on every webview and took a deferral on every popup.
-- **Accelerator keys** (3: `KeyEventKind`, `VirtualKey`, `SetHandled`) and **navigation failures** (7: `NavigationId` twice, `Uri`, `IsSuccess`, `WebErrorStatus`, `HttpStatusCode`, `Source`), and **the new document of a navigation the host sent** (4: `NavigationId` in `ContentLoading`; `IsSuccess` and `WebErrorStatus` in `NavigationCompleted`, for a navigation cut off by a newer one; `Source`, to tell a navigation within the document), so a script asked for after it runs there (D21, `gate.rs`). `wry` had no accelerator or failed-navigation callback.
+- **Accelerator keys** (3: `KeyEventKind`, `VirtualKey`, `SetHandled`) and **navigation failures** (7: `NavigationId` twice, `Uri`, `IsSuccess`, `WebErrorStatus`, `HttpStatusCode`, `Source`), and **the new document of a navigation the host sent** (4: `NavigationId` in `ContentLoading`; `IsSuccess` and `WebErrorStatus` in `NavigationCompleted`, for a navigation cut off by a newer one; `IsNewDocument` in `SourceChanged`, WebView2's own report of a navigation within the document), so a script asked for after it runs there (D21, `gate.rs`). `wry` had no accelerator or failed-navigation callback.
 - Outside the count: `webview2_com::take_pwstr` and `webview2_com::string_from_pcwstr` are safe functions of `webview2-com` 0.39.1 (`src/pwstr.rs`) that read a NUL-terminated string through a raw pointer the COM call just before filled (or left null, which reads as empty); a comment at each call says which.
 
-### `crates/sweetview-platform-webview/src/windows/handlers.rs` (22)
+### `crates/sweetview-platform-webview/src/windows/handlers.rs` (24)
 
-- **Event registrations** (18: nine `add_*` and their nine `remove_*`: `WebResourceRequested`, `WebMessageReceived`, `ContentLoading`, `NavigationStarting`, `NavigationCompleted`, `AcceleratorKeyPressed`, `PermissionRequested`, `NewWindowRequested`, and `DownloadStarting`, which only the tests' read-back registers). Contained by `Registration`: it holds a COM reference to the object it registered on and removes its token there in `Drop`.
+- **Event registrations** (20: ten `add_*` and their ten `remove_*`: `SourceChanged` (a navigation within the document, for the gate), `WebResourceRequested`, `WebMessageReceived`, `ContentLoading`, `NavigationStarting`, `NavigationCompleted`, `AcceleratorKeyPressed`, `PermissionRequested`, `NewWindowRequested`, and `DownloadStarting`, which only the tests' read-back registers). Contained by `Registration`: it holds a COM reference to the object it registered on and removes its token there in `Drop`.
 - **Request filters** (4: `AddWebResourceRequestedFilterWithRequestSourceKinds`, `AddWebResourceRequestedFilter`, and the two matching removes). Contained by `RequestFilter`.
 - The handler objects are `#[implement(..., Agile = false)]` (`windows-implement` 0.60.2): they hold `Rc` and `Weak` values of the UI thread and are called and released there; a test checks each of the ten handler types answers neither `IAgileObject` nor `IMarshal`.
 

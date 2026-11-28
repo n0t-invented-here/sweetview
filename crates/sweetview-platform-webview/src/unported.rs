@@ -172,11 +172,6 @@ impl WebviewExtras {
     /// Records that the navigation just sent was refused.
     pub fn note_host_navigation_refused(&self) {}
 
-    /// Whether navigating to `url` stays in the document shown now.
-    pub fn stays_in_document(&self, url: &str) -> bool {
-        false
-    }
-
     /// True from a navigation the host sent until it starts.
     pub fn navigation_starting(&self) -> bool {
         false

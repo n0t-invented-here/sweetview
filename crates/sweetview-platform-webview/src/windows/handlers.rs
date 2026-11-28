@@ -81,6 +81,21 @@ impl ICoreWebView2ContentLoadingEventHandler_Impl for ContentLoading_Impl {
     }
 }
 
+#[implement(ICoreWebView2SourceChangedEventHandler, Agile = false)]
+pub(super) struct SourceChanged(Box<dyn Fn(&ICoreWebView2SourceChangedEventArgs)>);
+
+impl SourceChanged {
+    pub(super) fn create(f: impl Fn(&ICoreWebView2SourceChangedEventArgs) + 'static) -> ICoreWebView2SourceChangedEventHandler {
+        Self(Box::new(f)).into()
+    }
+}
+
+impl ICoreWebView2SourceChangedEventHandler_Impl for SourceChanged_Impl {
+    fn Invoke(&self, _sender: Ref<ICoreWebView2>, args: Ref<ICoreWebView2SourceChangedEventArgs>) -> windows::core::Result<()> {
+        invoke_with(args, |args| (self.0)(args))
+    }
+}
+
 #[implement(ICoreWebView2NavigationStartingEventHandler, Agile = false)]
 pub(super) struct NavigationStarting(Box<dyn Fn(&ICoreWebView2NavigationStartingEventArgs)>);
 
@@ -264,6 +279,7 @@ pub(super) enum Source {
     WebResourceRequested(ICoreWebView2),
     WebMessageReceived(ICoreWebView2),
     ContentLoading(ICoreWebView2),
+    DocumentSourceChanged(ICoreWebView2),
     NavigationStarting(ICoreWebView2),
     NavigationCompleted(ICoreWebView2),
     AcceleratorKeyPressed(ICoreWebView2Controller),
@@ -314,6 +330,16 @@ impl Registration {
         // SAFETY: a live handler and a local token; removed in `Drop`.
         unsafe { webview.add_ContentLoading(handler, &mut token) }?;
         Ok(Self { source: Source::ContentLoading(webview.clone()), token })
+    }
+
+    pub(super) fn add_source_changed(
+        webview: &ICoreWebView2,
+        handler: &ICoreWebView2SourceChangedEventHandler,
+    ) -> windows::core::Result<Self> {
+        let mut token = 0i64;
+        // SAFETY: a live handler and a local token; removed in `Drop`.
+        unsafe { webview.add_SourceChanged(handler, &mut token) }?;
+        Ok(Self { source: Source::DocumentSourceChanged(webview.clone()), token })
     }
 
     pub(super) fn add_navigation_starting(
@@ -392,6 +418,8 @@ impl Drop for Registration {
             Source::WebMessageReceived(webview) => unsafe { webview.remove_WebMessageReceived(token) },
             // SAFETY: `token` came from `add_ContentLoading` on this `webview`.
             Source::ContentLoading(webview) => unsafe { webview.remove_ContentLoading(token) },
+            // SAFETY: `token` came from `add_SourceChanged` on this `webview`.
+            Source::DocumentSourceChanged(webview) => unsafe { webview.remove_SourceChanged(token) },
             // SAFETY: `token` came from `add_NavigationStarting` on this `webview`.
             Source::NavigationStarting(webview) => unsafe { webview.remove_NavigationStarting(token) },
             // SAFETY: `token` came from `add_NavigationCompleted` on this `webview`.
@@ -474,10 +502,11 @@ mod tests {
         assert!(script.cast::<windows_core::imp::IAgileObject>().is_err());
         // Every handler type this crate makes, by name (the second review's G11 found three
         // checked; the webview review found the later ones missing).
-        let all: [(&str, windows_core::IUnknown); 10] = [
+        let all: [(&str, windows_core::IUnknown); 11] = [
             ("ResourceRequested", ResourceRequested::create(|_| {}).cast().expect("IUnknown")),
             ("MessageReceived", MessageReceived::create(|_| {}).cast().expect("IUnknown")),
             ("ContentLoading", ContentLoading::create(|_| {}).cast().expect("IUnknown")),
+            ("SourceChanged", SourceChanged::create(|_| {}).cast().expect("IUnknown")),
             ("NavigationStarting", NavigationStarting::create(|_| {}).cast().expect("IUnknown")),
             ("NavigationCompleted", NavigationCompleted::create(|_| {}).cast().expect("IUnknown")),
             ("AcceleratorKeyPressed", AcceleratorKeyPressed::create(|_| {}).cast().expect("IUnknown")),
