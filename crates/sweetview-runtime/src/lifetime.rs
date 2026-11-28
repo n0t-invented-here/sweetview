@@ -45,6 +45,7 @@ const STEPS: &[Step] = &[
   ("the menus handed out", menu::release_all),
   ("the windows", window::destroy_all),
   ("the runtime's callbacks", release_runtime_callbacks),
+  ("the binding owner record", sweetview_platform_loop::process_owner::release),
 ];
 
 fn release_runtime_callbacks() {

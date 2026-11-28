@@ -11,9 +11,15 @@ pub mod diagnostics;
 #[cfg(feature = "webview")]
 pub mod engine;
 
-/// The file of the binding that owns this process: `file` for the first claim, else the first's (D50).
-pub fn claim_process(file: &str) -> napi::Result<String> {
-  sweetview_runtime::claim_process(file).map_err(napi::Error::from_reason)
+/// The file of the binding that owns this process: this binding's own for the first claim, else the
+/// file the first claim recorded (D50).
+pub fn claim_process() -> napi::Result<String> {
+  sweetview_runtime::claim_process().map_err(napi::Error::from_reason)
+}
+
+/// This binding's own file, as the OS names the loaded module (D50).
+pub fn binding_file() -> napi::Result<String> {
+  sweetview_runtime::binding_file().map_err(napi::Error::from_reason)
 }
 mod errors;
 pub mod event_loop;

@@ -117,6 +117,28 @@ describe("the webview is not in the native package (D50)", () => {
       rmSync(alone, { recursive: true, force: true });
     }
   }, 180_000);
+
+  test.skipIf(!onWindows)("a Worker of an application of @n1h/sweetview that imports only the native package calls the one runtime, from source and in the single-file executable copied alone", () => {
+    const fixture = join(import.meta.dir, "fixtures/compiled-worker");
+    const run = (cmd: string[], cwd: string) => {
+      const p = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe", timeout: 60_000, env: { ...process.env, SWEETVIEW_NATIVE_PATH: "" } });
+      const line = p.stdout.toString().split(/\r?\n/).find((l) => l.startsWith("RESULT "));
+      return line === undefined ? p.stdout.toString() + p.stderr.toString() : JSON.parse(line.slice(7));
+    };
+    const alone = mkdtempSync(join(tmpdir(), "sweetview-worker-alone-"));
+    try {
+      const exe = join(alone, "compiled-worker.exe");
+      const built = Bun.spawnSync([process.execPath, "build", "--compile", "app.ts", "worker.ts", "--outfile", exe], { cwd: fixture, stdout: "pipe", stderr: "pipe" });
+      if (built.exitCode !== 0) throw new Error(built.stdout.toString() + built.stderr.toString());
+      expect({ fromSource: run([process.execPath, "app.ts"], fixture), compiled: run([exe], alone), folder: readdirSync(alone) }).toEqual({
+        fromSource: { refused: "sweetview: this call must be made on the UI thread", sameBinding: true, mainHasWebview: true },
+        compiled: { refused: "sweetview: this call must be made on the UI thread", sameBinding: true, mainHasWebview: true },
+        folder: ["compiled-worker.exe"],
+      });
+    } finally {
+      rmSync(alone, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 /** Starts `args`, waits up to 40 s for its main window, and returns the window's title and the `.node` files it loaded. */

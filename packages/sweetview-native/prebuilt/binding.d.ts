@@ -303,6 +303,12 @@ export declare class Window {
 }
 
 /**
+ * This binding's own file, as the OS names the loaded module: the path on disk, or the file a
+ * compiled executable extracted it to (D50).
+ */
+export declare function bindingFile(): string
+
+/**
  * Builds `menu` and returns its popup menu handle (`HMENU`) for the application's own
  * `TrackPopupMenu`. Each item's command id is its `id`. The menu, its submenus and its item
  * bitmaps stay alive until `destroyMenu` is called with the handle.
@@ -313,10 +319,10 @@ export declare function buildMenu(menu: Array<MenuItemData>): bigint
 export declare function cancelTimeout(id: number): void
 
 /**
- * The file of the binding that owns this process: `file` when this is the process's first claim,
- * else the file the first claim recorded, which the loader then uses on every thread (D50).
+ * The file of the binding that owns this process: this binding's own on the process's first
+ * claim, else the file the first claim recorded, which the loader then uses on every thread (D50).
  */
-export declare function claimProcess(file: string): string
+export declare function claimProcess(): string
 
 /** Empties the clipboard. UI thread. */
 export declare function clipboardClear(): void

@@ -36,11 +36,18 @@ pub fn on_load(_exports: napi::bindgen_prelude::Object, env: napi::Env) -> napi:
   sweetview_napi::prepare_environment(env)
 }
 
-/// The file of the binding that owns this process: `file` when this is the process's first claim,
-/// else the file the first claim recorded, which the loader then uses on every thread (D50).
+/// The file of the binding that owns this process: this binding's own on the process's first
+/// claim, else the file the first claim recorded, which the loader then uses on every thread (D50).
 #[napi(catch_unwind)]
-pub fn claim_process(file: String) -> napi::Result<String> {
-  sweetview_napi::claim_process(&file)
+pub fn claim_process() -> napi::Result<String> {
+  sweetview_napi::claim_process()
+}
+
+/// This binding's own file, as the OS names the loaded module: the path on disk, or the file a
+/// compiled executable extracted it to (D50).
+#[napi(catch_unwind)]
+pub fn binding_file() -> napi::Result<String> {
+  sweetview_napi::binding_file()
 }
 
 /// True on the thread that loaded the binding first.

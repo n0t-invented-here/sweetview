@@ -76,7 +76,7 @@ function load(): NativeBinding {
 
 /** The binding, loaded on first use. Throws with the name of the file it looked for when it cannot be loaded. */
 export function binding(): NativeBinding {
-  return (loaded ??= customPath === undefined && provided !== undefined ? provided() : adopt(load()));
+  return (loaded ??= customPath === undefined && provided !== undefined ? provided() : adopt(load(), "@n1h/sweetview-native"));
 }
 
 /**
@@ -94,39 +94,20 @@ export function provideBinding(load: () => NativeBinding): void {
 }
 
 /**
- * The file `require` loaded a binding from, as its cache names it: the path on disk, or inside a
- * `bun build --compile` executable the embedded file's (`B:/~BUN/root/<name>-<hash>.node`).
- * Internal: `@n1h/sweetview` names its own binding's file with it too.
+ * The binding that owns this process (D50): the one just loaded when its claim is the process's
+ * first, else the file the first claim recorded, `@n1h/sweetview`'s on a `Worker` of an
+ * application of it, so every thread calls one runtime. The binding names its own file from the OS
+ * (the path on disk, or the file a compiled executable extracted it to); a claim that cannot be
+ * established throws, and nothing falls back to a runtime of its own.
  */
-export function loadedFile(name: string, from?: string): string | undefined {
-  const cached = Object.keys(require.cache).find((key) => {
-    const base = key.split(/[\/]/).pop() ?? "";
-    return base.endsWith(".node") && (base === `${name}.node` || base.startsWith(`${name}-`));
-  });
-  if (cached !== undefined || from === undefined) return cached;
-  // A Worker's cache does not list it: resolved at run time (a computed name, which no bundler resolves).
-  try {
-    return require.resolve([from, `${name}.node`].join("/"));
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * The binding that owns this process (D50): the one just loaded when it is the process's first, else
- * the file the first load recorded, `@n1h/sweetview`'s on a `Worker` of an application of it, so
- * every thread calls one runtime.
- */
-function adopt(own: NativeBinding): NativeBinding {
+export function adopt<B extends { claimProcess(): string; bindingFile(): string }>(own: B, what: string): B {
   if (process.platform !== "win32") return own;
-  const file = customPath ?? loadedFile("sweetview.win32-x64-msvc", [import.meta.dir, "..", "prebuilt"].join("/"));
-  if (file === undefined) return own;
-  const owner = own.claimProcess(file);
-  if (owner.toLowerCase() === file.toLowerCase()) return own;
+  const owner = own.claimProcess();
+  if (owner === own.bindingFile()) return own;
   try {
-    return require(owner) as NativeBinding;
+    return require(owner) as B;
   } catch (err) {
-    fail(`${owner} (the binding that owns this process)`, err);
+    fail(`${owner} (the binding that owns this process, which ${what} adopts)`, err);
   }
 }
 
