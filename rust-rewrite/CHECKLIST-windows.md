@@ -396,11 +396,42 @@ Source of truth for behaviour: the bindings repository's `docs/` and `test/`, an
 
 - [x] W6.1 `registerUrlScheme`, `unregisterUrlScheme`, `onOpenUrl`, `signalReady`, `extractUrlFromArgs`.
 
-    `rust-rewrite/evidence/w6-activation.txt`: `registerUrlScheme` writes the HKCU keys and `unregisterUrlScheme` removes them; `extractUrlFromArgs` matches declared and custom schemes; early URLs are buffered until `signalReady()` and drained in order.
+    ```
+    $ bun test packages/sweetview-native/src/activation.test.ts packages/sweetview-native/src/win32/activation.test.ts
+     7 pass
+     0 fail
+    Ran 7 tests across 2 files.
+    $ cargo test -p sweetview-platform-shell -p sweetview-shell-data -p sweetview-runtime --lib -- url_scheme single_instance activation
+    test url_scheme::tests::live::register_writes_the_keys_and_unregister_removes_them ... ok
+    test url_scheme::tests::live::registering_returns_every_handle ... ok
+    test url_scheme::tests::registry_layout_is_todays ... ok
+    test url_scheme::tests::schemes_are_validated_and_normalised_like_todays_code ... ok
+    test activation::tests::another_thread_is_refused_but_schemes_are_validated_anywhere ... ok
+    test activation::tests::a_second_acquisition_hands_off_and_release_frees_the_id ... ok
+    ```
+
+    `registerUrlScheme` writing the HKCU keys and `unregisterUrlScheme` removing them is `sweetview-platform-shell`'s `url_scheme::tests::live::register_writes_the_keys_and_unregister_removes_them`, read back from the registry; the scheme rules are `sweetview-shell-data`'s. `extractUrlFromArgs`, and early URLs buffered until `signalReady()` and drained in order, are `packages/sweetview-native/src/win32/activation.test.ts` "extractUrlFromArgs matches declared schemes or custom non-web schemes" and "buffers early URLs until signalReady() and then drains in FIFO order" (`onOpenUrl` is their listener).
 
 - [x] W6.2 `singleInstance`: an instance built from tag `pre-rust-rewrite` and one built from the rewrite hand off to each other in both directions.
 
-    `rust-rewrite/evidence/w6-single-instance-interop.txt`: the tree of tag `pre-rust-rewrite` (from `git archive`) and the rewrite, each as primary and as secondary. Old to new and new to old both report `handedOff: true`, and the `{args, cwd, url}` payload arrives unchanged.
+    ```
+    $ bun rust-rewrite/checks/single-instance-interop.ts
+    $ git archive pre-rust-rewrite | tar -x -C <TEMP>/sweetview-interop-old-...
+    $ bun install        (in the tag's tree)
+    == old primary, new secondary
+      [old primary] READY isPrimary=true
+      [new secondary] RESULT {"isPrimary":false,"handedOff":true}
+      [old primary] RECEIVED {"args":["--from","new","svtest://open/42"],"cwd":"<REPO>","url":"svtest://open/42"}
+      handed off: true; the payload { args, cwd, url } arrived unchanged: true
+    == new primary, old secondary
+      [new primary] READY isPrimary=true
+      [old secondary] RESULT {"isPrimary":false,"handedOff":true}
+      [new primary] RECEIVED {"args":["--from","old","svtest://open/42"],"cwd":"<TEMP>\\sweetview-interop-old-...","url":"svtest://open/42"}
+      handed off: true; the payload { args, cwd, url } arrived unchanged: true
+    OK: the old build and the new build hand off to each other in both directions
+    ```
+
+    The tag's tree (single instance in TypeScript over `bun:ffi`) and this tree (single instance in Rust, `sweetview-platform-shell`'s `single_instance`), each as primary and as secondary, in processes of their own.
 
 - [x] W6.3 `activation.test.ts` passes.
 
@@ -408,10 +439,18 @@ Source of truth for behaviour: the bindings repository's `docs/` and `test/`, an
     $ bun test packages/sweetview-native/src/activation.test.ts packages/sweetview-native/src/win32/activation.test.ts
      7 pass
      0 fail
+    Ran 7 tests across 2 files.
+    $ cargo test -p sweetview-platform-shell --lib -- single_instance
+    test single_instance::tests::live::a_second_acquisition_hands_its_payload_to_the_primary ... ok
+    test single_instance::tests::live::a_secondary_retries_until_the_primarys_window_is_found ... ok
+    test single_instance::tests::live::child_process_role ... ok
+    test single_instance::tests::live::a_secondary_process_hands_off_to_this_primary ... ok
+    test single_instance::tests::live::this_process_hands_off_to_a_primary_process ... ok
+    test single_instance::tests::live::acquiring_and_releasing_returns_every_handle ... ok
+    test single_instance::tests::live::hands_off_to_and_from_the_typescript_implementation ... ignored, drives the TypeScript single-instance through bun; run with --ignored
     ```
 
-    Per-test output: `rust-rewrite/evidence/w6-activation.txt`.
-
+    Both TypeScript activation files pass (`packages/sweetview-native/src/activation.test.ts` and `packages/sweetview-native/src/win32/activation.test.ts`, the latter with its single-instance hand-off from a real secondary process); the single-instance behaviour itself is tested in Rust in `sweetview-platform-shell`.
 
 ## W7. Tabs
 
