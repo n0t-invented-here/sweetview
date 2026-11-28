@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use sweetview_platform_window::test_support as os;
 use sweetview_platform_window::BorrowedWindow;
 
+use crate::engine::{Engine, Host};
 use crate::runtime::testing::on_ui_thread;
 use crate::runtime::Runtime;
 use crate::window::{Window, WindowInit};
@@ -130,5 +131,89 @@ fn a_person_closes_a_framed_window_with_its_close_button_and_with_alt_f4() {
       }
       window.dispose();
     }
+  });
+}
+
+/// Section 3 row "Per-pixel transparency of a `transparent` window": the screen through a
+/// frameless `transparent` window whose webview has a transparent background, as `WebView.attach`
+/// gives one (alpha 0), over a window of a known colour: the page's opaque square shows its own
+/// colour, and everywhere else the window behind shows through.
+#[test]
+fn a_transparent_window_shows_its_pages_opaque_shape_and_the_window_behind_everywhere_else() {
+  on_ui_thread(|runtime| {
+    let at = Rect::new(400, 300, 360, 260);
+    let behind = Window::create(WindowInit {
+      frame: false,
+      topmost: true,
+      no_activate: true,
+      background_color: Some("#20a040".into()),
+      bounds: Some(Rect::new(at.x - 40, at.y - 40, at.width + 80, at.height + 80)),
+      ..init("rt person behind")
+    })
+    .expect("behind");
+    behind.show().expect("show");
+    let glass = Window::create(WindowInit { frame: false, transparent: true, topmost: true, no_activate: true, bounds: Some(at), ..init("rt person transparent") }).expect("glass");
+    let engine = Engine::create(false, Host::Fill(glass.handle()), None).expect("webview");
+    engine.set_background_color(0, 0, 0, 0);
+    let page = "<style>html,body{background:transparent;margin:0}#box{position:absolute;left:0;top:0;width:120px;height:120px;background:#ff00ff}</style><div id=box></div>";
+    engine.navigate(&format!("data:text/html,{}", page.replace('#', "%23")));
+    glass.show().expect("show");
+    let (inside, outside) = ((at.x + 60, at.y + 60), (at.x + 260, at.y + 180));
+    let pixel = |(x, y): (i32, i32)| os::screen_pixel(x, y);
+    pump_until(runtime.as_ref(), 8000, || pixel(inside) == Some(0xff_00_ff));
+    for (name, point) in [("inside", inside), ("outside", outside)] {
+      let over = os::window_at(point.0, point.1);
+      if over != glass.handle() && over != behind.handle() {
+        panic!("not run: another window ({over:#x}) is over the test's at {name} {point:?}");
+      }
+    }
+    pump_until(runtime.as_ref(), 3000, || pixel(outside) == Some(0x20_a0_40));
+    assert_eq!((pixel(inside), pixel(outside)), (Some(0xff_00_ff), Some(0x20_a0_40)), "the page's square, and the window behind through the rest");
+    engine.destroy();
+    glass.dispose();
+    behind.dispose();
+    // As the end of an application: every webview released, a pump so each has gone, then the
+    // thread's WebView2 environment (as `engine_tests`' `Finish`).
+    crate::engine::release_all();
+    pump_until(runtime.as_ref(), 300, || false);
+    sweetview_platform_webview::test_support::release_environment();
+  });
+}
+
+/// Section 3 row "No click-through flip while a mouse button is down": the real left button
+/// pressed over a hit region's solid part and held while the cursor crosses its edge: the window
+/// stays solid while the button is down, and lets clicks through once it is let go, as the poll's
+/// rule says.
+#[test]
+fn a_held_button_freezes_click_through_across_a_hit_regions_edge_until_it_is_let_go() {
+  on_ui_thread(|runtime| {
+    let _back = InputBack::here();
+    let bounds = Rect::new(360, 300, 300, 200);
+    let window = Window::create(WindowInit { frame: false, topmost: true, no_activate: true, bounds: Some(bounds), ..init("rt person held button") }).expect("window");
+    let handle = window.handle();
+    let passing = || BorrowedWindow::with_handle_value(handle, |w| sweetview_platform_window::ex_style(w)).unwrap_or(0) & 0x20 != 0; // WS_EX_TRANSPARENT
+    window.show().expect("show");
+    // The left half takes clicks, packed as `packRegions` packs it: count, bounds, then the points.
+    window.set_hit_regions(Some(vec![4, 0, 0, 150, 200, 0, 0, 150, 0, 150, 200, 0, 200]), None).expect("regions");
+    let (inside, outside) = ((bounds.x + 60, bounds.y + 100), (bounds.x + 240, bounds.y + 100));
+    os::set_cursor(inside.0, inside.1);
+    if !pump_until(runtime.as_ref(), 3000, || !os::buttons_down() && os::window_at(inside.0, inside.1) == handle && !passing()) {
+      panic!("not run: a button is held, or another window ({:#x}) is over the test's at {inside:?}", os::window_at(inside.0, inside.1));
+    }
+    os::send_left_button(true);
+    pump_until(runtime.as_ref(), 100, || false);
+    assert!(os::buttons_down() && !passing(), "pressed over the solid part");
+    // Across the edge, the button still down: no flip.
+    for x in (inside.0..=outside.0).step_by(20) {
+      os::set_cursor(x, inside.1);
+      pump_until(runtime.as_ref(), 30, || false);
+      assert!(!passing(), "the button is down at x {x}: the window stays solid");
+    }
+    pump_until(runtime.as_ref(), 200, || false);
+    assert!(!passing(), "held outside the region: still solid");
+    // Let go: the next poll lets clicks through where there is no region.
+    os::send_left_button(false);
+    assert!(pump_until(runtime.as_ref(), 1000, passing), "let go outside the region: clicks fall through");
+    window.dispose();
   });
 }

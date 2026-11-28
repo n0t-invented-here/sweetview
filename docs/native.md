@@ -32,10 +32,11 @@ application's own `bun:ffi` calls on the UI thread, its own modal dialogs and
 popup menus included, keep working inside Sweetview's event loop.
 
 A tray-only or menu-bar-only app uses the native module without a webview, a
-worker or a page. On macOS the module does not need the webview library
+worker or a page: the webview is `RawWebview` of `@n1h/sweetview`, and on
+Windows the binding this package ships has no webview in it (D50). On macOS the module does not need the webview library
 (`@n1h/sweetview-webview-bun`) for these: it loads the library when imported
-if it is installed, and only the `RawWebview` class, the input hooks and
-`permissions` throw without it, when used.
+if it is installed, and only the input hooks and `permissions` (and
+`@n1h/sweetview`'s `RawWebview`) throw without it, when used.
 
 ## Windows start-up initialization
 
@@ -168,10 +169,13 @@ onCallbackError((error, { kind, name }) => {
 
 On Windows, a fault caught at a callback boundary never reaches
 `process.on("uncaughtException")`, and the application goes on: one whose
-`uncaughtException` listener writes its fault log writes these faults from
-its `onCallbackError` listener, as above. On macOS, until its goal, no
-listener is called; the faults are printed as the paragraph on macOS above
-says.
+`uncaughtException` listener writes its fault log writes, from its
+`onCallbackError` listener as above, the faults of the callback kinds that
+listener is told of. A page's failing `uiMethods` call is not one of them: it
+is the page's call that fails (its promise is rejected), not a report. On
+macOS, until its goal, each boundary keeps the behaviour it had at the tag:
+no listener is called, and the faults are printed as the paragraph on macOS
+above says.
 
 In the page, `await` each call (or `catch` it): a call a page never awaits
 is rejected unseen there, whatever the UI thread does with the fault.

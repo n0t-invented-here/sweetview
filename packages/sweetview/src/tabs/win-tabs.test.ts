@@ -63,6 +63,8 @@ const CHECKS = [
   "shortcut Alt+F4 closes the window",
   "last tab: an onClose listener intercepts, the tab stays",
   "last tab: with no listener the window closes with it",
+  "forcing the last tab closed with no onClose listener (tab.dispose()): the window leaves the screen before the page goes",
+  "forcing the last tab closed with no onClose listener (tab.webview.dispose()): the window leaves the screen before the page goes",
   "a popup opens as a tab after its opener",
   "the popup tab's title follows its page",
   "a popup to another scheme is dropped",
@@ -125,6 +127,7 @@ const INPUT_CHECKS = [
   "strip.detach: a tab dropped on another window's strip joins it at the drop index",
   "strip.scrolled: a tab dropped on a strip whose tabs are scrolled joins it at the index the scrolled offset gives",
   "real keys: Ctrl+T opens a tab and Ctrl+W closes it while the page has the keyboard focus",
+  "real keys: Ctrl+1, Ctrl+2, Ctrl+9, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageDown and Ctrl+PageUp select tabs, a key that is no shortcut reaches the page, and Alt+F4 closes the window",
 ];
 
 type Run = { report: Record<string, Check>; output: string };

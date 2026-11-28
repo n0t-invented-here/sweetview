@@ -15,7 +15,7 @@ Tree: `bf5881d` (the main branch with the first part of `rust-rewrite-api-gaps` 
 |---|---|---|
 | A streamed response reaching the page as it is written | **The same as before the rewrite, so nothing was lost.** The page receives the body when the response ends. The old C++ library's own page (`sweetview/request-handler.md`, citing WebView2Feedback issue 3519) and the old bindings' test say the same of Windows; two independent reviewers read those sources and confirmed it. It is a property of WebView2. | `packages/sweetview-native/src/webview.ts:177-181` |
 | WebView2's own download interface | **Lost.** `wry` marks every download handled, which hides WebView2's download dialog; the old library never did. A download now saves with nothing shown. Found in review; fixed on `rust-rewrite-fix-webview-behaviour`, not merged. | `wry` 0.58.2 `src/webview2/mod.rs:976` |
-| The page behaviour WebView2 has by default (zoom, pinch zoom, swipe navigation, status bar) and CSS `app-region` off | No project code sets any of them; whatever `wry` sets applies. No test on the main branch; fixed on `rust-rewrite-fix-webview-behaviour`, not merged. | `crates/sweetview-runtime/src/engine.rs:225-246` |
+| The page behaviour the C++ library left at WebView2's defaults (zoom, pinch zoom, swipe navigation) and CSS `app-region` off, with the status bar turned off as the C++ library turned it off (`win32_edge.hh` 1909 to 1923) | Restored: the webview is made as the C++ library made it, with no `wry` (D48), on the main branch; `engine_tests.rs` reads every setting back. | `crates/sweetview-platform-webview/src/windows/host.rs` |
 | A display-scale change on an ordinary window | No handling of its own; left to `tao`. No test. Only the tabbed frame applies the rectangle Windows suggests. | `crates/sweetview-platform-window/src/windows.rs:925-990` |
 | Keyboard access to the tab strip's own buttons and tabs | Not implemented: every control is `tabindex="-1"` and the strip marks every key handled. | `packages/sweetview/src/tabs/win-strip-assets.ts:8-12` |
 | A binding for Windows ARM64 or 32-bit | None: the loader throws for any target but `win32-x64`. | `packages/sweetview-native/src/binding.ts:68-71` |
@@ -60,15 +60,10 @@ The Rust exists. The proof is a simulated message, a test hook, a test that did 
 | The tray icon coming back when Explorer restarts | The message is posted to the tray's own window; Explorer was never restarted. |
 | A file dragged from Explorer onto a window or a page | Simulated through DevTools, or a sent `WM_DROPFILES`. |
 | A real change of display scale; a second monitor | The tab frame is sent the message with the scale unchanged. Nothing else. |
-| Tab keyboard shortcuts | Only Ctrl+T and Ctrl+W are typed for real; the other eleven go through a test hook. |
+| Keys while the tab strip holds the keyboard focus | Through a test hook: the strip holds the focus only after a click on it, which starts a strip gesture. |
 | Snap and shadow of the tabbed frame | No test. |
-| Per-pixel transparency of a `transparent` window | No pixel is read. |
-| "No click-through flip while a mouse button is down" | Pure logic only; never with a held button. |
-| Requests from a shared worker; an external drop being refused | No test. |
-| UI-thread calls throwing from a `Worker` for windows, screens, tray and menus | Tested for the loop functions only. |
+| An external drop being refused (`allowExternalDrop: false`) | The setting is read back from WebView2 (`allows_external_drop`, in `sweetview-platform-webview`'s `tests/requests.rs`); no real drag from outside the application is made: that needs an OLE drag driven by real input, from another application or a COM drag source in the test, which is not built. |
 | The name a toast shows with no identity | Pure logic; the toast is not read. |
-| A whole application compiled to one executable | Tested on a copied loader; the demos' compile recipes are not in the test run. |
-| `writeIconFiles` | No test. |
 
 ## 4. Ported, with a test that reads the real OS or drives real input, and the run passed
 
@@ -88,6 +83,13 @@ The Rust exists. The proof is a simulated message, a test hook, a test that did 
 | Native tabs | Frame styles and metrics; the strip; one webview per tab; open, select, rename, reorder, close; the last-tab rule; tear-off and merge keeping the page; popups as tabs; the failed-load page; the tab menu and system menu; strip drag and resize with real input; minimum size; dark mode |
 | Packaging | The binding loading; the missing-file and wrong-platform errors; `refreshWindowsIcons` reaching the shell |
 | A person closing a window | A real click on the title bar's close button and a real Alt+F4 (injected input) close a framed window with no `onClose` listener, and reach a listener once with the window kept: `person_tests::a_person_closes_a_framed_window_with_its_close_button_and_with_alt_f4` |
+| Per-pixel transparency of a `transparent` window | The screen read through a frameless `transparent` window whose webview has a transparent background, over a window of a known colour: the page's opaque square shows its own colour and the window behind shows through everywhere else: `person_tests::a_transparent_window_shows_its_pages_opaque_shape_and_the_window_behind_everywhere_else` |
+| `writeIconFiles` | Writes `app.ico` and `AppIcon.icns` byte for byte into a folder it makes, returns their paths in that order, and writes only the files it is given: `build.test.ts` "writeIconFiles writes app.ico and AppIcon.icns into a folder it makes, ..." |
+| UI-thread calls from a `Worker` | `new Window`, `Window.fromHandle`, `Screen.all`, `Screen.primary`, `Screen.at`, `Screen.cursor`, `createTray` and `Menu.popup`, called from a `Worker`, throw `sweetview: this call must be made on the UI thread`: `binding.test.ts` "the public window, screen, tray and menu calls made from a Worker throw that they must be made on the UI thread" |
+| Requests from a shared worker | A shared worker's own script and a `fetch` it makes are both answered by the request handler: `sweetview-platform-webview` `tests/shared_worker.rs` `requests_from_a_shared_worker_reach_the_request_handler` |
+| A whole application compiled to one executable | The web-app demo built by its own recipe (`just demos web-app compile-win`), its executable copied alone into a new empty folder under the system temp directory and started there, shows its window: `compiled-app.test.ts` "the web-app demo's compile recipe gives one executable that, copied alone into an empty folder and started there, shows its window" |
+| "No click-through flip while a mouse button is down" | The real left button pressed over a hit region's solid part and held while the cursor crosses its edge: the window stays solid while the button is down and lets clicks through once it is let go: `person_tests::a_held_button_freezes_click_through_across_a_hit_regions_edge_until_it_is_let_go` |
+| Tab keyboard shortcuts | Typed for real into a focused tab page: Ctrl+T and Ctrl+W; Ctrl+1, Ctrl+2, Ctrl+3 and Ctrl+9, Ctrl+Tab and Ctrl+Shift+Tab, Ctrl+PageDown and Ctrl+PageUp select the tab they name, wrapping; a key that is no shortcut reaches the page; Alt+F4 closes the window: `win-tabs.test.ts` (fixture `win-tabs-input.ts`) "real keys: Ctrl+1, Ctrl+2, Ctrl+9, Ctrl+Tab, ..." and "real keys: Ctrl+T opens a tab and Ctrl+W closes it ..." |
 
 ## The Rust itself
 
