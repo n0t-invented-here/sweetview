@@ -1,58 +1,57 @@
 # Backend Authoring Guide — Bun / TypeScript (`@mrowr/desktop-common-ipc`)
 
-This guide covers authoring a TypeScript backend (targeting **Bun** as the primary runtime, with full **Node.js** compatibility) so the **exact same contract and service logic** deploy across:
+This guide covers authoring a TypeScript backend (**Bun** primary runtime; **Node.js** compatible) so the **exact same contract and service logic** deploy across:
 
-1. **Localhost development** (`Bun.serve` + `@mrowr/desktop-common-ipc-ws`)
-2. **Hosted SaaS** (multi-tenant HTTPS/WSS + pluggable `SignalBroker` for horizontal replicas)
-3. **Embedded desktop / mobile shell** (mounted directly in-process via the host shell — **zero TCP**)
+1. **Localhost development** (`Bun.serve` + `@mrowr/desktop-common-ipc-ws` with default-deny origin checks)
+2. **Hosted SaaS** (multi-tenant, multi-replica HTTPS/WSS + `ClusterBroker`)
+3. **Embedded desktop shell** (mounted directly in-process via the host shell — **zero TCP**)
 4. **In-memory tests** (`bun test` — real router + real client, zero sockets)
+
+> **Runtime Portability Note:** Keep `@my-app/core` on standard Web APIs (`crypto.subtle`, `TextEncoder`, `AbortSignal`) rather than Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`) so the core runs identically under Bun, Node.js, and embedded JS runtimes. For embedded **mobile (iOS/Android)** backends where Bun is not natively embeddable, use the [Rust Backend Authoring Guide](./backend-authoring-rust.md) (or a mobile-embeddable runtime implementing the [Protocol & Contract IR Spec](./protocol-and-ir-spec.md)).
 
 ---
 
-## 1. Monorepo Layout (Zero Codegen Required)
+## 1. Monorepo Layout & Packages
 
-Because both frontend and backend are TypeScript, they share one contract package directly — **zero codegen step, instant compile-time checking across both sides**:
+Because frontend and backend share TypeScript, they import `@my-app/contract` directly — zero codegen required, with automatic compilation to the same portable Contract IR ([Protocol Spec §7](./protocol-and-ir-spec.md#7-portable-contract-ir-cross-language-interchange)):
 
 ```text
 packages/
-  contract/        # @my-app/contract — pure schema & service declarations (no runtime I/O)
+  contract/        # @my-app/contract — portable schemas, services, errors (zero runtime I/O)
   core/            # @my-app/core — pure domain services & router (no WS, no desktop shell)
 apps/
   web/             # Vite frontend (imports @my-app/contract)
   server/          # Bun HTTP/WS entrypoint for localhost & SaaS (@mrowr/desktop-common-ipc-ws)
-  desktop/         # Desktop/mobile shell entrypoint (mounts @my-app/core in-process; zero TCP)
+  desktop/         # Desktop shell entrypoint (mounts @my-app/core in-process; zero TCP)
 ```
-
-Install dependencies:
 
 ```bash
-# In packages/contract and packages/core
+# packages/contract & packages/core
 bun add @mrowr/desktop-common-ipc zod
 
-# In apps/server ONLY (localhost & SaaS WebSocket host)
-bun add @mrowr/desktop-common-ipc-ws
+# apps/server ONLY (localhost & SaaS WebSocket host + optional Redis cluster broker)
+bun add @mrowr/desktop-common-ipc-ws @mrowr/desktop-common-ipc-redis
 ```
 
-> **Never install or import a webview binding package** (`@mrowr/desktop-common-ipc-webview`) inside `@my-app/core` or `@my-app/contract`. Only the desktop/mobile shell host integrates with the native webview binding.
+> **Never install or import `@mrowr/desktop-common-ipc-webview`** in `@my-app/contract` or `@my-app/core`.
 
 ---
 
-## 2. Defining the Contract (`packages/contract`)
+## 2. Defining Portable Contracts (`packages/contract`)
 
-Contracts use **Standard Schema** (Zod, Valibot, ArkType, or TypeBox) plus `@mrowr/desktop-common-ipc`'s `bytes()` helper for raw binary `Uint8Array` fields (never base64).
-
-Every service declares four sections: `calls`, `streams`, `signals`, and `clientCalls` (reverse host→client RPCs), plus optional custom domain error codes:
+Contracts use the **portable schema subset** (Standard Schema / Zod primitives plus `t.bytes()`, `t.int53()`, `t.int64()`, `t.trimmedString({ minChars, maxChars })`) so validation semantics match Rust, Python, and C++ 100% (no arbitrary JS `.transform()` functions, explicit `optional` [absent] vs `nullable` [`null`], explicit `optional: true` on optional capabilities):
 
 ```ts
 // packages/contract/src/todos.ts
-import { defineService } from '@mrowr/desktop-common-ipc';
+import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
 export const TodoList = z.object({
   id: z.string(),
   name: z.string(),
-  itemCount: z.number().int(),
+  itemCount: t.int53({ min: 0, max: 0xffff_ffff }),
 });
+export type TodoList = z.infer<typeof TodoList>;
 
 export const TodoItem = z.object({
   id: z.string(),
@@ -60,121 +59,197 @@ export const TodoItem = z.object({
   text: z.string(),
   done: z.boolean(),
 });
+export type TodoItem = z.infer<typeof TodoItem>;
 
-export const todosService = defineService('todos', {
-  errors: ['LIST_LIMIT_REACHED'] as const,
+export const ItemEvent = z.object({
+  rev: t.int53({ min: 1 }),
+  item: TodoItem,
+});
+
+export const todosService = defineService({
+  errors: {
+    LIST_LIMIT_REACHED: z.object({ max: t.int53({ min: 1 }) }),
+  },
 
   calls: {
     listLists: {
       output: z.array(TodoList),
     },
     createList: {
-      input: z.object({ name: z.string().min(1).max(120) }),
+      idempotent: true, // supports idempotencyKey replay safety
+      input: z.object({
+        name: t.trimmedString({ minChars: 1, maxChars: 120 }),
+        idempotencyKey: z.string().optional(),
+      }),
       output: TodoList,
     },
     renameList: {
-      input: z.object({ listId: z.string(), name: z.string().min(1).max(120) }),
+      input: z.object({
+        listId: z.string(),
+        name: t.trimmedString({ minChars: 1, maxChars: 120 }),
+      }),
       output: TodoList,
     },
     listItems: {
       input: z.object({ listId: z.string() }),
-      output: z.array(TodoItem),
+      output: z.object({ rev: t.int53({ min: 0 }), items: z.array(TodoItem) }),
     },
     search: {
-      input: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).default(50) }),
+      input: z.object({
+        query: z.string(),
+        limit: t.int53({ min: 1, max: 200, default: 50 }),
+      }),
       output: z.array(TodoItem),
     },
   },
 
+  // Parameterized, server-authorized signals with declared slow-consumer policy
   signals: {
-    listAdded: TodoList,
-    itemAdded: TodoItem,
-    itemToggled: TodoItem,
+    listAdded: {
+      topic: z.object({}),
+      payload: z.object({ rev: t.int53({ min: 1 }), list: TodoList }),
+      slowConsumer: 'disconnect_slow',
+    },
+    itemAdded: {
+      topic: z.object({ listId: z.string() }),
+      payload: ItemEvent,
+      slowConsumer: 'disconnect_slow',
+    },
+    itemToggled: {
+      topic: z.object({ listId: z.string() }),
+      payload: ItemEvent,
+      slowConsumer: 'coalesce',
+    },
   },
 });
 ```
 
-### Binary Streams & Reverse Calls in Contracts
+### Handle-Based Files, Streams & Host Reverse Calls
+Files operate strictly on **server-issued `ResourceHandle` tokens** (zero ambient filesystem paths):
+
 ```ts
 // packages/contract/src/files.ts
-import { defineService, bytes } from '@mrowr/desktop-common-ipc';
+import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
-export const filesService = defineService('files', {
+export const ResourceHandle = z.string().brand<'ResourceHandle'>();
+export type ResourceHandle = z.infer<typeof ResourceHandle>;
+
+export const filesService = defineService({
   calls: {
     pickFile: {
-      input: z.object({ accept: z.array(z.string()).optional(), multiple: z.boolean().default(false) }),
-      output: z.object({ cancelled: z.boolean(), handles: z.array(z.string()) }),
+      optional: true, // explicitly optional; required methods are compile-time exhaustive!
+      input: z.object({
+        accept: z.array(z.string()).optional(),
+        multiple: z.boolean().default(false),
+      }),
+      output: z.object({ cancelled: z.boolean(), handles: z.array(ResourceHandle) }),
     },
     readText: {
-      input: z.object({ handle: z.string() }),
+      input: z.object({ handle: ResourceHandle }),
       output: z.object({ text: z.string() }),
+    },
+    getResourceUrl: {
+      input: z.object({ handle: ResourceHandle }),
+      output: z.object({ url: z.string(), expiresAt: t.int53().optional() }),
     },
   },
 
   streams: {
-    // Server -> Client binary stream (pull-backpressured Uint8Array chunks)
     readStream: {
       direction: 'server-to-client',
-      input: z.object({ path: z.string() }),
-      chunk: bytes(),
+      input: z.object({ handle: ResourceHandle }),
+      chunk: t.bytes(), // CBOR major type 2 byte string (Uint8Array)
     },
-    // Client -> Server upload stream
     writeStream: {
       direction: 'client-to-server',
-      input: z.object({ path: z.string(), contentType: z.string().optional() }),
-      chunk: bytes(),
-      output: z.object({ bytesWritten: z.number().int(), sha256: z.string() }),
+      input: z.object({ handle: ResourceHandle, contentType: z.string().optional() }),
+      chunk: t.bytes(),
+      output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }),
     },
   },
 });
 
-// packages/contract/src/shell.ts
-export const shellService = defineService('shell', {
+// packages/contract/src/host.ts (named `host`, distinct from desktop runtime variable `shell`)
+export const hostService = defineService({
   calls: {
     openView: {
-      input: z.object({ route: z.string(), target: z.enum(['tab', 'window', 'dialog']) }),
+      optional: true,
+      input: z.object({
+        route: z.string(),
+        target: z.enum(['tab', 'window', 'dialog']),
+        params: z.record(z.unknown()).optional(),
+      }),
       output: z.object({ viewId: z.string() }),
     },
+    closeView: {
+      optional: true,
+      input: z.object({ viewId: z.string().optional(), result: z.unknown().optional() }),
+    },
   },
-  // Host/Server -> Client reverse RPCs (expecting a typed reply from a view)
+
+  signals: {
+    viewClosed: {
+      topic: z.object({ viewId: z.string() }),
+      payload: z.object({ viewId: z.string(), result: z.unknown().optional() }),
+      slowConsumer: 'disconnect_slow',
+    },
+    filesDropped: {
+      topic: z.object({}),
+      payload: z.object({ handles: z.array(ResourceHandle), x: z.number(), y: z.number() }),
+      slowConsumer: 'drop_oldest',
+    },
+  },
+
+  // Host/Server -> Client reverse RPCs with explicit multi-handler composition mode
   clientCalls: {
     saveRequested: {
+      mode: 'stack', // LIFO chain; stops at first { handled: true }
       output: z.object({ handled: z.boolean() }),
     },
     beforeClose: {
+      mode: 'all', // runs every mounted guard; any allow:false vetoes
       output: z.object({ allow: z.boolean(), reason: z.string().optional() }),
+    },
+    backRequested: {
+      mode: 'stack', // mobile Android back / shell back navigation
+      output: z.object({ handled: z.boolean() }),
     },
   },
 });
 ```
 
-Combine services into a single versioned `appContract`:
+*(Full-duplex streams declare `direction: 'duplex'` with `input`, `clientChunk`, and `serverChunk` — e.g. for PTY/LSP/interactive sessions.)*
+
+Combine services into one versioned contract (service names are defined once in `services`, eliminating duplicate declarations):
 
 ```ts
 // packages/contract/src/index.ts
 import { defineContract } from '@mrowr/desktop-common-ipc';
 import { todosService } from './todos';
 import { filesService } from './files';
-import { shellService } from './shell';
+import { hostService } from './host';
 
 export const appContract = defineContract({
-  version: 1,
+  version: '1.0',
   services: {
     todos: todosService,
     files: filesService,
-    shell: shellService,
+    host: hostService,
   },
 });
 
 export type AppContract = typeof appContract;
+export * from './todos';
+export * from './files';
+export * from './host';
 ```
 
 ---
 
 ## 3. Implementing Pure Domain Services (`packages/core`)
 
-Services are implemented against `appContract` with full type inference. Every handler receives `(input, ctx)` — zero WebSocket or desktop-shell imports:
+Required methods are compile-time exhaustive; only methods declared `optional: true` in the contract may be omitted. Every handler is transaction-safe and transport-blind:
 
 ```ts
 // packages/core/src/services/todos.ts
@@ -184,98 +259,123 @@ import type { TodoRepo } from '../repos/todo-repo';
 
 export function makeTodosService(repo: TodoRepo) {
   return createService(todosService, {
+    // Per-topic subscription authorization (prevents intra-tenant data leaks!)
+    onSubscribe: {
+      async listAdded(_topic, ctx) {
+        return ctx.auth.userId !== null;
+      },
+      async itemAdded({ listId }, ctx) {
+        return repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId);
+      },
+      async itemToggled({ listId }, ctx) {
+        return repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId);
+      },
+    },
+
     calls: {
       async listLists(_input, ctx) {
-        return repo.listLists(ctx.auth.tenantId, { signal: ctx.signal });
+        return repo.listLists(ctx.auth.tenantId!, { signal: ctx.signal });
       },
 
-      async createList({ name }, ctx) {
-        const count = await repo.countLists(ctx.auth.tenantId);
-        if (count >= 100) {
+      async createList({ name, idempotencyKey }, ctx) {
+        // Atomic transaction: handles limit check + idempotencyKey deduplication without TOCTOU races
+        const result = await repo.createListAtomic({
+          tenantId: ctx.auth.tenantId!,
+          name,
+          maxLists: 100,
+          idempotencyKey,
+        });
+
+        if (result.kind === 'limit_reached') {
           throw new RpcError('LIST_LIMIT_REACHED', 'Maximum of 100 lists per workspace.', {
             retryable: false,
             details: { max: 100 },
           });
         }
 
-        const list = await repo.createList(ctx.auth.tenantId, name);
-        // Scoped to ctx.auth.scope automatically:
-        // - Desktop: syncs all open windows, tabs, and dialogs of this user
-        // - SaaS: syncs only this tenant/user's connected tabs (never leaks to other tenants)
-        ctx.emit('listAdded', list);
-        return list;
+        // Emit ONLY AFTER commit succeeded; scoped to ctx.auth.tenantId and authorized by onSubscribe
+        if (result.created) {
+          await ctx.emit('listAdded', {}, { rev: result.rev, list: result.list });
+        }
+        return result.list;
       },
 
       async renameList({ listId, name }, ctx) {
-        if (await repo.nameExists(ctx.auth.tenantId, name)) {
+        const res = await repo.renameListAtomic(ctx.auth.tenantId!, listId, name);
+        if (res.kind === 'conflict') {
           throw new RpcError('CONFLICT', `List "${name}" already exists.`);
         }
-        return repo.renameList(ctx.auth.tenantId, listId, name);
+        return res.list;
       },
 
       async listItems({ listId }, ctx) {
-        return repo.listItems(ctx.auth.tenantId, listId, { signal: ctx.signal });
+        return repo.listItemsWithRev(ctx.auth.tenantId!, listId, { signal: ctx.signal });
       },
 
       async search({ query, limit }, ctx) {
-        return repo.search(ctx.auth.tenantId, query, limit, { signal: ctx.signal });
+        return repo.search(ctx.auth.tenantId!, query, limit, { signal: ctx.signal });
       },
     },
   });
 }
 ```
 
-### Implementing Streams (Backpressure + Cancellation)
-Use standard `async function*` generators for server→client streams and `for await` over the incoming `AsyncIterable<Uint8Array>` for client→server upload streams:
-
+### Safe Streams (Abortable I/O, Explicit Commit, Portable Crypto & Capability Filter)
 ```ts
 // packages/core/src/services/files.ts
-import { createService, RpcError } from '@mrowr/desktop-common-ipc';
+import { createService, abortable, RpcError } from '@mrowr/desktop-common-ipc';
 import { filesService } from '@my-app/contract';
 import type { StorageDriver } from '../storage';
 
 export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
+    // Unified per-session capability filter (evaluated at Welcome & SessionUpdate)
+    canAccess(member, session) {
+      if (member === 'pickFile') return Boolean(storage.pickFile) && session.endpoint.frameId === 'main';
+      return session.auth.userId !== null;
+    },
+
     calls: {
-      // Optional capability: omit or throw CAPABILITY_UNAVAILABLE when no OS picker is attached
-      pickFile: storage.pickFile
-        ? (input, ctx) => storage.pickFile!(input, ctx)
-        : undefined, // omitted methods automatically report capabilities.has('files', 'pickFile') === false
+      pickFile: storage.pickFile ? (input, ctx) => storage.pickFile!(input, ctx) : undefined,
 
       async readText({ handle }, ctx) {
-        return { text: await storage.readText(ctx.auth.tenantId, handle) };
+        return { text: await storage.readText(ctx.auth, handle, { signal: ctx.signal }) };
+      },
+
+      async getResourceUrl({ handle }, ctx) {
+        return storage.issueResourceUrl(ctx.auth, handle);
       },
     },
 
     streams: {
-      // Backpressure is automatic: `yield` pauses until the client sends Credit frames.
-      // Client `break` or AbortSignal aborts `ctx.signal` and runs `finally`.
-      async *readStream({ path }, ctx) {
-        const reader = await storage.openReadStream(ctx.auth.tenantId, path);
+      async *readStream({ handle }, ctx) {
+        const reader = await storage.openReadStream(ctx.auth, handle, { signal: ctx.signal });
         try {
-          for await (const chunk of reader) {
-            if (ctx.signal.aborted) return;
-            yield chunk; // raw Uint8Array
+          // `abortable()` wakes immediately when `ctx.signal` fires, even if parked on I/O
+          for await (const chunk of abortable(reader, ctx.signal)) {
+            yield chunk; // paused automatically when client Credit bytes reach 0
           }
         } finally {
           await reader.close();
         }
       },
 
-      async writeStream({ path, contentType }, chunks, ctx) {
-        const writer = await storage.openWriteStream(ctx.auth.tenantId, path, contentType);
-        const hasher = new Bun.CryptoHasher('sha256');
+      async writeStream({ handle, contentType }, chunks, ctx) {
+        // Protocol guarantees: `chunks` finishes cleanly ONLY on explicit `StreamEnd { ok: true }`.
+        // Disconnect, client abort, or stream error throws RpcError('CANCELLED' | 'DISCONNECTED')
+        // so `commit()` NEVER runs on a truncated transfer!
+        // The storage driver streams chunks directly to disk/S3 with an incremental digest —
+        // O(chunk) memory and zero Bun-only runtime calls inside `@my-app/core`.
+        const writer = await storage.openStagedWrite(ctx.auth, handle, contentType);
         let bytesWritten = 0;
 
         try {
           for await (const chunk of chunks) {
-            if (ctx.signal.aborted) throw new RpcError('CANCELLED', 'Upload aborted');
             await writer.write(chunk);
-            hasher.update(chunk);
             bytesWritten += chunk.byteLength;
           }
-          await writer.commit();
-          return { bytesWritten, sha256: hasher.digest('hex') };
+          const { sha256 } = await writer.commit();
+          return { bytesWritten, sha256 };
         } catch (err) {
           await writer.abort();
           throw err;
@@ -286,57 +386,80 @@ export function makeFilesService(storage: StorageDriver) {
 }
 ```
 
-> **Capability Derivation Rule:** Setting an optional method to `undefined` (or omitting an optional service when building the router) automatically excludes it from the `Welcome` capability map. `capabilities.has('files', 'pickFile')` returns `false` on the frontend with zero manual flags, and any direct call fails deterministically with `CAPABILITY_UNAVAILABLE`.
-
 ---
 
-## 4. `Ctx`: Identity, Auth, Targeted Signals & Reverse Calls
+## 4. `Ctx`, Principal-Scoped Targeting & Fail-Closed Reverse Calls
 
-Every handler receives the exact same `Ctx` across all transports:
+Every handler receives `(input, ctx)` with:
+- `ctx.endpoint` (`EndpointId` + `isActive`)
+- `ctx.auth` (`Principal { userId: string | null, tenantId: string | null, roles: string[] }`)
+- `ctx.signal` (`AbortSignal` with `ctx.signal.reason`: `'user' | 'timeout' | 'disconnect' | 'teardown'`)
+- `ctx.emit(signal, topic, payload)` (async, scoped to `ctx.auth.tenantId` and filtered by `onSubscribe`; returns `Promise<void>`)
+- `ctx.emitTo(target, signal, topic, payload)` (automatically intersected with `ctx.auth`)
+- `ctx.callClient(singleTarget, service, call, input, opts)` & `ctx.callClients(multiTarget, service, call, input, opts)`
+
+### Fail-Closed Window Close & Active-View Save (Out-of-Band `router.*`)
+All view-level `Target` constructors require a `userId` (`'local'` on desktop, `session.userId` on SaaS — never an entire org):
 
 ```ts
-interface Ctx {
-  readonly endpoint: EndpointId & { readonly isActive: boolean };
-  readonly auth: {
-    readonly userId: string;
-    readonly tenantId: string;
-    readonly scope: string;        // default signal broadcast scope
-    readonly roles: readonly string[];
-  };
-  readonly signal: AbortSignal;    // aborted on Cancel frame or disconnect
+import { isRpcError, Target } from '@mrowr/desktop-common-ipc';
 
-  emit<S>(signal: S, payload: PayloadOf<S>): void;
-  emitTo<S>(target: Target, signal: S, payload: PayloadOf<S>): void;
-  callClient: ClientCaller;        // invoke reverse RPCs on Target.active() / Target.caller() / Target.frame(id)
-}
-```
-
-### Multi-Window / Tab / Iframe Routing & Reverse Calls
-```ts
-import { Target } from '@mrowr/desktop-common-ipc';
-
-// Example: host menu "File -> Save" triggered outside a specific RPC
-export async function onMenuSave(router: AppRouter) {
-  // Ask ONLY the currently focused window+tab if its active view wants to handle Save
-  const reply = await router.callClient(Target.active(), 'shell', 'saveRequested')
-    .catch(() => ({ handled: false }));
-
-  if (!reply.handled) {
-    // Fall back to default host save-as flow
+// Menu bar "File -> Save": query ONLY the active primary view of this user
+export async function onMenuSave(router: AppRouter, userId: string): Promise<boolean> {
+  try {
+    const reply = await router.callClient(
+      Target.activePrimary(userId),
+      'host',
+      'saveRequested',
+      undefined,
+      { timeoutMs: 2_000 },
+    );
+    return reply.handled;
+  } catch (err) {
+    if (isRpcError(err, 'NOT_FOUND')) return false; // no view registered a Save handler
+    throw err; // do NOT silently double-save on TIMEOUT/DISCONNECTED!
   }
 }
 
-// Example: closing a specific window or native tab
-export async function canCloseTab(router: AppRouter, windowId: string, tabId: string): Promise<boolean> {
-  const res = await router.callClient(Target.tab(windowId, tabId), 'shell', 'beforeClose')
-    .catch(() => ({ allow: true }));
-  return res.allow;
+// Closing an OS window with N native tabs: scatter-gather + FAIL CLOSED on hung/dirty tabs
+export async function canCloseWindow(router: AppRouter, userId: string, windowId: string): Promise<{ allow: boolean; reasons: string[] }> {
+  const results = await router.callClients(
+    Target.window(userId, windowId),
+    'host',
+    'beforeClose',
+    undefined,
+    { timeoutMs: 3_000 },
+  );
+
+  const reasons: string[] = [];
+  for (const entry of results) {
+    if (entry.ok) {
+      if (!entry.value.allow) reasons.push(entry.value.reason ?? 'Unsaved changes');
+    } else if (entry.error.code !== 'NOT_FOUND') {
+      // TIMEOUT / DISCONNECTED / INTERNAL -> fail CLOSED so hung dirty tabs don't silently lose work
+      reasons.push(`View ${entry.endpoint.viewId} did not respond (${entry.error.code})`);
+    }
+  }
+  return { allow: reasons.length === 0, reasons };
+}
+
+// Out-of-band signal emit (e.g. filesystem watcher, webhook, background job)
+export async function notifyExternalFileDrop(
+  router: AppRouter,
+  userId: string,
+  viewId: string,
+  handles: ResourceHandle[],
+  coords: { x: number; y: number },
+) {
+  await router.emitTo(Target.view(userId, viewId), 'host', 'filesDropped', {}, { handles, ...coords });
 }
 ```
 
 ---
 
-## 5. Composing the Router & Middleware (`packages/core/src/router.ts`)
+## 5. Composing the Router (`packages/core/src/router.ts`)
+
+App middleware runs **only** on application services (never blocking reserved `lifecycle` / `capabilities` / `session` bridges) and receives `OperationMeta`:
 
 ```ts
 // packages/core/src/router.ts
@@ -350,32 +473,32 @@ export function buildAppRouter(deps: AppDeps) {
     services: {
       todos: makeTodosService(deps.todoRepo),
       files: makeFilesService(deps.storage),
-      shell: deps.shellService, // optional: provided by desktop/mobile host or web shell adapter
+      host: deps.hostService,
     },
 
-    // Pluggable signal broker:
-    // - Defaults to in-process memory (desktop, localhost, single-node SaaS)
-    // - Pass Redis/NATS broker in multi-replica SaaS for cross-instance signal fanout
-    signalBroker: deps.signalBroker,
+    // Pluggable ClusterBroker (in-process default; Redis/NATS in multi-replica SaaS for
+    // BOTH signal fanout and cross-replica reverse calls)
+    clusterBroker: deps.clusterBroker,
 
-    // Lifecycle hooks — identical API on every host
     lifecycle: {
-      onReady(ctx) {
-        deps.onViewReady?.(ctx.endpoint);
-      },
-      onFatal(err, ctx) {
-        deps.logger.error({ err, endpoint: ctx.endpoint }, 'Client fatal error');
-        deps.onViewFatal?.(ctx.endpoint, err);
-      },
-      getLaunchContext(ctx) {
-        return deps.getLaunchContext?.(ctx.endpoint) ?? {};
-      },
+      onReady: (ctx) => deps.onViewReady?.(ctx.endpoint),
+      onBootFatal: (err, ctx) => deps.onViewBootFatal?.(ctx.endpoint, err),
+      onError: (err, ctx) => deps.logger.error({ err, endpoint: ctx.endpoint }, 'Client error'),
     },
 
-    // Cross-cutting middleware (validation already ran from contract schemas)
-    middleware: [
-      async (ctx, next) => {
-        if (!ctx.auth.userId) throw new RpcError('UNAUTHENTICATED', 'Sign in required.');
+    // Sanitize unexpected internal errors before sending across the wire
+    onInternalError(err, meta, ctx) {
+      const traceId = crypto.randomUUID();
+      deps.logger.error({ err, meta, traceId, endpoint: ctx.endpoint }, 'Unhandled IPC error');
+      return new RpcError('INTERNAL', `Internal error (ref: ${traceId})`);
+    },
+
+    // Runs on service calls, streams, and subscriptions — NOT on reserved lifecycle/session bridges
+    serviceMiddleware: [
+      async (meta, ctx, next) => {
+        if (!ctx.auth.userId && meta.service !== 'auth') {
+          throw new RpcError('UNAUTHENTICATED', 'Sign in required.');
+        }
         return next();
       },
       ...(deps.rateLimiter ? [deps.rateLimiter] : []),
@@ -388,103 +511,106 @@ export function buildAppRouter(deps: AppDeps) {
 
 ## 6. Three Deployment Targets — Same Router, Zero Handler Changes
 
-### Stage 1: Localhost Development (`apps/server/src/dev.ts` — Bun)
+### Stage 1: Localhost Development (`apps/server/src/dev.ts` — Bun, Default-Deny Origin)
 ```ts
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { buildAppRouter } from '@my-app/core';
 
 const router = buildAppRouter({
   todoRepo: createSqliteTodoRepo('./dev.db'),
-  storage: createLocalStorage('./dev-files'),
+  storage: createScopedLocalStorage('./dev-workspace'),
   logger: console,
 });
 
 const wsHandler = createBunWsHandler(router, {
-  authenticate: () => ({ userId: 'dev', tenantId: 'local', scope: 'local', roles: ['owner'] }),
+  // Default-deny CSWSH protection even in local dev (matches Vite proxy origin)
+  allowedOrigins: ['http://localhost:5173'],
+  authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
 });
 
 Bun.serve({
   port: 3000,
   fetch(req, server) {
-    if (new URL(req.url).pathname === '/_ipc') {
-      return wsHandler.upgrade(req, server);
-    }
+    if (new URL(req.url).pathname === '/_ipc') return wsHandler.upgrade(req, server);
     return new Response('Not found', { status: 404 });
   },
   websocket: wsHandler.websocket,
 });
 ```
 
-*(Node.js compatibility: replace `createBunWsHandler` with `mountNodeWsServer(router, { wss, authenticate })` from `@mrowr/desktop-common-ipc-ws/node`. Router and services are unchanged.)*
+*(Node.js compatibility: swap `createBunWsHandler` for `mountNodeWsServer(router, { wss, allowedOrigins, authenticate })` from `@mrowr/desktop-common-ipc-ws/node`.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts` — Multi-Tenant, Multi-Replica)
 ```ts
-import { createBunWsHandler, createRedisSignalBroker } from '@mrowr/desktop-common-ipc-ws/bun';
+import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
+import { createRedisClusterBroker } from '@mrowr/desktop-common-ipc-redis';
 import { buildAppRouter } from '@my-app/core';
 
 const router = buildAppRouter({
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
   storage: createS3Storage(process.env.S3_BUCKET!),
-  signalBroker: createRedisSignalBroker(process.env.REDIS_URL!), // fanout across replicas
+  clusterBroker: createRedisClusterBroker(process.env.REDIS_URL!),
   rateLimiter: createTokenBucketMiddleware({ rpm: 600 }),
   logger: prodLogger,
 });
 
 const wsHandler = createBunWsHandler(router, {
   allowedOrigins: ['https://app.example.com'],
-  async authenticate(req) {
-    const session = await verifySessionCookie(req.headers.get('cookie'));
-    if (!session) return null; // rejects upgrade with HTTP 401
+  // Runs during Hello/Welcome (upgrade succeeds so browser receives typed anonymous session!)
+  async authenticate(authCtx) {
+    const session = await verifySession(authCtx.cookies, authCtx.helloAuth);
+    if (!session) {
+      return { userId: null, tenantId: null, roles: [] };
+    }
     return {
       userId: session.userId,
       tenantId: session.orgId,
-      scope: `org:${session.orgId}`,
       roles: session.roles,
     };
   },
 });
 
-Bun.serve({
-  port: Number(process.env.PORT ?? 8080),
-  fetch(req, server) {
-    const url = new URL(req.url);
-    if (url.pathname === '/_ipc') return wsHandler.upgrade(req, server);
-    return serveStaticFrontend(url);
-  },
-  websocket: wsHandler.websocket,
-});
+// When a user logs out or loses org access elsewhere, revoke live sockets across all replicas
+onSessionRevoked((userId, reason) => router.revokeSessions({ userId }, reason));
 ```
 
-### Stage 3: Embedded Desktop / Mobile App (`apps/desktop/src/main.ts` — Zero TCP)
-The desktop/mobile framework provides the native in-process binding (`shell.mountIpc(router)`). No WebSocket server is imported, started, or bound to any port:
+### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
+The desktop framework mounts `router` on its native in-process binding (`shell.mountIpc`). No WebSocket server is imported or bound to any TCP port:
 
 ```ts
-import { createDesktopShell } from '@some-shell/runtime'; // brand-new desktop/mobile shell
+import { createDesktopShell } from '@some-shell/runtime';
+import { Target } from '@mrowr/desktop-common-ipc';
 import { buildAppRouter } from '@my-app/core';
 
 const shell = createDesktopShell({
   appId: 'com.example.myapp',
-  urlScheme: 'my-app', // registers my-app:// deep links + single-instance handoff
+  appOrigin: 'app://main', // standard secure origin with SPA path routing
+  urlScheme: 'my-app',     // registers my-app:// deep links + single-instance handoff
 });
 
 const router = buildAppRouter({
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
   storage: createLocalStorageWithNativePickers(shell.dialogs),
-  shellService: createDesktopShellService(shell), // implements openView, etc.
-  onViewReady: (ep) => shell.markViewReady(ep.clientId), // reveals window / dismisses splash
-  onViewFatal: (ep, err) => shell.showFatalError(ep.clientId, err),
-  getLaunchContext: () => ({ deepLink: shell.initialDeepLink, launchArgs: shell.launchArgs }),
+  hostService: createDesktopHostService(shell),
+  onViewReady: (ep) => shell.markViewReady(ep.viewId, ep.docId),
+  onViewBootFatal: (ep, err) => shell.showBootFatalScreen(ep.viewId, err),
   logger: shell.logger,
 });
 
-// Mounts router onto the shell's native in-process webview transport (zero TCP)
+// Shell injects native transport ONLY into main frame of `app://main` (zero TCP).
+// Handlers run off the native GUI thread so opening modal dialogs never deadlocks.
 shell.mountIpc(router, {
-  authenticate: () => ({ userId: 'local', tenantId: 'local', scope: 'local', roles: ['owner'] }),
+  authenticate(endpoint) {
+    if (endpoint.origin !== 'app://main') return null;
+    return { userId: 'local', tenantId: 'local', roles: ['owner'] };
+  },
 });
 
-// Warm deep links (second instance clicked my-app://workspace/42/doc/9#section-3)
-shell.onDeepLink((deepLink) => {
-  router.emitLifecycle(Target.active(), 'deepLink', deepLink);
+// Cold & warm deep links go through one ordered, acknowledged per-view queue
+shell.onDeepLink((rawLink) => {
+  const route = shell.normalizeDeepLink(rawLink);
+  const targetViewId = shell.resolveOrCreatePrimaryView(); // spawns window if macOS has 0 open!
+  router.enqueueDeepLink(Target.view('local', targetViewId), route);
 });
 
 shell.start();
@@ -492,55 +618,57 @@ shell.start();
 
 ---
 
-## 7. Deep Links, Non-Blocking Dialogs & Iframe Scoping
+## 7. Testing Backend Services (`bun test`)
 
-- **Non-blocking modal dialogs:** Never block an RPC handler waiting synchronously on a UI-thread modal loop that prevents a newly opened webview dialog from completing its `Hello`/`Welcome` handshake. Either schedule modal creation asynchronously (returning `{ viewId }` immediately) or run host UI work off the IPC dispatch critical path.
-- **Per-iframe authorization:** When a parent view attaches an iframe with `ipc.attachIframe(el, { frameId, allow })`, the client-side relay enforces the narrowed allowlist AND forwards `endpoint.frameId` + `endpoint.origin` to the backend so server middleware can also enforce defense-in-depth policies per `ctx.endpoint.frameId` / `ctx.endpoint.origin`.
-
----
-
-## 8. Testing Backend Services (`bun test`)
-
-### Layer 1 — In-Memory Contract & Router Tests (< 5ms, Zero Sockets)
+### Non-Vacuous In-Memory Isolation Test (SubscribeAck + Positive Control)
 ```ts
 import { describe, test, expect } from 'bun:test';
-import { createClient } from '@mrowr/desktop-common-ipc';
+import { createIpc } from '@mrowr/desktop-common-ipc';
 import { createMemoryPair } from '@mrowr/desktop-common-ipc/testing';
 import { appContract } from '@my-app/contract';
 import { buildAppRouter } from '@my-app/core';
 
-test('tenant isolation: Alice signals never reach Bob', async () => {
+test('tenant isolation: Alice Window 2 receives signal; Bob does not', async () => {
   const router = buildAppRouter({ todoRepo: createInMemoryTodoRepo(), storage: fakeStorage, logger: silentLogger });
 
-  const alice = createMemoryPair({ auth: { userId: 'a', tenantId: 't1', scope: 't1', roles: ['owner'] } });
-  const bob = createMemoryPair({ auth: { userId: 'b', tenantId: 't2', scope: 't2', roles: ['owner'] } });
-  alice.mountServer(router);
+  const alice1 = createMemoryPair({ auth: { userId: 'a', tenantId: 't1', roles: ['owner'] } });
+  const alice2 = createMemoryPair({ auth: { userId: 'a', tenantId: 't1', roles: ['owner'] } });
+  const bob = createMemoryPair({ auth: { userId: 'b', tenantId: 't2', roles: ['owner'] } });
+  alice1.mountServer(router);
+  alice2.mountServer(router);
   bob.mountServer(router);
 
-  const aliceClient = createClient(appContract, { transport: alice.clientTransport });
-  const bobClient = createClient(appContract, { transport: bob.clientTransport });
+  const cAlice1 = createIpc(appContract, { transport: alice1.clientTransport });
+  const cAlice2 = createIpc(appContract, { transport: alice2.clientTransport });
+  const cBob = createIpc(appContract, { transport: bob.clientTransport });
 
-  const bobSeen: unknown[] = [];
-  bobClient.todos.on.listAdded((l) => bobSeen.push(l));
+  const alice2Seen: string[] = [];
+  const bobSeen: string[] = [];
+  const subA2 = cAlice2.todos.on.listAdded({}, ({ list }) => alice2Seen.push(list.name));
+  const subBob = cBob.todos.on.listAdded({}, ({ list }) => bobSeen.push(list.name));
+  await Promise.all([subA2.ready, subBob.ready]); // deterministic SubscribeAck barrier
 
-  await aliceClient.todos.createList({ name: 'Private' });
-  expect(bobSeen).toHaveLength(0);
+  await cAlice1.todos.createList({ name: 'Private' });
+  await router.flushSignals(); // deterministic broker flush barrier
+
+  expect(alice2Seen).toEqual(['Private']); // positive control proves delivery worked
+  expect(bobSeen).toEqual([]);             // negative assertion proves tenant isolation
 });
 ```
 
-### Layer 2 — WebSocket Protocol & E2E Tests
-Boot `apps/server` on an ephemeral port (`port: 0`), connect with `@mrowr/desktop-common-ipc-ws` (or Playwright), await `router.waitForReady()`, and exercise real binary streams, cancellation, reconnects, and auth rejections.
+### WebSocket Protocol & E2E Tests
+Start `apps/server` on `port: 0`, connect via `@mrowr/desktop-common-ipc-ws` (or Playwright), await `router.waitForReady({ viewKind: 'window' })`, and test binary uploads, mid-stream disconnects (verifying staged file is aborted, never committed), auth revocation, and origin rejection.
 
 ---
 
-## 9. Rules & Anti-Patterns (Checklist for Humans & Agents)
+## 8. Rules & Anti-Patterns (Checklist for Humans & Agents)
 
-- **DO** keep `@my-app/contract` and `@my-app/core` 100% free of WebSocket, HTTP, and desktop-shell imports.
-- **DO** scope all repository queries and `ctx.emit(...)` broadcasts to `ctx.auth.tenantId` / `ctx.auth.scope` from day one — localhost and desktop simply pass `tenantId: 'local'`.
-- **DO** check `ctx.signal.aborted` inside long loops/streams and release file/DB handles in `finally`.
-- **DO** throw `RpcError(code, message, { retryable, details })` with standard or declared domain codes; never rely on raw `Error` message parsing.
-- **DO** pass `signalBroker` (Redis/NATS) in multi-replica SaaS deployments so `ctx.emit` and `Target.principal` work across replicas.
-- **DO NOT** open a local TCP/WebSocket server inside the desktop/mobile entrypoint.
-- **DO NOT** return base64 strings for binary files — use `bytes()` DTO fields or `readStream`/`writeStream`.
-- **DO NOT** broadcast globally across all connected sockets when targeting a user or active view — use `ctx.emit` (principal-scoped) or `ctx.emitTo(Target.active(), ...)`.
-- **DO NOT** hardcode desktop-only assumptions into core domain services — inject optional host drivers and let `capabilities.has(...)` reflect what is mounted.
+- **DO** keep `@my-app/contract` and `@my-app/core` free of WebSocket, HTTP, desktop-shell, and Bun-only runtime APIs (`Bun.CryptoHasher`, `Bun.file`).
+- **DO** mark optional methods `optional: true` in the contract and implement `canAccess(member, session)` for per-session capability filtering.
+- **DO** authorize every parameterized signal in `onSubscribe`, emit signals only after atomic DB commits, and enforce `allowedOrigins` even in localhost dev.
+- **DO** fail closed on `beforeClose` timeouts/disconnects and use `callClients` for multi-endpoint targets (`Target.window`).
+- **DO** pass `ctx.signal` / `abortable()` into stream readers and abort staged writes on any non-clean stream exit.
+- **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
+- **DO NOT** accept raw client filesystem paths in `files.*` — issue scoped `ResourceHandle`s.
+- **DO NOT** ignore `endpoint.origin` in `authenticate`, or let app middleware block reserved `lifecycle`/`session` bridges.
+- **DO NOT** leak raw internal exception strings across the wire — sanitize via `onInternalError`.
