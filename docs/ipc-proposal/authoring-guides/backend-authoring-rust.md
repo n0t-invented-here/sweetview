@@ -28,6 +28,7 @@ futures = "0.3"
 tokio = { version = "1", features = ["io-util", "sync", "time", "macros"] }
 sha2 = "0.10"
 hex = "0.4"
+tracing = "0.1"
 
 # crates/app-server/Cargo.toml ONLY
 [dependencies]
@@ -45,7 +46,7 @@ anyhow = "1"
 
 Contracts stay 100% visible to `rust-analyzer` and AI agents:
 - `#[ipc::dto]` derives `Debug, Clone, Serialize, Deserialize, IpcType`, sets `camelCase`, enforces non-null `Option<T>` (absent vs. `Nullable<T>`), rejects unknown request fields, and runs `#[ipc(...)]` validation before handlers enter.
-- `#[ipc::service]` desugars `async fn` to `+ Send` futures and **never** strips trait methods or invents hidden `supports_*` methods.
+- `#[ipc::service]` desugars `async fn` to `+ Send` futures, generates `<Service>SubscribeTopic` from `signals = [...]`, and **never** strips trait methods or invents hidden `supports_*` methods.
 - Signals (`#[ipc::signal]`) and reverse calls (`#[ipc::client_call]`) are ordinary visible structs.
 
 ```rust
@@ -58,6 +59,7 @@ use desktop_common_ipc::prelude::*;
 #[ipc::dto] pub struct RenameListReq { pub list_id: String, #[ipc(trim, min_chars = 1, max_chars = 120)] pub name: String }
 #[ipc::dto] pub struct ListItemsReq  { pub list_id: String }
 #[ipc::dto] pub struct ListItemsRes  { #[ipc(min = 0)] pub rev: Int53, pub items: Vec<TodoItem> }
+#[ipc::dto] pub struct AddItemReq    { pub list_id: String, #[ipc(trim, min_chars = 1, max_chars = 500)] pub text: String }
 #[ipc::dto] pub struct SearchReq     { pub query: String, #[ipc(range = 1..=200, default = 50)] pub limit: u32 }
 #[ipc::dto] pub struct ListTopic     { pub list_id: String }
 #[ipc::dto] pub struct ListAddedEvent { #[ipc(min = 1)] pub rev: Int53, pub list: TodoList }
@@ -87,6 +89,7 @@ pub trait TodosService: Send + Sync + 'static {
     async fn create_list(&self, req: CreateListReq, ctx: &Ctx) -> RpcResult<TodoList>;
     async fn rename_list(&self, req: RenameListReq, ctx: &Ctx) -> RpcResult<TodoList>;
     async fn list_items(&self, req: ListItemsReq, ctx: &Ctx) -> RpcResult<ListItemsRes>;
+    async fn add_item(&self, req: AddItemReq, ctx: &Ctx) -> RpcResult<TodoItem>;
     async fn search(&self, req: SearchReq, ctx: &Ctx) -> RpcResult<Vec<TodoItem>>;
     async fn authorize_subscribe(&self, topic: TodosSubscribeTopic, ctx: &Ctx) -> RpcResult<bool>;
 }
@@ -153,7 +156,14 @@ desktop_common_ipc::define_contract! {
 }
 ```
 
-Export `@my-app/contract` and verify zero drift in CI:
+Export `@my-app/contract` (`export const appContract = ...`) via a tiny workspace binary and verify zero drift in CI:
+
+```rust
+// crates/app-contract/src/bin/export_ts.rs
+fn main() -> anyhow::Result<()> {
+    desktop_common_ipc::cli::export_ts::<app_contract::AppContract>()
+}
+```
 
 ```bash
 cargo run -p app-contract --bin export-ts -- --ts web/packages/contract/src/generated.ts
@@ -207,6 +217,17 @@ impl TodosService for TodosImpl {
 
     async fn list_items(&self, req: ListItemsReq, ctx: &Ctx) -> RpcResult<ListItemsRes> {
         self.repo.list_items_with_rev(ctx.auth().require_tenant()?, ctx.auth().require_user()?, &req.list_id, ctx.cancel_token()).await
+    }
+
+    async fn add_item(&self, req: AddItemReq, ctx: &Ctx) -> RpcResult<TodoItem> {
+        let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
+        let (item, rev) = self.repo.add_item_atomic(tenant, user, &req.list_id, &req.text).await?;
+        let topic = ListTopic { list_id: req.list_id };
+        // Scoped to ctx.auth().tenant_id and delivered ONLY to subscribers authorized by `authorize_subscribe`
+        if let Err(err) = ctx.emit::<ListChangedSignal>(&topic, &ListChangeEvent::Added { rev, item: item.clone() }).await {
+            tracing::warn!(?err, "Signal publish failed");
+        }
+        Ok(item)
     }
 
     async fn search(&self, req: SearchReq, ctx: &Ctx) -> RpcResult<Vec<TodoItem>> {
@@ -278,13 +299,13 @@ impl FilesService for FilesImpl {
         let res: RpcResult<WriteStreamRes> = async {
             while let Some(chunk) = chunks.next().await {
                 let chunk = chunk?;
-                writer.write_all(&chunk).await.map_err(RpcError::from_internal)?;
+                writer.write_chunk(&chunk, ctx.cancel_token()).await.map_err(RpcError::from_internal)?;
                 hasher.update(&chunk);
                 bytes_written += chunk.len() as u64;
             }
-            if ctx.cancel_token().is_cancelled() { return Err(RpcError::cancelled()); }
             let bytes_written = Int53::try_from(bytes_written).map_err(|_| RpcError::payload_too_large("Too large"))?;
-            writer.commit().await.map_err(RpcError::from_internal)?;
+            // Publication becomes final only inside `writer.commit(cancel_token)` after clean EOF
+            writer.commit(ctx.cancel_token()).await.map_err(RpcError::from_internal)?;
             Ok(WriteStreamRes { bytes_written, sha256: hex::encode(hasher.finalize()) })
         }.await;
 
@@ -371,13 +392,24 @@ pub fn build_app_router(deps: AppDeps) -> Router<AppContract> {
 
 ### Stage 1: Localhost Dev (`crates/app-server/src/dev.rs` — Axum on `127.0.0.1`)
 ```rust
+use app_core::AppDeps;
 use axum::Router as AxumRouter;
-use desktop_common_ipc::Principal;
+use desktop_common_ipc::{Authenticator, Principal};
 use desktop_common_ipc_ws::axum::ws_route;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let ipc_router = app_core::build_app_router(dev_deps(|_| async { Ok(Some(Principal::local("dev"))) }).await?);
+    let ipc_router = app_core::build_app_router(AppDeps {
+        // Principal::local("dev") sets both user_id = "dev" and tenant_id = "local"
+        authenticator: Authenticator::from_fn(|_| async { Ok(Some(Principal::local("dev"))) }),
+        auth_driver: DevAuthDriver::new(),
+        todo_repo: SqliteTodoRepo::open("./dev.db")?,
+        storage: LocalFsStorage::new("./dev-workspace", "http://127.0.0.1:3001"), // isolated local media origin
+        file_picker: None,
+        host_service: None,
+        broker: None,
+        lifecycle_hooks: DevLifecycleHooks::new(),
+    });
     let app = AxumRouter::new().route("/_ipc", ws_route(ipc_router).allowed_origins(["http://localhost:5173"]));
     axum::serve(tokio::net::TcpListener::bind("127.0.0.1:3000").await?, app).await?;
     Ok(())
@@ -386,8 +418,9 @@ async fn main() -> anyhow::Result<()> {
 
 ### Stage 2: Hosted SaaS (`crates/app-server/src/prod.rs`)
 ```rust
+use app_core::AppDeps;
 use axum::Router as AxumRouter;
-use desktop_common_ipc::{AuthContext, Authenticator, Principal, SessionFilter};
+use desktop_common_ipc::{AuthContext, Authenticator, Principal, RpcResult, SessionFilter};
 use desktop_common_ipc_redis::RedisBroker;
 use desktop_common_ipc_ws::axum::ws_route;
 
@@ -417,8 +450,12 @@ async fn main() -> anyhow::Result<()> {
         async move { let _ = r.revoke_sessions(SessionFilter::user(&user_id), &reason).await; }
     });
 
+    // For hybrid desktop+cloud apps, also include the packaged desktop origin alongside token auth
+    let mut origins = vec!["https://app.example.com".to_owned()];
+    if let Ok(desktop_origin) = std::env::var("DESKTOP_ORIGIN") { origins.push(desktop_origin); }
+
     let app = AxumRouter::new()
-        .route("/_ipc", ws_route(ipc_router).allowed_origins(["https://app.example.com"]))
+        .route("/_ipc", ws_route(ipc_router).allowed_origins(origins))
         .fallback_service(serve_static_frontend());
     axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8080").await?, app).await?;
     Ok(())
@@ -427,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
 
 ### Stage 3: Embedded Desktop & Mobile Shell (`crates/app-desktop/src/main.rs` — Zero TCP)
 ```rust
+use app_core::{can_close_window, on_menu_save, AppDeps};
 use desktop_common_ipc::{Authenticator, Principal, Target};
 use some_shell_runtime::DesktopShell;
 
@@ -435,6 +473,7 @@ fn main() -> anyhow::Result<()> {
     let expected_origin = shell.app_origin().to_owned();
 
     let ipc_router = app_core::build_app_router(AppDeps {
+        // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
         authenticator: Authenticator::from_fn(move |auth_ctx| {
             let expected = expected_origin.clone();
             async move { Ok((auth_ctx.origin() == expected).then(|| Principal::local("local"))) }
@@ -449,6 +488,18 @@ fn main() -> anyhow::Result<()> {
     });
 
     shell.mount_ipc(ipc_router.clone()); // native in-process binding into main frame of shell.app_origin() (zero TCP)
+
+    // Wire native window close & menu Save directly to fail-closed reverse calls
+    let r_close = ipc_router.clone();
+    shell.on_close_requested(move |win_id| {
+        let r = r_close.clone();
+        async move { can_close_window(&r, "local", &win_id).await }
+    });
+    let r_save = ipc_router.clone();
+    shell.on_menu_save(move || {
+        let r = r_save.clone();
+        async move { let _ = on_menu_save(&r, "local").await; }
+    });
 
     let (sh, r) = (shell.handle(), ipc_router.clone());
     shell.on_deep_link(move |raw| {
@@ -494,7 +545,7 @@ async fn tenant_and_intra_tenant_acl_isolation() {
     assert_eq!(c_ch.todos().subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
     assert_eq!(c_bob.todos().subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
 
-    repo.add_item_and_emit(&router, "org_1", &list.id, "Secret").await;
+    c_a1.todos().add_item(AddItemReq { list_id: list.id.clone(), text: "Secret".into() }).await.unwrap();
     router.flush_signals().await;
     assert!(matches!(sub_a2.try_recv(), Some(ListChangeEvent::Added { item, .. }) if item.text == "Secret"));
 }
@@ -532,5 +583,5 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
 - **DO** use `#[ipc::dto]` (handles `camelCase`, non-null `Option<T>`, strict decode, and validation) and run `export-ts --check` in CI.
 - **DO** keep `app-contract` and `app-core` free of Axum, WS, and desktop-shell crates.
 - **DO** use `BytesMut` + `read_buf` + `split().freeze()` for downloads and explicit `writer.abort().await` on upload failure.
-- **DO** enforce atomic `(tenant_id, user_id)` ACLs and verify `auth_ctx.origin() == shell.app_origin()` on desktop.
+- **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowed_origins`, enforce atomic `(tenant_id, user_id)` ACLs, and verify `auth_ctx.origin() == shell.app_origin()` on desktop.
 - **DO NOT** open a local TCP/WebSocket server inside `app-desktop`, block Tokio on GUI-thread modal waits, or return raw `anyhow::Error` strings across the wire.

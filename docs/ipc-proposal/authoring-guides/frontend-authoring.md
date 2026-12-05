@@ -30,7 +30,7 @@ export const { auth, todos, files, host, lifecycle, capabilities, session, endpo
 
 - **Desktop / mobile:** Shell pre-registers the native in-process transport on `shell.appOrigin` → `fallback` never runs, zero TCP ports.
 - **Localhost / SaaS:** `fallback()` connects to `/_ipc` (`ws://` via Vite proxy in dev; `wss://` in prod). Proxy `/_ipc` in `vite.config.ts` (`server.proxy['/_ipc'] = { target: 'http://127.0.0.1:3000', ws: true }`).
-- **Lazy connect:** Importing `@/ipc` in tests never opens a socket.
+- **Lazy connect:** Importing `@/ipc` in tests never opens a socket; the first call, subscription, `lifecycle.ready()`, or `session.on.change` subscription initiates the handshake automatically.
 
 ---
 
@@ -39,7 +39,6 @@ export const { auth, todos, files, host, lifecycle, capabilities, session, endpo
 Domain proxies are synchronous and typed — no React Context providers, no top-level `await`, no `if (!todos) return` null guards. Early calls queue briefly until the handshake completes.
 
 ```ts
-import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { todos } from '@/ipc';
 
 // Always pass a single named request object (never positional args)
@@ -121,7 +120,10 @@ function applyListChange(items: TodoItem[], ev: ListChangeEvent): TodoItem[] {
 export function TodoListView({ listId }: { listId: string }) {
   const { data: items = [], error } = useSyncedResource({
     key: listId,
-    load: (signal) => todos.listItems({ listId }, { signal }),       // returns { rev, items }
+    load: async (signal) => {
+      const { rev, items } = await todos.listItems({ listId }, { signal });
+      return { rev, data: items }; // normalized `{ rev, data }` snapshot contract
+    },
     subscribe: (onEvent) => todos.on.listChanged({ listId }, onEvent),
     apply: applyListChange,
   });
@@ -192,9 +194,10 @@ const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^
 useEffect(() => {
   return lifecycle.on.deepLink(({ deliveryId, route }) => {
     if (ALLOWED_ROUTES.some((re) => re.test(route.path))) {
+      // Note: `/auth/callback` route handler validates OAuth PKCE `state` before exchanging codes
       navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
+      lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
     }
-    lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
   });
 }, [navigate]);
 ```
@@ -220,11 +223,18 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   const principal = useSyncExternalStore(session.on.change, () => session.current);
   const connState = useSyncExternalStore(lifecycle.on.stateChange, () => lifecycle.state);
 
-  useEffect(() => session.on.revoked(() => navigate('/login')), [navigate]);
+  useEffect(
+    () =>
+      session.on.revoked(() => {
+        setInMemoryAccessToken(null);
+        navigate('/login');
+      }),
+    [navigate],
+  );
 
   if (connState === 'version_mismatch') return <ReloadBanner />;
+  if (connState === 'closed' && !session.ready) return <ConnectionErrorScreen />;
   if (!session.ready || connState === 'connecting') return <Splash />;
-  if (connState === 'reconnecting') return <Banner>Reconnecting...</Banner>;
 
   if (!principal?.userId) {
     return (
@@ -238,7 +248,13 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
       />
     );
   }
-  return <>{children}</>;
+  // Keep `{children}` mounted during transient reconnects so local state & subscriptions survive!
+  return (
+    <>
+      {connState === 'reconnecting' && <Banner>Reconnecting...</Banner>}
+      {children}
+    </>
+  );
 }
 ```
 
@@ -250,12 +266,13 @@ Read capabilities reactively (`useCapability`) so UI updates when the handshake 
 
 ```tsx
 import { useCapability } from '@mrowr/desktop-common-ipc/react';
-import { capabilities, files } from '@/ipc';
+import { capabilities, files, ipc } from '@/ipc';
 
 export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void }) {
-  useCapability(ipc, 'files', 'pickFile');
+  const canUseNativePicker = useCapability(ipc, 'files', 'pickFile');
 
   const handleOpen = async () => {
+    // Check live capability synchronously BEFORE any `await` to preserve browser user activation
     if (capabilities.has('files', 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
       if (!picked.cancelled) onLoaded((await files.readText({ handle: picked.handles[0] })).text);
@@ -265,7 +282,11 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
     if (file) onLoaded(await file.text());
   };
 
-  return <button onClick={handleOpen}>Open File</button>;
+  return (
+    <button onClick={handleOpen} title={canUseNativePicker ? 'Open from disk' : 'Upload file'}>
+      Open File
+    </button>
+  );
 }
 ```
 
@@ -290,7 +311,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default so plugins cannot touch `window.parent` or parent cookies. The library handles the `MessagePort` handshake, navigation reattach/teardown, and server-enforced allowlist automatically:
+Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default (`allowOpaqueOrigin: true` matches `sandbox="allow-scripts"`'s `'null'` origin) so plugins cannot touch `window.parent` or parent cookies. `ipc.attachIframe` verifies `event.source === el.contentWindow`, binds the grant to the loaded document, immediately revokes and re-handshakes on any iframe navigation/redirect, and enforces the allowlist server-side:
 
 ```tsx
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
@@ -323,13 +344,13 @@ export const pluginIpc = createIpc(appContract, {
 ```
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
-A desktop/mobile app talking to local native services AND a remote cloud backend simply creates two typed clients — zero local TCP:
+A desktop/mobile app talking to local native services AND a remote cloud backend creates two typed clients — zero local TCP. Passing an explicit `transport` overrides any host-injected native binding, and the cloud WS server explicitly allowlists the desktop `shell.appOrigin` alongside token auth:
 
 ```ts
 export const hostIpc = createIpc(hostContract); // native webview only; fails closed if absent
 export const cloudIpc = createIpc(cloudContract, {
   authProvider: () => ({ token: getInMemoryAccessToken() }),
-  transport: wsTransport({ url: 'wss://api.example.com/_ipc' }),
+  transport: wsTransport({ url: 'wss://api.example.com/_ipc' }), // overrides injected native binding
 });
 ```
 
@@ -363,6 +384,7 @@ test('creates a list and receives signal', async () => {
     todos: {
       async createList({ name }, ctx) {
         const list = { id: '2', name, itemCount: 0 };
+        // In real services, use ctx.emitTo(Target.user(ctx.auth.userId!), ...) for private lists
         await ctx.emit('listAdded', {}, { rev: 1, list });
         return list;
       },

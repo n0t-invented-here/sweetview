@@ -67,6 +67,7 @@ export const todosService = defineService({
     createList: { input: z.object({ name: t.trimmedString({ minChars: 1, maxChars: 120 }) }), output: TodoList },
     renameList: { input: z.object({ listId: z.string(), name: t.trimmedString({ minChars: 1, maxChars: 120 }) }), output: TodoList },
     listItems:  { input: z.object({ listId: z.string() }), output: z.object({ rev: t.int53({ min: 0 }), items: z.array(TodoItem) }) },
+    addItem:    { input: z.object({ listId: z.string(), text: t.trimmedString({ minChars: 1, maxChars: 500 }) }), output: TodoItem },
     search:     { input: z.object({ query: z.string(), limit: t.int53({ min: 1, max: 200, default: 50 }) }), output: z.array(TodoItem) },
   },
   signals: {
@@ -106,6 +107,9 @@ export const filesService = defineService({
 });
 
 // packages/contract/src/auth.ts
+import { defineService } from '@mrowr/desktop-common-ipc';
+import { z } from 'zod';
+
 export const authService = defineService({
   calls: {
     signIn:  { input: z.object({ email: z.string().min(3), password: z.string().min(8) }), output: z.object({ token: z.string() }) },
@@ -115,11 +119,18 @@ export const authService = defineService({
 
 // packages/contract/src/index.ts
 import { defineContract, hostService } from '@mrowr/desktop-common-ipc';
+import { authService } from './auth';
+import { todosService } from './todos';
+import { filesService } from './files';
+
 export const appContract = defineContract({
   version: '1.0',
   services: { auth: authService, todos: todosService, files: filesService, host: hostService },
 });
 export type AppContract = typeof appContract;
+export * from './auth';
+export * from './todos';
+export * from './files';
 ```
 
 *(Framework-owned `hostService` is marked `optionalCapability: true` at service level and defines `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`].)*
@@ -173,6 +184,16 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
         return snap;
       },
 
+      async addItem({ listId, text }, ctx) {
+        const res = await repo.addItemAtomic(ctx.auth.tenantId!, ctx.auth.userId!, listId, text);
+        if (res.kind === 'forbidden') throw new RpcError('FORBIDDEN', 'No access to this list.');
+        // Scoped to ctx.auth.tenantId and delivered ONLY to subscribers authorized by `onSubscribe.listChanged`
+        await ctx
+          .emit('listChanged', { listId }, { kind: 'added', rev: res.rev, item: res.item })
+          .catch((err) => logger.warn({ err }, 'Signal publish failed'));
+        return res.item;
+      },
+
       search: ({ query, limit }, ctx) =>
         repo.search(ctx.auth.tenantId!, ctx.auth.userId!, query, limit, { signal: ctx.signal }),
     },
@@ -220,14 +241,14 @@ export function makeFilesService(storage: StorageDriver) {
         let bytesWritten = 0;
         try {
           for await (const chunk of chunks) {
-            await writer.write(chunk);
+            await writer.write(chunk, { signal: ctx.signal });
             bytesWritten += chunk.byteLength;
           }
-          if (ctx.signal.aborted) throw new RpcError('CANCELLED', 'Upload cancelled.');
-          const { sha256 } = await writer.commit(); // streaming digest computed inside storage driver
+          // Publication becomes final only inside `writer.commit({ signal })` after clean EOF
+          const { sha256 } = await writer.commit({ signal: ctx.signal });
           return { bytesWritten, sha256 };
         } catch (err) {
-          await writer.abort();
+          await writer.abort().catch(() => {}); // don't mask original CANCELLED/DISCONNECTED error
           throw err;
         }
       },
@@ -316,7 +337,8 @@ const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
   authDriver: createDevAuthDriver(),
   todoRepo: createSqliteTodoRepo('./dev.db'),
-  storage: createScopedLocalStorage('./dev-workspace'),
+  // Isolated local media origin (e.g. second local server on :3001 serving signed media URLs with nosniff)
+  storage: createScopedLocalStorage('./dev-workspace', 'http://127.0.0.1:3001'),
   logger: console,
 });
 
@@ -351,19 +373,29 @@ const router = buildAppRouter({
   logger: prodLogger,
 });
 
-const wsHandler = createBunWsHandler(router, { allowedOrigins: ['https://app.example.com'] });
+const wsHandler = createBunWsHandler(router, {
+  // For hybrid desktop+cloud apps, also allowlist the packaged desktop origin alongside token auth
+  allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
+});
 onSessionRevoked((userId, reason) => router.revokeSessions({ userId }, reason));
+
+Bun.serve({
+  port: Number(process.env.PORT ?? 8080),
+  fetch: (req, server) => (new URL(req.url).pathname === '/_ipc' ? wsHandler.upgrade(req, server) : serveStaticFrontend(req)),
+  websocket: wsHandler.websocket,
+});
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
 ```ts
 import { createDesktopShell } from '@some-shell/runtime';
 import { Target } from '@mrowr/desktop-common-ipc';
-import { buildAppRouter } from '@my-app/core';
+import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 
 const shell = createDesktopShell({ appId: 'com.example.myapp', urlScheme: 'my-app' });
 
 const router = buildAppRouter({
+  // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
   authenticate: async (authCtx) =>
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
@@ -376,6 +408,10 @@ const router = buildAppRouter({
 });
 
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
+
+// Wire native window close & menu Save directly to fail-closed reverse calls
+shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
+shell.onMenuSave(() => onMenuSave(router, 'local'));
 
 shell.onDeepLink((rawLink) => {
   const route = shell.normalizeDeepLink(rawLink);
@@ -433,7 +469,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
   await expect(cCh.todos.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
   await expect(cBob.todos.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-  await repo.addItemAndEmit(router, 't1', list.id, 'Secret');
+  await cA1.todos.addItem({ listId: list.id, text: 'Secret' });
   await router.flushSignals();
   expect(a2Items).toEqual(['Secret']);
 });

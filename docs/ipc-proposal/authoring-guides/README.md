@@ -55,7 +55,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 ### Design Guarantees
 - **Named request objects only** (no positional RPC args) — forward-compatible and maps cleanly to Rust/C++/Python structs.
 - **Native binary & strict types:** Raw `Uint8Array`/`bytes::Bytes` (never base64), JS-safe `int53` + explicit `int64` (`bigint`), and strict distinction between optional (absent) and nullable (`null`).
-- **Structured `RpcError`:** `{ code, message, retryable, details? }` with standard codes (`INVALID_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `NO_HANDLER`, `CONFLICT`, `CAPABILITY_UNAVAILABLE`, `VERSION_MISMATCH`, `RATE_LIMITED`, `CANCELLED`, `TIMEOUT`, `DISCONNECTED`, `INTERNAL`) plus typed domain error codes.
+- **Structured `RpcError`:** `{ code, message, retryable, details? }` with standard codes (`INVALID_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `NO_HANDLER`, `CONFLICT`, `CAPABILITY_UNAVAILABLE`, `VERSION_MISMATCH`, `PAYLOAD_TOO_LARGE`, `RATE_LIMITED`, `CANCELLED`, `TIMEOUT`, `DISCONNECTED`, `INTERNAL`) plus typed domain error codes.
 
 ---
 
@@ -63,8 +63,8 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 
 Every connected view receives an `EndpointId` separating durable view identity (`viewId`), current document load (`docId`), OS window (`windowId`), native tab (`tabId?`), subframe (`frameId`), `viewKind` (`'window' | 'tab' | 'dialog' | 'iframe'`), and `origin`.
 
-- **User-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.active(userId)`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(top-level views by default so hung iframes cannot veto window close)*, `Target.tab(userId, windowId, tabId)`, `Target.frame(userId, frameId)`, and `Target.user(userId)`.
-- **Iframes:** Parent validates distinct origin during render, renders `<iframe sandbox="allow-scripts" />`, and calls `ipc.attachIframe(el, { frameLabel, allow })`. The child declares `createIpc(contract, { mode: 'iframe', parentOrigins })`. The library handles `MessagePort` handshakes, navigation reattach/teardown, and strict server-enforced grant isolation.
+- **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.active(userId)`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(top-level views by default so hung iframes cannot veto window close)*, `Target.tab(userId, windowId, tabId)`, `Target.frame(userId, frameId)`, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `router.revokeSubscriptions(...)` revokes live subscriptions when entity ACLs change mid-session.
+- **Iframes:** Parent validates distinct origin during render, renders `<iframe sandbox="allow-scripts" />`, and calls `ipc.attachIframe(el, { allowOpaqueOrigin: true, frameLabel, allow })`. The child declares `createIpc(contract, { mode: 'iframe', parentOrigins })`. The library verifies `event.source === el.contentWindow`, handles the `MessagePort` handshake, revokes and reattaches on any iframe navigation/redirect, and enforces the allowlist server-side.
 
 ---
 
