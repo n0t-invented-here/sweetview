@@ -33,16 +33,20 @@ None of the reviewed branches or repos provides a consistent Webview + WebSocket
 
 ---
 
-## 3. The Six IPC Lifecycle Events
+## 3. The Six IPC Lifecycle Events (Both Webview IPC and WebSocket Can Support All 6)
 
-Every transport (Webview IPC, WebSocket, Electron, Tauri, WASM) can support the same six events:
+Nothing prevents Webview IPC and WebSocket from wiring all six events with identical semantics:
 
-1. **Connect:** transport channel opens (`ready`).
-2. **Page ready:** frontend has mounted and subscribed to events (`signalReady` / `appReady`).
-3. **Session start:** host assigns a unique per-page-load session ID (`ctx.session`) so one shared backend tracks multiple tabs/windows independently.
-4. **Reload / navigation:** old page unloads (ending its session) and the new page starts a fresh session.
-5. **Disconnect / `dispose`:** connection closes or client disposes; in-flight calls reject, listeners clear, and host calls `endSession(id)`.
-6. **Shutdown:** process exits; host stops accepting new sessions, ends open sessions, and runs `service.dispose()`.
+| Lifecycle event | Webview IPC | WebSocket |
+|---|---|---|
+| 1. Connect (`ready`) | Resolves `ready` once native message channel is bound | Resolves `ready` on socket `open` |
+| 2. Page ready (`signalReady`) | Page sends `ready` frame after mount; host reveals window / stops startup watchdog | Page sends the same `ready` frame after mount; host marks session ready for pushes |
+| 3. Session start (`ctx.session`) | Host assigns fresh per-page-load ID (`webview-<n>`) so multiple windows/tabs share one `Service` | Host assigns fresh per-socket ID (`ws-<n>`) on upgrade |
+| 4. Reload / navigation | Page-boot `hello` frame (or native load-start hook) ends the old session and starts a new one | Old socket closes (ending session) and reloaded page opens a new socket |
+| 5. Disconnect / `dispose` | `onClose` + `dispose()` reject in-flight RPCs, clear listeners, and call `service.endSession(id)` on dispose or window close | `onClose` + `dispose()` reject in-flight RPCs, clear listeners, and call `service.endSession(id)` on socket close |
+| 6. Shutdown (`service.dispose`) | Stop accepting sessions, end active sessions, and await `service.dispose()` before shutting down the worker/process | Stop accepting upgrades, end active sessions, and await `service.dispose()` before stopping the server |
+
+None of the reviewed repos wires all six on both hosts today because each transport was built around its local happy path instead of one shared session state machine (Sweetview Webview assumed one immortal `"webview"` session and hard-kills the worker via `worker.terminate()`; Sweetview WS treated `signalReady` as a desktop splash hack; Qt has no session IDs at all).
 
 ### Current coverage across hosts
 
