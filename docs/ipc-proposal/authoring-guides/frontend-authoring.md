@@ -45,8 +45,10 @@ import { todosService } from '@my-app/todos-contract';
 import { ipc } from '@/ipc';
 
 export const todos = ipc.use(todosService);
+```
 
-// Inside a standalone reusable UI package (@my-org/todos-ui) — accepts any IpcClient, zero app imports:
+```ts
+// Inside a standalone reusable UI package (@my-org/todos-ui) — accepts any IpcClient (no `@/ipc` singleton import):
 import type { IpcClient } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/todos-contract';
 
@@ -117,16 +119,16 @@ import type { ResourceHandle } from '@my-app/files-contract';
 import { files } from '@/features/files/ipc';
 
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
-  const [url, setUrl] = useState<string | null>(null);
+  const [resolved, setResolved] = useState<{ handle: ResourceHandle; url: string } | null>(null);
   useEffect(() => {
-    setUrl(null); // clear previous media immediately when handle changes
     const ac = new AbortController();
     files
       .getResourceUrl({ handle }, { signal: ac.signal })
-      .then((r) => { if (!ac.signal.aborted) setUrl(r.url); })
+      .then((r) => { if (!ac.signal.aborted) setResolved({ handle, url: r.url }); })
       .catch(() => {});
     return () => ac.abort();
   }, [handle]);
+  const url = resolved?.handle === handle ? resolved.url : null;
   return url ? <video src={url} controls /> : null;
 }
 ```
@@ -135,7 +137,7 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
 
 ## 4. Signals & Live Sync
 
-Parameterized server signals return a `Subscription` (`{ ready, unsubscribe }`). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
+Parameterized server signals return a `Subscription` (`{ ready, closed, unsubscribe }`; `ready` and `closed` are pre-handled so ignoring them never triggers unhandled rejections). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
 
 ### Simple Subscription
 ```ts
@@ -145,7 +147,7 @@ sub.unsubscribe();
 ```
 
 ### Snapshot + Live Feed (Zero Boilerplate with `useSyncedResource`)
-For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, and revocation errors automatically:
+For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, post-`ready` revocation (`sub.closed`), and exposes `refresh()` for manual reload:
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
@@ -161,7 +163,7 @@ function applyListChange(items: TodoItem[], ev: ListChangeEvent): TodoItem[] {
 }
 
 export function TodoListView({ listId }: { listId: string }) {
-  const { data: items = [], error } = useSyncedResource({
+  const { data: items = [], error, refresh } = useSyncedResource({
     key: listId,
     load: async (signal) => {
       const { rev, items } = await todos.listItems({ listId }, { signal });
@@ -172,7 +174,7 @@ export function TodoListView({ listId }: { listId: string }) {
   });
 
   if (error?.code === 'FORBIDDEN') return <AccessDenied />;
-  // render items...
+  // render items (or wire a button to `refresh()` to force reload)...
 }
 ```
 
@@ -230,7 +232,7 @@ useEffect(() => { void lifecycle.ready(); }, []);
 Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code).
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Cold-start links buffer until the first `lifecycle.on.deepLink` subscriber attaches, arrive normalized as `{ path, query, hash }`, and auto-ack once your callback completes cleanly (throw/reject to keep unacked for replay):
+Cold-start links buffer until the first `lifecycle.on.deepLink` subscriber attaches, are normalized by the shell into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`), and auto-ack once your callback completes cleanly (throw/reject to keep unacked for replay):
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
@@ -372,7 +374,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any `load`/navigation/redirect, and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any post-load navigation (assuming `pluginOrigin` does not open-redirect the requested `src`), and enforces the allowlist server-side:
 
 ```tsx
 import { useEffect, useRef } from 'react';

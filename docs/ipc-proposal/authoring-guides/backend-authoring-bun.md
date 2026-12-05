@@ -109,7 +109,9 @@ export const filesService = defineService('files', {
     writeStream: { direction: 'client-to-server', input: z.object({ handle: ResourceHandle }), chunk: t.bytes(), output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }) },
   },
 });
+```
 
+```ts
 // packages/auth-contract/src/index.ts
 import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
@@ -129,7 +131,7 @@ export const authService = defineService('auth', {
 
 ## 3. Implementing Pure Domain Services (`packages/core`)
 
-Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs (when mutating an entity ACL, invoke `await ctx.revokeSubscriptions(...)` immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves):
+Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs (when mutating an entity ACL, invoke `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` — tenant implied from `ctx.auth.tenantId` — immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves):
 
 ```ts
 // packages/core/src/services/todos.ts
@@ -142,9 +144,10 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
   return createService(todosService, {
     onSubscribe: {
       listAdded: async (_topic, ctx) => Boolean(ctx.auth.tenantId && ctx.auth.userId),
-      listChanged: async ({ listId }, ctx) =>
-        Boolean(ctx.auth.tenantId && ctx.auth.userId) &&
-        (await repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId)),
+      listChanged: async ({ listId }, ctx) => {
+        const { tenantId, userId } = ctx.auth;
+        return tenantId && userId ? repo.canAccessList(tenantId, userId, listId) : false;
+      },
     },
 
     calls: {
@@ -242,9 +245,11 @@ export function makeFilesService(storage: StorageDriver) {
         let bytesWritten = 0;
         try {
           for await (const chunk of chunks) {
+            if (!Number.isSafeInteger(bytesWritten + chunk.byteLength)) {
+              throw new RpcError('PAYLOAD_TOO_LARGE', 'Upload exceeds int53 limit.');
+            }
             await writer.write(chunk, { signal: ctx.signal });
             bytesWritten += chunk.byteLength;
-            if (!Number.isSafeInteger(bytesWritten)) throw new RpcError('PAYLOAD_TOO_LARGE', 'Upload exceeds int53 limit.');
           }
           // `commit` atomically re-verifies the handle's `(tenantId, userId)` write grant before publishing
           const { sha256 } = await writer.commit({ signal: ctx.signal });
@@ -306,6 +311,7 @@ export function buildAppRouter(deps: AppDeps) {
       deps.logger.error({ err, meta, ref, endpoint: ctx.endpoint }, 'Unhandled IPC error');
       return new RpcError('INTERNAL', `Internal error (ref: ${ref})`);
     },
+    // Runs across calls, streams, and subscriptions
     serviceMiddleware: [
       async (meta, ctx, next) => {
         if (!ctx.auth.userId && meta.service !== 'auth') throw new RpcError('UNAUTHENTICATED', 'Sign in required.');
@@ -326,9 +332,10 @@ export function buildAppRouter(deps: AppDeps) {
 ### Stage 1: Localhost Dev (`apps/server/src/dev.ts` — Bun on `127.0.0.1`)
 ```ts
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
+import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
 
-// Starts an isolated local media server on 127.0.0.1:3001 (signed URLs + X-Content-Type-Options: nosniff)
+// Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (signed Range URLs + nosniff)
 const mediaServer = startDevMediaServer('./dev-workspace', { hostname: '127.0.0.1', port: 3001 });
 
 const router = buildAppRouter({
@@ -374,7 +381,7 @@ const wsHandler = createBunWsHandler(router, {
   allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
 });
 
-// Out-of-band / cross-replica revocations (in-request ACL mutations also call `await ctx.revokeSubscriptions(...)` inline)
+// Out-of-band / cross-replica revocations (in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
 onSessionRevoked((userId, reason) => {
   void router.revokeSessions({ userId }, reason).catch((err) => prodLogger.error({ err, userId }, 'Session revocation failed'));
 });
@@ -406,15 +413,16 @@ const router = buildAppRouter({
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
-  storage: createLocalStorageWithNativePickers(shell.dialogs, shell.mediaOrigin),
+  storage: createLocalStorageWithNativePickers(shell.dialogs, shell.mediaOrigin), // shell serves mediaOrigin via native custom protocol (zero TCP)
   logger: shell.logger,
 }).register(shell.createHostService());
 
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
 
 // Wire native window close & menu Save directly to fail-closed reverse calls
+// On `{ allow: false, reasons }`, the shell presents a native "Close anyway?" confirm listing `reasons`
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
-shell.onMenuSave(() => onMenuSave(router, 'local'));
+shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
 shell.start();
 ```

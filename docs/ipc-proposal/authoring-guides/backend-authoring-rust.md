@@ -34,6 +34,9 @@ bytes = { version = "1", features = ["serde"] }
 # crates/app-core/Cargo.toml (pure domain logic — no Axum, WS, or shell)
 [dependencies]
 desktop-common-ipc = "0.1"
+auth-contract = { path = "../auth-contract" }
+todos-contract = { path = "../todos-contract" }
+files-contract = { path = "../files-contract" }
 async-trait = "0.1" # for dyn-compatible repo/storage traits (`Arc<dyn TodoRepo>`)
 bytes = "1"
 futures = "0.3"
@@ -47,6 +50,8 @@ tokio = { version = "1", features = ["rt", "macros"] }
 ```toml
 # crates/app-server/Cargo.toml ONLY
 [dependencies]
+app-core = { path = "../app-core" }
+todos-contract = { path = "../todos-contract" }
 desktop-common-ipc = "0.1"
 desktop-common-ipc-ws = { version = "0.1", features = ["axum"] }
 axum = "0.8"
@@ -66,6 +71,7 @@ Contracts stay 100% visible to `rust-analyzer` and AI agents:
   - `<Service>Client` (typed client handle for tests/calls, e.g. `TodosClient`)
   - `<Service>Op` (typed operation enum for capability checks, e.g. `FilesOp`)
   - `<Service>SubscribeTopic` (when `signals = [...]` is set)
+  - Optional reserved hooks `authorize_subscribe` and `is_capability_enabled` are server-side policy hooks, never exported as wire RPC methods.
 - Signals (`#[ipc::signal]`) and reverse calls (`#[ipc::client_call]`) are ordinary visible structs.
 
 ```rust
@@ -186,7 +192,7 @@ cargo run -p todos-contract --bin export-ts -- --check web/packages/todos-contra
 
 ## 3. Implementing Pure Rust Services (`crates/app-core`)
 
-Enforce both `tenant_id` and `user_id` atomically inside repository methods (`ctx.auth().require()?` returns `(&str, &str)` or `UNAUTHENTICATED`). When mutating an entity ACL, invoke `ctx.revoke_subscriptions::<ListChangedSignal>(...)` immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves:
+Enforce both `tenant_id` and `user_id` atomically inside repository methods (`ctx.auth().require()?` returns `(&str, &str)` or `UNAUTHENTICATED`). When mutating an entity ACL, invoke `ctx.revoke_subscriptions::<ListChangedSignal>(&ListTopic { list_id }, target_user_id).await?` (tenant implied from `ctx.auth()`) immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves:
 
 ```rust
 // crates/app-core/src/todos.rs
@@ -401,7 +407,7 @@ pub fn router_builder(
         .register(TodosContract::serve(TodosImpl::new(todo_repo)))
         .register(FilesContract::serve(FilesImpl::new(storage, file_picker)))
         .on_internal_error(sanitize_and_log_internal_error)
-        .service_middleware(RequireAuthMiddleware)
+        .service_middleware(RequireAuthMiddleware) // runs across calls, streams, and subscriptions
 }
 ```
 
@@ -415,10 +421,11 @@ use std::sync::Arc;
 use axum::Router as AxumRouter;
 use desktop_common_ipc::{Authenticator, Principal};
 use desktop_common_ipc_ws::axum::ws_route;
+use desktop_common_ipc_ws::dev::spawn_dev_media_server;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Starts isolated local media listener (signed URLs + nosniff) on 127.0.0.1:3001
+    // Library dev helper: starts isolated local media listener (signed Range URLs + nosniff) on 127.0.0.1:3001
     let media_origin = spawn_dev_media_server("./dev-workspace", "127.0.0.1:3001").await?;
 
     let ipc_router = app_core::router_builder(
@@ -463,7 +470,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .build();
 
-    // Out-of-band / cross-replica revocations (in-request ACL mutations also call `ctx.revoke_subscriptions(...)` inline)
+    // Out-of-band / cross-replica revocations (in-request ACL mutations also call `ctx.revoke_subscriptions::<ListChangedSignal>(&ListTopic { list_id }, user_id).await?` inline)
     let router_rev = ipc_router.clone();
     spawn_revocation_listener(move |user_id, reason| {
         let r = router_rev.clone();
@@ -517,8 +524,8 @@ fn main() -> anyhow::Result<()> {
         }),
         Arc::new(LocalAuthDriver::new()),
         Arc::new(SqliteTodoRepo::open(shell.paths().app_data("app.db"))?),
-        Arc::new(LocalFsStorage::new(shell.paths().documents(), shell.media_origin())),
-        Some(shell.native_file_picker()),
+        Arc::new(LocalFsStorage::new(shell.paths().documents(), shell.media_origin())), // shell serves media_origin via native custom protocol (zero TCP)
+        Some(Arc::new(NativeFilePicker::new(shell.dialogs()))),
     )
     .register(shell.create_boxed_host_service())
     .build();
@@ -526,6 +533,7 @@ fn main() -> anyhow::Result<()> {
     shell.mount_ipc(ipc_router.clone()); // native in-process binding into main frame of shell.app_origin() (zero TCP)
 
     // Wire native window close, desktop menu Save, and mobile Back button directly to reverse calls
+    // On `(false, reasons)`, the shell presents a native "Close anyway?" confirm listing `reasons`
     let r_close = ipc_router.clone();
     shell.on_close_requested(move |win_id| {
         let r = r_close.clone();
@@ -534,7 +542,11 @@ fn main() -> anyhow::Result<()> {
     let r_save = ipc_router.clone();
     shell.on_menu_save(move || {
         let r = r_save.clone();
-        async move { let _ = on_menu_save(&r, "local").await; }
+        async move {
+            if let Err(err) = on_menu_save(&r, "local").await {
+                tracing::warn!(?err, "Menu save failed");
+            }
+        }
     });
     let r_back = ipc_router.clone();
     shell.on_back_requested(move || {
@@ -554,6 +566,7 @@ fn main() -> anyhow::Result<()> {
 ```rust
 use bytes::Bytes;
 use desktop_common_ipc::prelude::*;
+use desktop_common_ipc::testing::{MemoryPair, TestClient};
 use files_contract::{CreateUploadHandleReq, FilesClient, WriteStreamReq};
 use todos_contract::{AddItemReq, CreateListReq, ListChangeEvent, ListTopic, TodosClient};
 
