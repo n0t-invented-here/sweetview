@@ -5,10 +5,10 @@ This guide covers building a web frontend against `@mrowr/desktop-common-ipc` so
 - on `localhost` during development (via WebSockets),
 - hosted as a public multi-tenant SaaS web app (via `wss://`),
 - embedded inside a desktop or mobile webview shell (via native in-process bindings — **zero TCP**),
-- inside sandboxed/isolated iframes, and
+- inside isolated/sandboxed iframes, and
 - in parallel in-memory unit/component tests (zero sockets, zero shell).
 
-For normative wire framing, error codes, and security invariants, see [Protocol & Contract IR Spec](./protocol-and-ir-spec.md).
+For normative CBOR wire framing, error codes, `Target` cardinality, and security invariants, see [Protocol & Contract IR Spec](./protocol-and-ir-spec.md).
 
 ---
 
@@ -20,9 +20,9 @@ Install the core package and the WebSocket fallback transport in your frontend w
 bun add @mrowr/desktop-common-ipc @mrowr/desktop-common-ipc-ws
 ```
 
-> **Never install or import a desktop/webview transport package** (such as `@mrowr/desktop-common-ipc-webview`). Desktop and mobile shells inject their native transport strictly into the top-level main frame for allowlisted app origins before your bundle executes.
+> **Never install or import a desktop/webview transport package** (such as `@mrowr/desktop-common-ipc-webview`). Desktop and mobile shells inject their native transport strictly into the top-level main frame for `shell.appOrigin` before your bundle executes.
 
-Create **one** bootstrap module — `src/ipc.ts` — that creates your lazy-connecting IPC client. This is the **only** file in the frontend that mentions `@mrowr/desktop-common-ipc-ws`:
+Create **one** bootstrap module — `src/ipc.ts` — that wires your contract to `createIpc`. This is the **only** file in the frontend that mentions `@mrowr/desktop-common-ipc-ws`:
 
 ```ts
 // src/ipc.ts
@@ -32,29 +32,34 @@ import { appContract } from '@my-app/contract'; // shared TS contract or Rust-ge
 
 export const ipc = createIpc(appContract, {
   // Used ONLY when no host-injected transport is present.
-  // Connection is lazy: importing this module in unit tests does not open a socket.
-  fallback: () => wsTransport({ url: '/_ipc' }),
+  // Connection is lazy: importing this module in unit tests never opens a socket.
+  fallback: () =>
+    wsTransport({
+      url: '/_ipc',
+      // Replayed on every Hello / reconnect (return {} when using HttpOnly cookies)
+      authProvider: () => ({ token: getInMemoryAccessToken() }),
+    }),
 });
 
 // Synchronous, typed domain proxies + reserved system bridges
-export const { todos, files, host, lifecycle, capabilities, session, endpoint } = ipc;
+export const { auth, todos, files, host, lifecycle, capabilities, session, endpoint } = ipc;
 ```
 
 ### How Transport Selection Works (Zero Framework Sniffing)
-1. **Desktop / Mobile shell (main frame, allowlisted origin):** The shell pre-registers the native in-process `Transport` before `<script>` runs. `createIpc` binds to it immediately; `fallback` is never invoked and zero TCP connections are opened.
-2. **Localhost / Hosted SaaS (browser):** No host transport is present; `createIpc` invokes `fallback()` and opens `ws://localhost:.../ _ipc` or `wss://app.example.com/_ipc`.
-3. **Delegated iframe:** Child plugins explicitly declare `mode: 'iframe'` (see [§8 Embedding Iframes](#8-multi-window-multi-tab-dialogs--iframes)) so they never race into an unrestricted WebSocket fallback.
-4. **Optional tree-shaken desktop-only build:** Pass no `fallback` (or swap a 3-line Vite alias) to exclude `@mrowr/desktop-common-ipc-ws` completely from a desktop bundle. Feature components never change.
+1. **Desktop / Mobile shell (main frame, `shell.appOrigin`):** The shell pre-registers the native in-process `Transport` before `<script>` runs. `createIpc` binds to it immediately; `fallback` is never invoked and zero local TCP connections are opened.
+2. **Localhost / Hosted SaaS (browser):** No host transport is present; `createIpc` invokes `fallback()` and connects over WebSocket to `/_ipc`.
+3. **Delegated iframe:** Child plugins explicitly declare `mode: 'iframe'` (see [§8 Embedding Iframes](#8-multi-window-multi-tab-dialogs--iframes)) so they never race into a WebSocket fallback.
+4. **Fail-closed desktop-only build (optional):** Pass no `fallback` (or swap a 3-line Vite alias) to tree-shake `@mrowr/desktop-common-ipc-ws` out of a desktop bundle and fail closed if native injection is absent. Feature components never change.
 
 ### Localhost Dev Proxy (`vite.config.ts`)
-Proxy `/_ipc` through Vite so browser `Origin` stays same-origin with your dev backend (matching the backend's default-deny origin check):
+Proxy `/_ipc` through Vite so browser `Origin` stays same-origin with your loopback dev server:
 
 ```ts
 // vite.config.ts
 export default defineConfig({
   server: {
     proxy: {
-      '/_ipc': { target: 'http://localhost:3000', ws: true },
+      '/_ipc': { target: 'http://127.0.0.1:3000', ws: true },
     },
   },
 });
@@ -64,17 +69,18 @@ export default defineConfig({
 
 ## 2. Calling RPCs (Request / Response)
 
-Every domain service is exported as a **synchronous** typed proxy. Calls made before `Welcome` completes are queued (bounded queue + TTL; see [Protocol Spec §3](./protocol-and-ir-spec.md#3-frame-catalogue-16-frame-types)) and flushed automatically.
+Every domain service is exported as a **synchronous** typed proxy. Calls issued pre-`Welcome` enter a bounded queue (default 64 items, 10 s TTL) and flush automatically once connected.
 
 ```ts
 import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { todos } from '@/ipc';
 
-// Always pass a single named request object (never positional arguments)
-const list = await todos.createList({
-  name: 'Groceries',
-  idempotencyKey: crypto.randomUUID(), // makes retries safe on network drop
-});
+// Always pass a single named request object (never positional arguments).
+// Pass `idempotencyKey` via call options (protocol Call frame), never inside the DTO.
+const list = await todos.createList(
+  { name: 'Groceries' },
+  { idempotencyKey: crypto.randomUUID() },
+);
 
 // Zero-input calls: omit args for the common case, or pass `{}` before options
 const allLists = await todos.listLists();
@@ -82,8 +88,6 @@ const allListsAbortable = await todos.listLists({}, { signal: ac.signal, timeout
 ```
 
 ### Cancellation & Timeouts
-Every RPC call accepts `{ signal?: AbortSignal, timeoutMs?: number }` as its final argument:
-
 ```ts
 const ac = new AbortController();
 
@@ -98,14 +102,14 @@ try {
 }
 ```
 
-- Aborting while still queued pre-`Welcome` cancels locally immediately.
-- Aborting in flight sends a high-priority `Cancel` frame immediately so the backend aborts `ctx.signal` / `ctx.cancel_token()`.
+- Aborting while queued pre-`Welcome` cancels locally immediately.
+- Aborting in flight sends a high-priority `Cancel` frame immediately so Bun (`ctx.signal`) or Rust (`ctx.cancel_token()`) stops work.
 
 ---
 
 ## 3. Streams (Download, Upload & Duplex)
 
-All streams are 8-bit clean (`Uint8Array` chunks — never base64), pull-backpressured with symmetric byte-denominated `Credit` frames, and explicitly terminated (`StreamEnd { ok: true }` vs abort).
+Streams are 8-bit clean (`Uint8Array` chunks — never base64), pull-backpressured with symmetric byte-denominated `Credit` frames, and explicitly terminated (`StreamEnd { ok: true }` directional half-close vs abort).
 
 ### Server → Client Download Stream
 ```ts
@@ -121,9 +125,9 @@ async function pipeRemoteFile(
   let totalBytes = 0;
 
   try {
-    // Streams with O(chunk) memory — never buffers the full file in JS RAM
+    // O(chunk) memory — never buffers the full file in JS RAM
     for await (const chunk of files.readStream({ handle }, { signal })) {
-      await writer.write(chunk); // backpressures Credit frames automatically if sink slows down
+      await writer.write(chunk); // naturally pauses Credit frames if sink slows down
       totalBytes += chunk.byteLength;
     }
     await writer.close();
@@ -135,25 +139,29 @@ async function pipeRemoteFile(
 }
 ```
 
-> **Large Media (`<video>`, `<audio>`, `<img>`, PDFs):** Do **not** buffer large media into RAM via `new Blob(chunks)`. Use `files.getResourceUrl({ handle })` to obtain an authorized, Range-seekable URL (signed HTTPS URL in SaaS, scoped host scheme URL in desktop/mobile):
+> **Large Media (`<video>`, `<audio>`, `<img>`, PDFs):** Never buffer media into RAM via `new Blob(chunks)`. Call `files.getResourceUrl({ handle })` to obtain an authorized, Range-seekable URL served from a **separate unprivileged origin** (signed HTTPS URL in SaaS, isolated media scheme in desktop/mobile):
 > ```tsx
 > const { url } = await files.getResourceUrl({ handle });
 > return <video src={url} controls />;
 > ```
 
 ### Client → Server Upload Stream
-Client-streaming methods take `(metaInput, byteSource, options?)`. Any `AsyncIterable<Uint8Array>` or `ReadableStream<Uint8Array>` works (including a portable `ReadableStream` reader helper for WebKit engines without `ReadableStream[Symbol.asyncIterator]`):
+Client-streaming methods take `(metaInput, byteSource, options?)`. Acquire a writable handle via `files.createUploadHandle(...)` first (works identically for browser `<input type="file">`, HTML5 drag-drop, or desktop saves), and wrap browser `ReadableStream`s with `fromReadableStream` for WebKit portability:
 
 ```ts
 import { fromReadableStream } from '@mrowr/desktop-common-ipc';
 import { files } from '@/ipc';
-import type { ResourceHandle } from '@my-app/contract';
 
-async function uploadToHandle(handle: ResourceHandle, file: File, signal: AbortSignal) {
-  // Server commits ONLY when the stream sends an explicit clean StreamEnd { ok: true }.
-  // Aborting `signal` or dropping the connection aborts the staged upload cleanly.
+async function uploadBrowserFile(file: File, signal: AbortSignal) {
+  const { handle } = await files.createUploadHandle({
+    filename: file.name,
+    contentType: file.type || undefined,
+  });
+
+  // Server accepts via StreamOpenOk before upload bytes flow, and commits ONLY on
+  // explicit StreamEnd { ok: true }, replying with StreamEnd { ok: true, output }.
   return files.writeStream(
-    { handle, contentType: file.type },
+    { handle, contentType: file.type || undefined },
     fromReadableStream(file.stream()),
     { signal },
   );
@@ -161,28 +169,32 @@ async function uploadToHandle(handle: ResourceHandle, file: File, signal: AbortS
 ```
 
 ### Full-Duplex Streams (PTY, LSP, Interactive Sessions)
-Any service declaring `direction: 'duplex'` (e.g. a `terminal` service) returns a handle with both a backpressured `send(chunk)` / `close()` sink and an `AsyncIterable` reader:
+Any service declaring `direction: 'duplex'` returns a handle supporting concurrent `send(chunk)`/`close()` and `for await` reading (always run send and receive concurrently — never block waiting for all sends before draining incoming chunks):
 
 ```ts
 // Example using an optional duplex `terminal` service
 const term = terminal.attach({ cols: 120, rows: 40 }, { signal: ac.signal });
-await term.send(new TextEncoder().encode('ls -la\n'));
+const readLoop = (async () => {
+  for await (const bytes of term) xterm.write(bytes);
+})();
 
-for await (const bytes of term) {
-  xterm.write(bytes);
-}
+await term.send(new TextEncoder().encode('ls -la\n'));
+await term.close(); // sends directional StreamEnd { ok: true } on stdin; stdout drains cleanly
+await readLoop;
 ```
 
 ---
 
 ## 4. Parameterized Signals & Revisioned Snapshot Sync
 
-Signals live under `.on`, accept a **server-authorized topic object**, and return a `Subscription` handle with both `ready: Promise<void>` (resolves on `SubscribeAck`) and `unsubscribe()`. To avoid missed updates or stale snapshot overwrites while a snapshot is in flight, subscribe first, buffer events during the snapshot fetch, then drain events newer than `snap.rev`:
+All parameterized server signals under `.on` return a **`Subscription`** (`{ ready: Promise<void>, onGap(cb): () => void, unsubscribe(): void }`). All local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return **`() => void`**.
+
+Use a **single ordered change feed per entity** (`todos.on.listChanged({ listId })`) with a per-list revision number `rev` so snapshot + live updates + reconnects are mathematically race-free:
 
 ```tsx
 import { useEffect, useState } from 'react';
 import { isRpcError } from '@mrowr/desktop-common-ipc';
-import type { ItemEvent, TodoItem } from '@my-app/contract';
+import type { ListChangeEvent, TodoItem } from '@my-app/contract';
 import { lifecycle, todos } from '@/ipc';
 
 export function TodoListView({ listId }: { listId: string }) {
@@ -193,62 +205,63 @@ export function TodoListView({ listId }: { listId: string }) {
     let loadGen = 0;
     let appliedRev = 0;
     let loading = true;
-    let buffered: Array<{ kind: 'added' | 'toggled'; ev: ItemEvent }> = [];
+    let buffered: ListChangeEvent[] = [];
 
-    const applyEvent = (kind: 'added' | 'toggled', { rev, item }: ItemEvent) => {
-      if (rev <= appliedRev) return;
-      appliedRev = rev;
-      setItems((prev) =>
-        kind === 'added'
-          ? (prev.some((x) => x.id === item.id) ? prev : [...prev, item])
-          : prev.map((x) => (x.id === item.id ? item : x)),
-      );
+    const applyChange = (ev: ListChangeEvent) => {
+      if (ev.rev <= appliedRev) return;
+      appliedRev = ev.rev;
+      setItems((prev) => {
+        switch (ev.kind) {
+          case 'added':
+            return prev.some((x) => x.id === ev.item.id) ? prev : [...prev, ev.item];
+          case 'toggled':
+            return prev.map((x) => (x.id === ev.item.id ? ev.item : x));
+          case 'removed':
+            return prev.filter((x) => x.id !== ev.item.id);
+        }
+      });
     };
 
-    const onEvent = (kind: 'added' | 'toggled', ev: ItemEvent) => {
-      if (loading) buffered.push({ kind, ev });
-      else applyEvent(kind, ev);
-    };
+    // 1. Subscribe FIRST to one ordered change feed for this list
+    const sub = todos.on.listChanged({ listId }, (ev) => {
+      if (loading) buffered.push(ev);
+      else applyChange(ev);
+    });
 
-    // 1. Subscribe FIRST so no events can slip between snapshot and stream
-    const subAdded = todos.on.itemAdded({ listId }, (ev) => onEvent('added', ev));
-    const subToggled = todos.on.itemToggled({ listId }, (ev) => onEvent('toggled', ev));
-
-    const loadSnapshot = async () => {
+    const loadSnapshot = async (awaitInitialAck: boolean) => {
       const gen = ++loadGen;
       loading = true;
       buffered = [];
 
-      // 2. Await SubscribeAck before reading snapshot
-      await Promise.all([subAdded.ready, subToggled.ready]);
+      if (awaitInitialAck) await sub.ready; // initial SubscribeAck barrier
       const snap = await todos.listItems({ listId }, { signal: ac.signal });
-      if (gen !== loadGen) return; // superseded by newer resync
+      if (gen !== loadGen) return; // superseded by a newer resync
 
       appliedRev = snap.rev;
       setItems(snap.items);
       loading = false;
-      for (const entry of buffered) applyEvent(entry.kind, entry.ev);
+      for (const ev of buffered) applyChange(ev);
       buffered = [];
     };
 
-    const resync = () => {
-      loadSnapshot().catch((err) => {
+    const resync = (awaitInitialAck = false) => {
+      loadSnapshot(awaitInitialAck).catch((err) => {
         if (!isRpcError(err, 'CANCELLED')) console.error(err);
       });
     };
 
-    resync();
+    resync(true);
 
-    // 3. Re-sync deterministically on reconnect or sequence gap
-    const offReconnect = lifecycle.on.reconnected(resync);
-    const offGap = subAdded.onGap(resync);
+    // 2. Normative protocol guarantee: `lifecycle.on.reconnected` fires ONLY AFTER
+    //    all active subscriptions have received their new SubscribeAck.
+    const offReconnect = lifecycle.on.reconnected(() => resync(false));
+    const offGap = sub.onGap(() => resync(false));
 
     return () => {
       ac.abort();
       offReconnect();
       offGap();
-      subAdded.unsubscribe();
-      subToggled.unsubscribe();
+      sub.unsubscribe();
     };
   }, [listId]);
 
@@ -260,16 +273,16 @@ export function TodoListView({ listId }: { listId: string }) {
 
 ## 5. Handling Reverse Calls (Host / Server → Client)
 
-Register client handlers under `.handle`. Composition mode is declared in the contract so multiple mounted editors/panes never silently overwrite each other:
+Register client handlers under `.handle`. Composition mode is contract-declared so multiple panes/editors in one document never silently overwrite each other:
 - **`mode: 'single'`** (default): throws on duplicate registration within one document.
-- **`mode: 'stack'`** (e.g. `host.handle.saveRequested`, `host.handle.backRequested`): LIFO stack — the most recently focused/registered handler runs first; stops at the first `{ handled: true }`.
-- **`mode: 'all'`** (e.g. `host.handle.beforeClose`): invokes all registered guards and aggregates `{ allow, reasons }` — **any** `{ allow: false }` vetoes close.
+- **`mode: 'stack'`** (e.g., `host.handle.saveRequested`, `host.handle.backRequested`): LIFO **registration order** — stops at the first handler returning `{ handled: true }`.
+- **`mode: 'all'`** (e.g., `host.handle.beforeClose`): invokes all registered handlers on the document and returns `BeforeCloseRes[]` to the caller so every dirty pane's reason is preserved.
 
-Use a stable ref in React so handlers never unregister/re-register on every keystroke:
+Keep callbacks behind a stable ref (zero registration churn on keystroke), and gate browser `beforeunload` on `!capabilities.has('host', 'nativeCloseGuard')` to avoid double prompts in desktop shells:
 
 ```tsx
 import { useEffect, useRef } from 'react';
-import { host } from '@/ipc';
+import { capabilities, host } from '@/ipc';
 
 export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow: () => Promise<void> }) {
   const stateRef = useRef({ isDirty, saveNow });
@@ -286,10 +299,11 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
       return { allow: false, reason: 'Unsaved changes in document.' };
     });
 
-    // In standard web browsers, bridge Cmd/Ctrl+S and synchronous `beforeunload`
-    // locally when the host does not own native menu/window-close interception:
+    // Browser-only synchronous fallback when the host does not own native window close
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (stateRef.current.isDirty) e.preventDefault();
+      if (!capabilities.has('host', 'nativeCloseGuard') && stateRef.current.isDirty) {
+        e.preventDefault();
+      }
     };
     window.addEventListener('beforeunload', onBeforeUnload);
 
@@ -298,7 +312,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
       offClose();
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, []); // registered once for component lifetime — zero churn gap
+  }, []);
 
   // ...
 }
@@ -309,7 +323,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 ## 6. Lifecycle, Boot Handshake, Deep Links & Auth Session
 
 ### Boot Readiness (`lifecycle.ready()`)
-Call `lifecycle.ready()` once on root mount. It is **idempotent per `docId`** (safe under React `StrictMode` double-mount) and sent as a real RPC on every transport:
+Call `lifecycle.ready()` once on root mount (idempotent per `docId`, safe under React `StrictMode`, sent as a real RPC on every transport):
 
 ```tsx
 // src/App.tsx
@@ -325,13 +339,12 @@ export function App() {
 }
 ```
 
-### Boot Fatal Errors vs. Runtime Telemetry
-Never wire all `window` `error` / `unhandledrejection` events to kill a healthy window:
-- **Pre-mount fatal crashes** (including module parse/import failures before `main.tsx` executes) are captured by the shell's bootstrap script (or a tiny inline `<script>` in `index.html`) calling `lifecycle.reportBootFatal(...)` **only while `!isReady`**.
-- **Post-ready errors** use `lifecycle.reportError(...)` (non-fatal telemetry) and React Error Boundaries.
+### Pre-Mount Fatal Errors vs. Post-Ready Telemetry
+- **Pre-mount fatal crashes** (including ESM parse/import failures before `main.tsx` executes) are captured by the shell's bootstrap script (or a tiny inline `<script>` in `index.html`) calling `lifecycle.reportBootFatal(...)` **only while `!isReady`**.
+- **Post-ready errors** go to `lifecycle.reportError(...)` telemetry and React Error Boundaries — never kill a healthy running window on benign `ResizeObserver` warnings or stray rejections.
 
-### Unified, Acknowledged Deep Links (`my-app://...` & Universal/App Links)
-Both cold-start and warm-start deep links arrive through **one ordered, acknowledged queue** — never replayed on secondary windows, dialogs, or reloads, and never lost during boot:
+### Unified At-Least-Once Deep Links (`my-app://...` & Universal/App Links)
+Cold-start and warm-start deep links arrive over one ordered per-view queue with at-least-once delivery (`lifecycle.on.deepLink` returns `() => void`). Validate routes strictly (never loose `startsWith` on exact routes like `/auth/callback`), handle idempotently, and acknowledge:
 
 ```tsx
 // src/DeepLinkListener.tsx
@@ -339,38 +352,36 @@ import { useEffect } from 'react';
 import { useNavigate } from 'react-router';
 import { lifecycle } from '@/ipc';
 
-const ALLOWED_PREFIXES = ['/workspace/', '/settings', '/auth/callback'];
+const ALLOWED_ROUTE_PATTERNS = [
+  /^\/workspace\/[\w-]+\/doc\/[\w-]+$/,
+  /^\/settings$/,
+  /^\/auth\/callback$/,
+];
 
 export function DeepLinkListener() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    const sub = lifecycle.on.deepLink(({ deliveryId, route }) => {
-      // `route` is already normalized across my-app://..., Universal/App Links, and SaaS URLs.
-      // Validate untrusted external links against an allowlist before navigating.
-      if (ALLOWED_PREFIXES.some((p) => route.path.startsWith(p))) {
-        navigate(`${route.path}${route.query}${route.hash}`);
+    return lifecycle.on.deepLink(({ deliveryId, route }) => {
+      if (ALLOWED_ROUTE_PATTERNS.some((re) => re.test(route.path))) {
+        navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
       }
-      void lifecycle.ackDeepLink({ deliveryId });
+      lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
     });
-
-    return () => sub.unsubscribe();
   }, [navigate]);
 
   return null;
 }
 ```
 
-> **Path Routing Parity:** Desktop and mobile shells register bundled custom schemes (e.g. `app://main/`) as standard, secure origins with SPA fallback ([Protocol Spec §6](./protocol-and-ir-spec.md#6-trust-model--security-boundaries)). Use standard **HTML5 path routing (`BrowserRouter`)** identically on desktop, mobile, and SaaS — preserving `#section-3` document fragments cleanly without hash-routing collisions.
+> **Path Routing Parity:** Desktop and mobile shells serve bundled UI from a platform-valid standard origin (`shell.appOrigin`, e.g., `app://localhost` on Chromium/WebView2 or `https://app.localhost` via Android `WebViewAssetLoader`) with SPA fallback ([Protocol Spec §1](./protocol-and-ir-spec.md#1-transport-pipe-contract--native-engine-rules)). Use standard HTML5 path routing (`BrowserRouter`) identically across desktop, mobile, and SaaS so `#section-3` fragments never collide with hash routes.
 
-### Mobile App State & Android Back
+### Mobile App State & Android Hardware Back
 ```ts
-// Pause expensive animations / flush drafts on mobile backgrounding
 lifecycle.on.appStateChange((state) => {
   if (state === 'background') flushDrafts();
 });
 
-// Intercept Android hardware back button via stack-mode reverse call
 host.handle.backRequested(async () => {
   if (!drawerOpen) return { handled: false };
   setDrawerOpen(false);
@@ -378,27 +389,41 @@ host.handle.backRequested(async () => {
 });
 ```
 
-### Protocol-Level Auth & Session Lifecycle (Zero 401 Reconnect Loops)
-Unauthenticated SaaS visitors connect cleanly with an **anonymous principal** (`session.current.userId === null`) — never hitting HTTP 401 close-code `1006` loops:
+### Protocol-Level Auth & Session Lifecycle (Zero 401 Loops, Zero Login Flash)
+Wait for `session.ready` before rendering `LoginScreen` so desktop and already-signed-in SaaS users never flash a login page before `Welcome` arrives:
 
 ```tsx
 import { useEffect, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router';
-import { session, lifecycle } from '@/ipc';
+import { auth, lifecycle, session } from '@/ipc';
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
   const principal = useSyncExternalStore(session.on.change, () => session.current);
   const connState = useSyncExternalStore(lifecycle.on.stateChange, () => lifecycle.state);
 
-  // Mid-session logout or org removal pushes an immediate revocation event
   useEffect(() => session.on.revoked(() => navigate('/login')), [navigate]);
 
   if (connState === 'version_mismatch') {
-    return <Banner>New version available. <button onClick={() => location.reload()}>Reload</button></Banner>;
+    return <Banner>Update available. <button onClick={() => location.reload()}>Reload</button></Banner>;
   }
+  if (!session.ready || connState === 'connecting') return <Splash />;
   if (connState === 'reconnecting') return <Banner>Reconnecting...</Banner>;
-  if (!principal?.userId) return <LoginScreen onSuccess={(token) => session.reauthenticate({ token })} />;
+
+  if (!principal?.userId) {
+    return (
+      <LoginScreen
+        onPasswordLogin={async (email, password) => {
+          // Option A — Token auth in-place over the existing pipe:
+          const { token } = await auth.signIn({ email, password });
+          setInMemoryAccessToken(token);
+          await session.reauthenticate({ token });
+          // Option B — HttpOnly cookie set by POST /login:
+          // await session.reauthenticate({ reconnect: true });
+        }}
+      />
+    );
+  }
 
   return <>{children}</>;
 }
@@ -408,7 +433,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
 ## 7. Reactive Capabilities & Browser User-Activation Parity
 
-Because `Welcome` is asynchronous and capabilities can change on `session.reauthenticate()` or reconnect, **always read capabilities reactively** via `capabilities.on.change` (never a one-shot render read):
+Because `Welcome` is asynchronous and capabilities update atomically on `session.reauthenticate()` or reconnect, subscribe via `capabilities.on.change`:
 
 ```tsx
 // src/hooks/useCapability.ts
@@ -429,16 +454,16 @@ export function useCapability<S extends keyof AppContract['services']>(
 
 ```tsx
 import { useCapability } from '@/hooks/useCapability';
-import { files } from '@/ipc';
+import { capabilities, files } from '@/ipc';
 
 export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void }) {
-  const canUseNativePicker = useCapability('files', 'pickFile');
+  // Keeps UI reactive when Welcome arrives or session changes
+  useCapability('files', 'pickFile');
 
-  // Check capability synchronously inside the click handler BEFORE any `await`
-  // so standard browser APIs (<input type="file">, window.open, navigator.clipboard)
-  // preserve browser transient user activation!
   const handleOpen = async () => {
-    if (canUseNativePicker) {
+    // Check live snapshot synchronously BEFORE any `await` so browser `<input type="file">`
+    // / `window.open` / `navigator.clipboard` preserve transient user activation!
+    if (capabilities.has('files', 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
       if (!picked.cancelled) {
         const { text } = await files.readText({ handle: picked.handles[0] });
@@ -455,93 +480,96 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
 }
 ```
 
-### Drag-and-Drop Parity
-On desktop/mobile hosts, native OS drops deliver server-scoped `ResourceHandle`s strictly to the drop-target view (`Target.view(scope, viewId)` — never broadcast to other windows):
+### Drag-and-Drop Parity (Gated by Capability)
+```tsx
+const hasNativeDrops = useCapability('host', 'filesDropped');
 
-```ts
-host.on.filesDropped({}, ({ handles }) => openHandles(handles));
+useEffect(() => {
+  if (!hasNativeDrops) return;
+  // Server routes drops strictly to Target.view(userId, viewId) — never broadcasts globally
+  const sub = host.on.filesDropped({}, ({ handles }) => openHandles(handles));
+  return () => sub.unsubscribe();
+}, [hasNativeDrops]);
 ```
 
-In standard browsers without native path hooks, HTML5 `onDrop` yields DOM `File` objects uploaded directly via `files.writeStream(...)`.
+In browsers where `hasNativeDrops` is `false`, HTML5 `onDrop` passes dropped DOM `File` objects to `uploadBrowserFile(file, signal)` (via `files.createUploadHandle` + `files.writeStream`).
 
 ---
 
 ## 8. Multi-Window, Multi-Tab, Dialogs & Iframes
 
-### Reactive Endpoint Identity & Modal Dialog Results
-Inspect `endpoint.current` (`viewKind: 'window' | 'tab' | 'dialog' | 'iframe'`, `viewId`, `windowId`, `tabId`) reactively to adapt dialog chrome or track tab tear-off:
+### Reactive `endpoint` & Race-Free Modal Dialog Results
+Read `endpoint.current` reactively via `useSyncExternalStore(endpoint.on.change, () => endpoint.current)` (updates on tab tear-off via `Control::endpointUpdate`).
+
+To open a modal dialog and await its result **without a subscribe-after-open lost-wakeup race**, call `host.awaitViewClosed({ viewId })` — backed by a completion record allocated atomically when `openView` runs:
 
 ```ts
 import { capabilities, host } from '@/ipc';
 
-// Opener view: open a dialog and await its typed close result without blocking any thread
-async function openQuickAdd(): Promise<{ createdListId?: string } | undefined> {
+async function openQuickAdd(signal: AbortSignal): Promise<{ createdListId?: string } | undefined> {
   if (!capabilities.has('host', 'openView')) {
     return openInPageModal();
   }
 
   const { viewId } = await host.openView({ route: '/quick-add', target: 'dialog' });
-
-  return new Promise((resolve) => {
-    const sub = host.on.viewClosed({ viewId }, ({ result }) => {
-      sub.unsubscribe();
-      resolve(result as { createdListId?: string } | undefined);
-    });
-  });
+  // Safe even if the dialog closes in 1 ms before awaitViewClosed arrives; rejects on disconnect/abort
+  const { result } = await host.awaitViewClosed({ viewId }, { signal });
+  return result as { createdListId?: string } | undefined;
 }
 
 // Inside the /quick-add dialog view:
 await host.closeView({ result: { createdListId: list.id } });
 ```
 
-### Embedding Iframes Safely (Server-Minted Grants, Zero Sandbox Escape)
-Never combine `sandbox="allow-scripts allow-same-origin"` with a same-origin plugin URL. Host untrusted plugins either on a **distinct origin** (`https://plugins.example.com` or `app-plugin-<id>://`) or in an **opaque sandbox** (`sandbox="allow-scripts"`, `allowOpaqueOrigin: true`).
+### Embedding Iframes Safely (Render-Time Origin Check, Server-Enforced `SubSession`)
+- **Validate distinct origin during render** — never after the `<iframe>` has mounted and loaded.
+- **Never** combine `sandbox="allow-scripts allow-same-origin"` with a same-origin URL. Default to opaque sandboxing (`sandbox="allow-scripts"`, `allowOpaqueOrigin: true`), or host plugins on a **distinct origin** (`https://plugins.example.com` or host-based `app-plugin://<plugin-id>/` — never dynamic per-plugin URL schemes).
+- `ipc.attachIframe` verifies `event.source === iframeEl.contentWindow` on every handshake message and opens a server-enforced `SubSession` (every frame tagged with `subSession`, strict per-sub-session quotas and ID isolation).
 
 ```tsx
-// Parent page
+// Parent page (opaque-sandbox plugin example — zero same-origin escape surface)
 import { useEffect, useRef } from 'react';
 import { ipc } from '@/ipc';
 
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
+  // Render-time guard: fail BEFORE mounting <iframe> if src shares parent origin
+  const resolved = new URL(src, window.location.href);
+  if (resolved.origin === window.location.origin || resolved.origin !== pluginOrigin) {
+    throw new Error('Plugin iframe must load from an approved distinct origin.');
+  }
+
   useEffect(() => {
     const el = iframeRef.current;
     if (!el) return;
-    if (pluginOrigin === window.location.origin || new URL(src).origin !== pluginOrigin) {
-      throw new Error('Plugin iframe must run on a distinct origin from the parent app');
-    }
 
-    // 1. Mints a server-verified attenuated grant bound to parent sessionId.
-    // 2. Waits for child's `@mrowr/ipc:frame-ready` beacon (re-runs on every navigation/load,
-    //    revoking the prior sub-session automatically).
-    // 3. Transfers a MessagePort and runs heartbeat liveness checks.
-    // `lifecycle.*` and `.handle.*` are denied by default unless explicitly listed.
-    const detach = ipc.attachIframe(el, {
-      targetOrigin: pluginOrigin, // distinct origin (or omit allow-same-origin + pass allowOpaqueOrigin: true)
+    // Verifies `event.source === el.contentWindow`, responds to child's retryable
+    // `@mrowr/ipc:frame-ready` beacon on every navigation, and opens server-enforced SubSession.
+    return ipc.attachIframe(el, {
+      allowOpaqueOrigin: true, // matches sandbox="allow-scripts" (origin === 'null')
       frameLabel: 'plugin-preview',
       allow: {
-        todos: { calls: ['listLists', 'listItems'], signals: ['itemAdded'] },
+        todos: { calls: ['listLists', 'listItems'], signals: ['listChanged'] },
       },
     });
+  }, [src, pluginOrigin]);
 
-    return detach;
-  }, [src, pluginOrigin]); // reattaches & revokes on any src or origin change
-
-  return <iframe ref={iframeRef} src={src} sandbox="allow-scripts allow-same-origin" />;
+  // No `allow-same-origin` -> plugin cannot touch window.parent or parent storage/cookies
+  return <iframe ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
 }
 ```
 
-Inside the plugin iframe, declare `mode: 'iframe'` explicitly so it waits for the parent `MessagePort` and never races into a WebSocket fallback:
+Inside the plugin iframe, declare `mode: 'iframe'` explicitly (retries `@mrowr/ipc:frame-ready` with backoff until the parent's `MessagePort` arrives; accepts an origin allowlist so the same plugin works across localhost, SaaS, and desktop):
 
 ```ts
-// Plugin iframe bootstrap
+// Plugin iframe bootstrap (using either full appContract or a narrowed pluginContract)
 import { createIpc } from '@mrowr/desktop-common-ipc';
 import { appContract } from '@my-app/contract';
 
 export const pluginIpc = createIpc(appContract, {
   mode: 'iframe',
-  parentOrigin: 'https://app.example.com', // or parent's expected origin
+  parentOrigins: [import.meta.env.VITE_HOST_ORIGIN, 'https://app.example.com'].filter(Boolean),
 });
 ```
 
@@ -549,35 +577,45 @@ export const pluginIpc = createIpc(appContract, {
 
 ## 9. Hybrid Desktop + Cloud SaaS Mode (Two Peers)
 
-A desktop/mobile app that uses **local OS services** (files, menus, tray, SQLite cache) alongside a **remote SaaS cloud backend** simply instantiates two typed clients — zero hacks, zero local TCP:
+A desktop/mobile app that talks to **local native services** AND a **remote cloud SaaS backend** creates two typed clients — zero local TCP for desktop IPC, standard outbound `wss://` only to the remote cloud:
 
 ```ts
 // src/ipc.ts (hybrid desktop + cloud app)
-export const hostIpc = createIpc(hostContract); // native in-process webview transport (zero TCP)
+import { createIpc, hostContract } from '@mrowr/desktop-common-ipc';
+import { wsTransport } from '@mrowr/desktop-common-ipc-ws';
+import { cloudContract } from '@my-app/contract';
+
+// Local native webview binding only — NO fallback, fails closed if native binding is absent
+export const hostIpc = createIpc(hostContract);
+
+// Remote cloud SaaS backend (cloud WS server allowlists desktop `shell.appOrigin` or uses token auth)
 export const cloudIpc = createIpc(cloudContract, {
-  transport: wsTransport({ url: 'wss://api.example.com/_ipc' }),
+  transport: wsTransport({
+    url: 'wss://api.example.com/_ipc',
+    authProvider: () => ({ token: getInMemoryAccessToken() }),
+  }),
 });
 ```
 
-For OAuth / SSO login inside desktop/mobile custom-scheme shells: open the system browser for PKCE sign-in → OS routes `my-app://auth/callback?code=...` via `hostIpc.lifecycle.on.deepLink` → exchange code and call `cloudIpc.session.reauthenticate({ token })`.
+For OAuth / SSO PKCE in desktop/mobile: open system browser → OS routes `my-app://auth/callback?code=...` via `hostIpc.lifecycle.on.deepLink` → exchange code for token → `await cloudIpc.session.reauthenticate({ token })`.
 
 ---
 
 ## 10. Structured Error Handling
 
-`isRpcError` supports both narrowing (`isRpcError(err)`) and code matching (`isRpcError(err, 'CONFLICT')`):
+`isRpcError` supports both narrowing (`isRpcError(err)`) and exact code matching (`isRpcError(err, 'CONFLICT')`):
 
 ```ts
 import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { todos } from '@/ipc';
 
 try {
-  await todos.createList({ name });
+  await todos.createList({ name }, { idempotencyKey });
 } catch (err) {
   if (!isRpcError(err)) throw err;
 
   switch (err.code) {
-    case 'LIST_LIMIT_REACHED': // typed service error from contract (`err.details.max`)
+    case 'LIST_LIMIT_REACHED': // typed service domain error (`err.details.max`)
       showInlineError(`Workspace limit reached (${err.details?.max} lists).`);
       break;
     case 'CONFLICT':
@@ -596,7 +634,6 @@ try {
     case 'CANCELLED':
       return;
     default:
-      // Retry ONLY idempotent operations or calls carrying an idempotencyKey
       showToast(err.message);
   }
 }
@@ -607,7 +644,7 @@ try {
 ## 11. Testing Frontend Code
 
 ### Parallel Unit & Component Tests (Scoped Clients, < 10ms, Zero Sockets)
-Prefer scoped `createIpc(appContract, { transport })` instances in parallel tests (or call `ipc.reset()` in `afterEach` if testing the module singleton):
+Use scoped `createIpc(appContract, { transport })` instances per test (or `ipc.reset()` in `afterEach` if testing the singleton):
 
 ```ts
 import { describe, test, expect } from 'bun:test';
@@ -618,9 +655,9 @@ import { appContract } from '@my-app/contract';
 test('creates a list and receives subscribed signal deterministically', async () => {
   const router = createMockRouter(appContract, {
     todos: {
-      createList: ({ name }, ctx) => {
+      async createList({ name }, ctx) {
         const list = { id: '2', name, itemCount: 0 };
-        ctx.emit('listAdded', { rev: 1, list });
+        await ctx.emit('listAdded', {}, { rev: 1, list });
         return list;
       },
     },
@@ -635,6 +672,8 @@ test('creates a list and receives subscribed signal deterministically', async ()
   await sub.ready; // deterministic SubscribeAck barrier
 
   const created = await client.todos.createList({ name: 'Groceries' });
+  await router.flushSignals(); // deterministic signal flush barrier
+
   expect(created.name).toBe('Groceries');
   expect(seen).toEqual(['Groceries']);
 
@@ -644,19 +683,18 @@ test('creates a list and receives subscribed signal deterministically', async ()
 ```
 
 ### Browser & Desktop E2E Tests
-Run your Playwright suite against `http://localhost:5173` backed by your real Bun or Rust WS server (awaiting `router.waitForReady()` instead of sleeps). For Chromium-based desktop shells, the same Playwright specs run over CDP; on WKWebView platforms (macOS/iOS), run native WebDriver / host UI tests alongside the shared browser E2E suite.
+Start your Bun or Rust WS server on `127.0.0.1:0`, navigate Playwright to the app (so `lifecycle.ready()` fires), await `router.waitForReady({ viewKind: 'window' })`, and run your specs. For Chromium-based desktop shells, the same Playwright specs run over CDP; on WKWebView platforms (macOS/iOS), run native WebDriver / host UI tests alongside the browser E2E suite.
 
 ---
 
 ## 12. Rules & Anti-Patterns (Checklist for Humans & Agents)
 
-- **DO** isolate `createIpc` + `wsTransport` in `src/ipc.ts` and import domain proxies (`todos`, `files`, `host`, `lifecycle`, `capabilities`, `session`, `endpoint`) everywhere else.
-- **DO** read capabilities reactively (`useCapability` / `capabilities.on.change`) and check them synchronously before any `await` in browser click handlers.
-- **DO** subscribe first (`await sub.ready`) and track `rev` when combining snapshots with live signals.
-- **DO** call `lifecycle.ready()` on root mount, keep `.handle.*` callbacks behind stable refs, and validate deep-link routes before `navigate()`.
-- **DO** use `files.getResourceUrl({ handle })` for large `<video>`/`<img>` media and binary streams for data transfer.
+- **DO** isolate `createIpc` + `wsTransport` in `src/ipc.ts` and import domain proxies everywhere else.
+- **DO** read `capabilities`, `session`, and `endpoint` reactively (`useSyncExternalStore`), wait for `session.ready` before showing login UI, and check `capabilities.has(...)` synchronously before any `await` in click handlers.
+- **DO** subscribe first (`await sub.ready`) to a single ordered change feed per entity and resync cleanly on `lifecycle.on.reconnected` and `sub.onGap`.
+- **DO** use `files.createUploadHandle` + `files.writeStream` for uploads, `files.getResourceUrl` for `<video>`/`<img>` media, and `host.awaitViewClosed` for modal dialog results.
+- **DO** validate iframe origins during render (before mounting `<iframe>`) and omit `allow-same-origin` by default.
 - **DO NOT** import `@mrowr/desktop-common-ipc-webview` or sniff shell globals (`window.__...`, `navigator.userAgent`).
-- **DO NOT** combine `sandbox="allow-scripts allow-same-origin"` with same-origin plugin content.
 - **DO NOT** wire post-ready `window` `error`/`unhandledrejection` events to `lifecycle.reportBootFatal`.
-- **DO NOT** redirect `FORBIDDEN` to `/login`, or blindly retry non-idempotent mutations on `TIMEOUT`/`DISCONNECTED`.
-- **DO NOT** pass raw filesystem paths to `files.*` — always operate on server-issued `ResourceHandle`s.
+- **DO NOT** redirect `FORBIDDEN` to `/login`, or blindly retry non-idempotent mutations without a stable `idempotencyKey`.
+- **DO NOT** register browser `beforeunload` unconditionally when `capabilities.has('host', 'nativeCloseGuard')` is `true`.
