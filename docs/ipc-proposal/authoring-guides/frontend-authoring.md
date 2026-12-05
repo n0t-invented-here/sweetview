@@ -37,29 +37,29 @@ export const { lifecycle, capabilities, session, endpoint } = ipc;
 - **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, subscription, `lifecycle.ready()`, or `session.on.change` subscription initiates the handshake automatically.
 
 ### Bind Services Per Feature, Package, or Plugin (`ipc.use(...)`)
-Any feature module, reusable UI library, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
+Any app feature, standalone npm UI package, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
 
 ```ts
-// features/todos/ipc.ts (or inside a standalone @my-org/todos-ui package)
+// Inside an app feature (src/features/todos/ipc.ts):
 import { todosService } from '@my-app/todos-contract';
 import { ipc } from '@/ipc';
 
 export const todos = ipc.use(todosService);
+
+// Inside a standalone reusable UI package (@my-org/todos-ui) — accepts any IpcClient, zero app imports:
+import type { IpcClient } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+
+export const bindTodos = (client: IpcClient) => client.use(todosService);
 ```
 
 ```ts
-// features/files/ipc.ts
+// src/features/files/ipc.ts & src/features/auth/ipc.ts
 import { filesService } from '@my-app/files-contract';
-import { ipc } from '@/ipc';
-
-export const files = ipc.use(filesService);
-```
-
-```ts
-// features/auth/ipc.ts
 import { authService } from '@my-app/auth-contract';
 import { ipc } from '@/ipc';
 
+export const files = ipc.use(filesService);
 export const auth = ipc.use(authService);
 ```
 
@@ -109,7 +109,7 @@ async function uploadBrowserFile(file: File, signal: AbortSignal) {
 ```
 
 ### Large Media (`<video>`, `<audio>`, `<img>`, PDFs)
-Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin):
+Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin) and tie rendered state to the current `handle`:
 
 ```tsx
 import { useEffect, useState } from 'react';
@@ -119,8 +119,12 @@ import { files } from '@/features/files/ipc';
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
+    setUrl(null); // clear previous media immediately when handle changes
     const ac = new AbortController();
-    files.getResourceUrl({ handle }, { signal: ac.signal }).then((r) => setUrl(r.url)).catch(() => {});
+    files
+      .getResourceUrl({ handle }, { signal: ac.signal })
+      .then((r) => { if (!ac.signal.aborted) setUrl(r.url); })
+      .catch(() => {});
     return () => ac.abort();
   }, [handle]);
   return url ? <video src={url} controls /> : null;
@@ -131,7 +135,7 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
 
 ## 4. Signals & Live Sync
 
-Parameterized server signals return a `Subscription` (`{ ready, onError, unsubscribe }`). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
+Parameterized server signals return a `Subscription` (`{ ready, unsubscribe }`). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
 
 ### Simple Subscription
 ```ts
@@ -141,7 +145,7 @@ sub.unsubscribe();
 ```
 
 ### Snapshot + Live Feed (Zero Boilerplate with `useSyncedResource`)
-For live-synced lists/documents, use the SDK's built-in `useSyncedResource` helper — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, and revocation errors automatically:
+For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, and revocation errors automatically:
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
@@ -223,7 +227,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 // src/App.tsx — idempotent per document load; reveals hidden desktop window / dismisses splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (no manual error wiring required in app code).
+Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code).
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
 Cold-start links buffer until the first `lifecycle.on.deepLink` subscriber attaches, arrive normalized as `{ path, query, hash }`, and auto-ack once your callback completes cleanly (throw/reject to keep unacked for replay):
@@ -246,9 +250,17 @@ useEffect(() => {
 > Desktop/mobile shells serve bundled UI from a standard platform origin (`shell.appOrigin`) with SPA fallback — use standard HTML5 path routing (`BrowserRouter`) identically on desktop, mobile, and SaaS so `#section-3` fragments never collide with hash routes.
 
 ### Mobile Hooks
-```ts
-lifecycle.on.appStateChange((s) => { if (s === 'background') flushDrafts(); });
-host.handle.backRequested(async () => (drawerOpen ? (setDrawerOpen(false), { handled: true }) : { handled: false }));
+```tsx
+const drawerRef = useRef(drawerOpen);
+drawerRef.current = drawerOpen;
+
+useEffect(() => {
+  const offState = lifecycle.on.appStateChange((s) => { if (s === 'background') flushDrafts(); });
+  const offBack = host.handle.backRequested(async () =>
+    drawerRef.current ? (setDrawerOpen(false), { handled: true }) : { handled: false },
+  );
+  return () => { offState(); offBack(); };
+}, []);
 ```
 
 ### Auth & Anonymous Pre-Login Sessions (Zero 401 Reconnect Loops)
@@ -285,8 +297,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
         onLogin={async (email, password) => {
           const { token } = await auth.signIn({ email, password });
           setInMemoryAccessToken(token);
-          await session.reauthenticate({ token });
-          // Or after a cookie-setting POST /login: await session.reauthenticate({ reconnect: true });
+          await session.reauthenticate(); // re-runs `authProvider` (or refreshes cookies after POST /login)
         }}
       />
     );
@@ -344,7 +355,7 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 ## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
-Read the current view identity via `useEndpoint(ipc)`. To open a dialog and await its result without lost-wakeup races:
+Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result for its authorized opener until `awaitViewClosed` reads it:
 
 ```ts
 import { hostService } from '@mrowr/desktop-common-ipc';
@@ -361,7 +372,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` verifies the initial loaded document and `event.source === el.contentWindow` before granting a `MessagePort`, permanently revokes the grant on any navigation/redirect, and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any `load`/navigation/redirect, and enforces the allowlist server-side:
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -427,6 +438,7 @@ export const cloudTodos = cloudIpc.use(todosService);
 ```ts
 import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/todos-contract';
+import { todos } from '@/features/todos/ipc';
 
 try {
   await todos.createList({ name });
@@ -451,14 +463,14 @@ test('creates a list and receives signal', async () => {
     calls: {
       async createList({ name }, ctx) {
         const list = { id: '2', name, itemCount: 0 };
-        // In real services, use ctx.emitTo(Target.user(ctx.auth.userId!), ...) for private lists
+        // In real services, use ctx.emitTo(Target.user(userId), ...) for private lists
         await ctx.emit('listAdded', {}, { rev: 1, list });
         return list;
       },
     },
   });
 
-  const pair = createMemoryPair();
+  const pair = createMemoryPair({ auth: { userId: 'alice', tenantId: 't1', roles: ['owner'] } });
   pair.mountServer(router);
   const client = createIpc({ transport: pair.clientTransport });
   const todos = client.use(todosService);

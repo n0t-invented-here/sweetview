@@ -24,7 +24,7 @@ apps/
 
 ```bash
 bun add @mrowr/desktop-common-ipc zod                  # contract packages & packages/core
-bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY (+ optional -redis for multi-replica SaaS)
+bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 ```
 
 ---
@@ -129,7 +129,7 @@ export const authService = defineService('auth', {
 
 ## 3. Implementing Pure Domain Services (`packages/core`)
 
-Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs:
+Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs (when mutating an entity ACL, invoke `await ctx.revokeSubscriptions(...)` immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves):
 
 ```ts
 // packages/core/src/services/todos.ts
@@ -141,10 +141,10 @@ import type { TodoRepo } from '../repos/todo-repo';
 export function makeTodosService(repo: TodoRepo, logger: Logger) {
   return createService(todosService, {
     onSubscribe: {
-      listAdded: async (_topic, ctx) => ctx.auth.userId !== null,
+      listAdded: async (_topic, ctx) => Boolean(ctx.auth.tenantId && ctx.auth.userId),
       listChanged: async ({ listId }, ctx) =>
         Boolean(ctx.auth.tenantId && ctx.auth.userId) &&
-        repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId),
+        (await repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId)),
     },
 
     calls: {
@@ -292,20 +292,15 @@ export async function canCloseWindow(router: Router, userId: string, windowId: s
 }
 ```
 
-Compose any combination of core services, feature modules, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
+Compose any combination of core services, host adapters, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
 
 ```ts
 // packages/core/src/router.ts
 import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
 
 export function buildAppRouter(deps: AppDeps) {
-  const router = createRouter({
+  return createRouter({
     authenticate: deps.authenticate, // returns Principal, Principal.anonymous(), or null (reject)
-    broker: deps.broker,             // optional: omit for single-replica, pass Redis broker for multi-replica SaaS
-    lifecycle: {
-      onReady: (ctx) => deps.onViewReady?.(ctx.endpoint),
-      onBootFatal: (err, ctx) => deps.onViewBootFatal?.(ctx.endpoint, err),
-    },
     onInternalError(err, meta, ctx) {
       const ref = crypto.randomUUID();
       deps.logger.error({ err, meta, ref, endpoint: ctx.endpoint }, 'Unhandled IPC error');
@@ -321,10 +316,6 @@ export function buildAppRouter(deps: AppDeps) {
     .register(makeAuthService(deps.authDriver))
     .register(makeTodosService(deps.todoRepo, deps.logger))
     .register(makeFilesService(deps.storage));
-
-  if (deps.hostService) router.register(deps.hostService); // omitted in SaaS
-  for (const plugin of deps.plugins ?? []) router.register(plugin);
-  return router;
 }
 ```
 
@@ -360,7 +351,7 @@ Bun.serve({
 
 *(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { wss, allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node`.)*
 
-### Stage 2: Hosted SaaS (`apps/server/src/prod.ts` — Single-Replica Default)
+### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
@@ -375,7 +366,6 @@ const router = buildAppRouter({
   authDriver: createProdAuthDriver(),
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
   storage: createS3Storage(process.env.S3_BUCKET!, 'https://media.example.com'), // isolated media origin
-  // Multi-replica SaaS: add `broker: createRedisBroker(process.env.REDIS_URL!)` from `@mrowr/desktop-common-ipc-redis`
   logger: prodLogger,
 });
 
@@ -383,11 +373,16 @@ const wsHandler = createBunWsHandler(router, {
   // For hybrid desktop+cloud apps, also allowlist the packaged desktop origin alongside token auth
   allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
 });
-onSessionRevoked((userId, reason) => router.revokeSessions({ userId }, reason));
-// Synchronously drops active subscriptions & cancels in-flight subscribe grants so no further private events deliver
-onListAccessRevoked((tenantId, userId, listId) =>
-  router.revokeSubscriptions({ tenantId, userId, service: todosService, signal: 'listChanged', topic: { listId } }),
-);
+
+// Out-of-band / cross-replica revocations (in-request ACL mutations also call `await ctx.revokeSubscriptions(...)` inline)
+onSessionRevoked((userId, reason) => {
+  void router.revokeSessions({ userId }, reason).catch((err) => prodLogger.error({ err, userId }, 'Session revocation failed'));
+});
+onListAccessRevoked((tenantId, userId, listId) => {
+  void router
+    .revokeSubscriptions({ tenantId, userId, service: todosService, signal: 'listChanged', topic: { listId } })
+    .catch((err) => prodLogger.error({ err, tenantId, userId }, 'Subscription revocation failed'));
+});
 
 Bun.serve({
   port: Number(process.env.PORT ?? 8080),
@@ -397,9 +392,10 @@ Bun.serve({
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery:
+
 ```ts
 import { createDesktopShell } from '@some-shell/runtime';
-import { Target } from '@mrowr/desktop-common-ipc';
 import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 
 const shell = createDesktopShell({ appId: 'com.example.myapp', urlScheme: 'my-app' });
@@ -411,22 +407,14 @@ const router = buildAppRouter({
   authDriver: createLocalAuthDriver(),
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
   storage: createLocalStorageWithNativePickers(shell.dialogs, shell.mediaOrigin),
-  hostService: shell.createHostService(),
-  onViewReady: (ep) => shell.markViewReady(ep.viewId, ep.docId),
-  onViewBootFatal: (ep, err) => shell.showBootFatalScreen(ep.viewId, err),
   logger: shell.logger,
-});
+}).register(shell.createHostService());
 
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
 
 // Wire native window close & menu Save directly to fail-closed reverse calls
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local'));
-
-shell.onDeepLink((rawLink) => {
-  const route = shell.normalizeDeepLink(rawLink);
-  router.enqueueDeepLink(Target.view('local', shell.resolveOrCreatePrimaryView()), route);
-});
 
 shell.start();
 ```

@@ -28,22 +28,30 @@ web/
 desktop-common-ipc = "0.1"
 serde = { version = "1", features = ["derive"] }
 bytes = { version = "1", features = ["serde"] }
+```
 
+```toml
 # crates/app-core/Cargo.toml (pure domain logic — no Axum, WS, or shell)
 [dependencies]
 desktop-common-ipc = "0.1"
+async-trait = "0.1" # for dyn-compatible repo/storage traits (`Arc<dyn TodoRepo>`)
 bytes = "1"
 futures = "0.3"
-tokio = { version = "1", features = ["io-util", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["io-util", "sync", "time"] }
 tracing = "0.1"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+```
+
+```toml
 # crates/app-server/Cargo.toml ONLY
 [dependencies]
 desktop-common-ipc = "0.1"
 desktop-common-ipc-ws = { version = "0.1", features = ["axum"] }
-# desktop-common-ipc-redis = "0.1" # optional: multi-replica SaaS only
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
 anyhow = "1"
 ```
 
@@ -130,11 +138,8 @@ pub trait FilesService: Send + Sync + 'static {
     /// Capability policy only (advertised & enforced with `CAPABILITY_UNAVAILABLE`); auth stays in middleware.
     fn is_capability_enabled(&self, op: FilesOp, session: &SessionInfo) -> bool;
 
-    #[ipc::optional]
-    async fn pick_file(&self, req: PickFileReq, ctx: &Ctx) -> RpcResult<PickFileRes> {
-        let _ = (req, ctx);
-        Err(RpcError::capability_unavailable("files.pickFile"))
-    }
+    #[ipc::optional] // generates default `Err(RpcError::capability_unavailable("files.pickFile"))`
+    async fn pick_file(&self, req: PickFileReq, ctx: &Ctx) -> RpcResult<PickFileRes>;
     async fn create_upload_handle(&self, req: CreateUploadHandleReq, ctx: &Ctx) -> RpcResult<CreateUploadHandleRes>;
     async fn read_text(&self, req: ReadTextReq, ctx: &Ctx) -> RpcResult<ReadTextRes>;
     async fn get_resource_url(&self, req: GetResourceUrlReq, ctx: &Ctx) -> RpcResult<GetResourceUrlRes>;
@@ -159,7 +164,7 @@ pub trait AuthService: Send + Sync + 'static {
 }
 ```
 
-Export each service contract (`export const todosService = ...`) per crate or from one workspace exporter binary and verify zero drift in CI — no monolithic `AppContract` required:
+Export each service contract (`export const todosService = ...` + types) directly to the TS package entry point and verify zero drift in CI — no monolithic `AppContract` required:
 
 ```rust
 // crates/todos-contract/src/bin/export-ts.rs (or a workspace CLI exporting multiple services)
@@ -171,8 +176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 ```bash
-cargo run -p todos-contract --bin export-ts -- --ts web/packages/todos-contract/src/generated.ts
-cargo run -p todos-contract --bin export-ts -- --check web/packages/todos-contract/src/generated.ts
+cargo run -p todos-contract --bin export-ts -- --ts web/packages/todos-contract/src/index.ts
+cargo run -p todos-contract --bin export-ts -- --check web/packages/todos-contract/src/index.ts
 ```
 
 *(Framework-owned `desktop_common_ipc::host::HostService` ships with the crate and maps directly to `hostService` from `@mrowr/desktop-common-ipc`.)*
@@ -180,6 +185,8 @@ cargo run -p todos-contract --bin export-ts -- --check web/packages/todos-contra
 ---
 
 ## 3. Implementing Pure Rust Services (`crates/app-core`)
+
+Enforce both `tenant_id` and `user_id` atomically inside repository methods (`ctx.auth().require()?` returns `(&str, &str)` or `UNAUTHENTICATED`). When mutating an entity ACL, invoke `ctx.revoke_subscriptions::<ListChangedSignal>(...)` immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves:
 
 ```rust
 // crates/app-core/src/todos.rs
@@ -191,9 +198,7 @@ pub struct TodosImpl { repo: Arc<dyn TodoRepo> }
 
 impl TodosService for TodosImpl {
     async fn authorize_subscribe(&self, topic: TodosSubscribeTopic, ctx: &Ctx) -> RpcResult<bool> {
-        let (Some(tenant), Some(user)) = (ctx.auth().tenant_id.as_deref(), ctx.auth().user_id.as_deref()) else {
-            return Ok(false);
-        };
+        let Ok((tenant, user)) = ctx.auth().require() else { return Ok(false); };
         match topic {
             TodosSubscribeTopic::ListAdded(_) => Ok(true),
             TodosSubscribeTopic::ListChanged(ListTopic { list_id }) => self.repo.can_access_list(tenant, user, &list_id).await,
@@ -201,11 +206,12 @@ impl TodosService for TodosImpl {
     }
 
     async fn list_lists(&self, ctx: &Ctx) -> RpcResult<Vec<TodoList>> {
-        self.repo.list_lists(ctx.auth().require_tenant()?, ctx.auth().require_user()?, ctx.cancel_token()).await
+        let (tenant, user) = ctx.auth().require()?;
+        self.repo.list_lists(tenant, user, ctx.cancel_token()).await
     }
 
     async fn create_list(&self, req: CreateListReq, ctx: &Ctx) -> RpcResult<TodoList> {
-        let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
+        let (tenant, user) = ctx.auth().require()?;
         match self.repo.create_list_atomic(tenant, user, &req.name, 100).await? {
             CreateOutcome::LimitReached { max } => Err(RpcError::domain(TodosError::ListLimitReached { max }, "Maximum of 100 lists.")),
             CreateOutcome::Ok { list, rev } => {
@@ -219,15 +225,17 @@ impl TodosService for TodosImpl {
     }
 
     async fn rename_list(&self, req: RenameListReq, ctx: &Ctx) -> RpcResult<TodoList> {
-        self.repo.rename_list_atomic(ctx.auth().require_tenant()?, ctx.auth().require_user()?, &req.list_id, &req.name).await
+        let (tenant, user) = ctx.auth().require()?;
+        self.repo.rename_list_atomic(tenant, user, &req.list_id, &req.name).await
     }
 
     async fn list_items(&self, req: ListItemsReq, ctx: &Ctx) -> RpcResult<ListItemsRes> {
-        self.repo.list_items_with_rev(ctx.auth().require_tenant()?, ctx.auth().require_user()?, &req.list_id, ctx.cancel_token()).await
+        let (tenant, user) = ctx.auth().require()?;
+        self.repo.list_items_with_rev(tenant, user, &req.list_id, ctx.cancel_token()).await
     }
 
     async fn add_item(&self, req: AddItemReq, ctx: &Ctx) -> RpcResult<TodoItem> {
-        let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
+        let (tenant, user) = ctx.auth().require()?;
         let (item, rev) = self.repo.add_item_atomic(tenant, user, &req.list_id, &req.text).await?;
         let topic = ListTopic { list_id: req.list_id };
         // Scoped to ctx.auth().tenant_id and delivered ONLY to subscribers authorized by `authorize_subscribe`
@@ -238,13 +246,14 @@ impl TodosService for TodosImpl {
     }
 
     async fn search(&self, req: SearchReq, ctx: &Ctx) -> RpcResult<Vec<TodoItem>> {
-        self.repo.search(ctx.auth().require_tenant()?, ctx.auth().require_user()?, &req.query, req.limit, ctx.cancel_token()).await
+        let (tenant, user) = ctx.auth().require()?;
+        self.repo.search(tenant, user, &req.query, req.limit, ctx.cancel_token()).await
     }
 }
 ```
 
 ### Zero-Copy Downloads & Staged EOF-Only Uploads
-`RpcStream::from_reader` handles 64 KiB `BytesMut` chunking and cancellation automatically; the staged storage writer computes SHA-256 and atomically re-verifies the handle's `(tenant_id, user_id)` write grant inside `commit`:
+`RpcStream::from_reader` handles 64 KiB `BytesMut` chunking and cancellation automatically; the staged storage writer computes SHA-256 and atomically re-verifies the handle's `(tenant_id, user_id)` write grant inside `commit(&mut self)`:
 
 ```rust
 // crates/app-core/src/files.rs
@@ -257,7 +266,7 @@ impl FilesService for FilesImpl {
     fn is_capability_enabled(&self, op: FilesOp, session: &SessionInfo) -> bool {
         match op {
             FilesOp::PickFile => self.picker.is_some() && session.endpoint.frame_id == "main",
-            _ => true, // auth stays in serviceMiddleware
+            _ => true, // auth stays in ServiceMiddleware
         }
     }
 
@@ -284,16 +293,23 @@ impl FilesService for FilesImpl {
     }
 
     async fn write_stream(&self, req: WriteStreamReq, mut chunks: IncomingStream<Bytes>, ctx: &Ctx) -> RpcResult<WriteStreamRes> {
+        // Library guarantees: `chunks` ends with `None` ONLY on explicit EOF; disconnect/cancel yields `Err`!
         let mut writer = self.storage.open_staged_write(ctx.auth(), &req.handle).await?;
+        let mut bytes_written = 0u64;
         let res: RpcResult<WriteStreamRes> = async {
             while let Some(chunk) = chunks.next().await {
+                let chunk = chunk?;
+                // Validate Int53 BEFORE writing/publishing so commit never runs on oversized uploads
+                bytes_written = bytes_written
+                    .checked_add(chunk.len() as u64)
+                    .filter(|&n| Int53::try_from(n).is_ok())
+                    .ok_or_else(|| RpcError::payload_too_large("Upload exceeds int53 limit"))?;
                 // Staged writer returns `RpcResult` so cancellation propagates as `CANCELLED`
-                writer.write_chunk(&chunk?, ctx.cancel_token()).await?;
+                writer.write_chunk(&chunk, ctx.cancel_token()).await?;
             }
-            // Publication becomes final only inside `commit` after clean EOF & atomic `(tenant_id, user_id)` check
-            let staged = writer.commit(ctx.cancel_token()).await?;
-            let bytes_written = Int53::try_from(staged.bytes_written).map_err(|_| RpcError::payload_too_large("Too large"))?;
-            Ok(WriteStreamRes { bytes_written, sha256: staged.sha256 })
+            // Publication becomes final only inside `commit(&mut self)` after clean EOF & atomic `(tenant_id, user_id)` check
+            let sha256 = writer.commit(ctx.cancel_token()).await?;
+            Ok(WriteStreamRes { bytes_written: Int53::try_from(bytes_written).unwrap(), sha256 })
         }.await;
 
         // Cooperative cancellation gives async cleanup (e.g., S3 AbortMultipartUpload) time to finish
@@ -350,7 +366,7 @@ pub async fn on_back_requested(router: &Router, user_id: &str) -> RpcResult<bool
 }
 ```
 
-Compose any set of services, host adapters, or plugin `BoxedService`s via `Router::builder().register(...)` — `<Service>Contract::serve(impl_)` returns a `BoxedService` cleanly without orphan-rule conflicts (duplicate service names fail immediately at `build()`):
+Return `RouterBuilder` so deployments add optional host services, plugins, or brokers only where needed (duplicate service names fail immediately at `build()`):
 
 ```rust
 // crates/app-core/src/lib.rs
@@ -359,18 +375,6 @@ use auth_contract::AuthContract;
 use desktop_common_ipc::prelude::*;
 use files_contract::FilesContract;
 use todos_contract::TodosContract;
-
-pub struct AppDeps {
-    pub authenticator: Authenticator,
-    pub auth_driver: Arc<dyn AuthDriver>,
-    pub todo_repo: Arc<dyn TodoRepo>,
-    pub storage: Arc<dyn StorageDriver>,
-    pub file_picker: Option<Arc<dyn FilePicker>>,
-    pub host_service: Option<BoxedService>,
-    pub plugins: Vec<BoxedService>,
-    pub broker: Option<BoxedBroker>,
-    pub lifecycle_hooks: Arc<dyn LifecycleHooks>,
-}
 
 pub struct RequireAuthMiddleware;
 
@@ -384,20 +388,20 @@ impl ServiceMiddleware for RequireAuthMiddleware {
     }
 }
 
-pub fn build_app_router(deps: AppDeps) -> Router {
-    let mut b = Router::builder()
-        .authenticator(deps.authenticator)
-        .register(AuthContract::serve(AuthImpl::new(deps.auth_driver)))
-        .register(TodosContract::serve(TodosImpl::new(deps.todo_repo)))
-        .register(FilesContract::serve(FilesImpl::new(deps.storage, deps.file_picker)))
-        .lifecycle(deps.lifecycle_hooks)
+pub fn router_builder(
+    authenticator: Authenticator,
+    auth_driver: Arc<dyn AuthDriver>,
+    todo_repo: Arc<dyn TodoRepo>,
+    storage: Arc<dyn StorageDriver>,
+    file_picker: Option<Arc<dyn FilePicker>>,
+) -> RouterBuilder {
+    Router::builder()
+        .authenticator(authenticator)
+        .register(AuthContract::serve(AuthImpl::new(auth_driver)))
+        .register(TodosContract::serve(TodosImpl::new(todo_repo)))
+        .register(FilesContract::serve(FilesImpl::new(storage, file_picker)))
         .on_internal_error(sanitize_and_log_internal_error)
-        .service_middleware(RequireAuthMiddleware);
-
-    if let Some(host_svc) = deps.host_service { b = b.register(host_svc); }
-    for plugin in deps.plugins { b = b.register(plugin); }
-    if let Some(broker) = deps.broker { b = b.broker(broker); }
-    b.build()
+        .service_middleware(RequireAuthMiddleware)
 }
 ```
 
@@ -408,7 +412,6 @@ pub fn build_app_router(deps: AppDeps) -> Router {
 ### Stage 1: Localhost Dev (`crates/app-server/src/bin/dev.rs` — Axum on `127.0.0.1`)
 ```rust
 use std::sync::Arc;
-use app_core::AppDeps;
 use axum::Router as AxumRouter;
 use desktop_common_ipc::{Authenticator, Principal};
 use desktop_common_ipc_ws::axum::ws_route;
@@ -418,28 +421,25 @@ async fn main() -> anyhow::Result<()> {
     // Starts isolated local media listener (signed URLs + nosniff) on 127.0.0.1:3001
     let media_origin = spawn_dev_media_server("./dev-workspace", "127.0.0.1:3001").await?;
 
-    let ipc_router = app_core::build_app_router(AppDeps {
+    let ipc_router = app_core::router_builder(
         // Principal::local("dev") sets both user_id = "dev" and tenant_id = "local"
-        authenticator: Authenticator::from_fn(|_| async { Ok(Some(Principal::local("dev"))) }),
-        auth_driver: Arc::new(DevAuthDriver::new()),
-        todo_repo: Arc::new(SqliteTodoRepo::open("./dev.db")?),
-        storage: Arc::new(LocalFsStorage::new("./dev-workspace", media_origin)),
-        file_picker: None,
-        host_service: None,
-        plugins: vec![],
-        broker: None,
-        lifecycle_hooks: Arc::new(DevLifecycleHooks::new()),
-    });
+        Authenticator::from_fn(|_| async { Ok(Some(Principal::local("dev"))) }),
+        Arc::new(DevAuthDriver::new()),
+        Arc::new(SqliteTodoRepo::open("./dev.db")?),
+        Arc::new(LocalFsStorage::new("./dev-workspace", media_origin)),
+        None,
+    )
+    .build();
+
     let app = AxumRouter::new().route("/_ipc", ws_route(ipc_router).allowed_origins(["http://localhost:5173"]));
     axum::serve(tokio::net::TcpListener::bind("127.0.0.1:3000").await?, app).await?;
     Ok(())
 }
 ```
 
-### Stage 2: Hosted SaaS (`crates/app-server/src/bin/prod.rs` — Single-Replica Default)
+### Stage 2: Hosted SaaS (`crates/app-server/src/bin/prod.rs`)
 ```rust
 use std::sync::Arc;
-use app_core::AppDeps;
 use axum::Router as AxumRouter;
 use desktop_common_ipc::{AuthContext, Authenticator, Principal, RpcResult, SessionFilter, SubscriptionFilter};
 use desktop_common_ipc_ws::axum::ws_route;
@@ -454,19 +454,16 @@ async fn verify_session(auth_ctx: AuthContext) -> RpcResult<Option<Principal>> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let ipc_router = app_core::build_app_router(AppDeps {
-        authenticator: Authenticator::from_fn(verify_session),
-        auth_driver: Arc::new(ProdAuthDriver::from_env()?),
-        todo_repo: Arc::new(PostgresTodoRepo::connect(&env_var("DATABASE_URL")?).await?),
-        storage: Arc::new(S3Storage::from_env("https://media.example.com").await?),
-        file_picker: None,
-        host_service: None,
-        plugins: vec![],
-        // Multi-replica SaaS: `Some(RedisBroker::connect(&env_var("REDIS_URL")?).await?.boxed())`
-        broker: None,
-        lifecycle_hooks: Arc::new(SaasLifecycleHooks::new()),
-    });
+    let ipc_router = app_core::router_builder(
+        Authenticator::from_fn(verify_session),
+        Arc::new(ProdAuthDriver::from_env()?),
+        Arc::new(PostgresTodoRepo::connect(&env_var("DATABASE_URL")?).await?),
+        Arc::new(S3Storage::from_env("https://media.example.com").await?),
+        None,
+    )
+    .build();
 
+    // Out-of-band / cross-replica revocations (in-request ACL mutations also call `ctx.revoke_subscriptions(...)` inline)
     let router_rev = ipc_router.clone();
     spawn_revocation_listener(move |user_id, reason| {
         let r = router_rev.clone();
@@ -476,7 +473,6 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    // Synchronously drops active subscriptions & cancels in-flight subscribe grants so no further private events deliver
     let router_acl = ipc_router.clone();
     spawn_list_acl_revocation_listener(move |tenant_id, user_id, list_id| {
         let r = router_acl.clone();
@@ -501,31 +497,31 @@ async fn main() -> anyhow::Result<()> {
 ```
 
 ### Stage 3: Embedded Desktop & Mobile Shell (`crates/app-desktop/src/main.rs` — Zero TCP)
+`shell.mount_ipc(router)` binds native in-process IPC into `shell.app_origin()` and automatically wires view-ready, boot-fatal screens, and deep-link delivery:
+
 ```rust
 use std::sync::Arc;
-use app_core::{can_close_window, on_back_requested, on_menu_save, AppDeps};
-use desktop_common_ipc::{Authenticator, Principal, Target};
+use app_core::{can_close_window, on_back_requested, on_menu_save};
+use desktop_common_ipc::{Authenticator, Principal};
 use some_shell_runtime::AppShell;
 
 fn main() -> anyhow::Result<()> {
     let shell = AppShell::builder().app_id("com.example.myapp").url_scheme("my-app").build()?;
     let expected_origin = shell.app_origin().to_owned();
 
-    let ipc_router = app_core::build_app_router(AppDeps {
+    let ipc_router = app_core::router_builder(
         // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
-        authenticator: Authenticator::from_fn(move |auth_ctx| {
+        Authenticator::from_fn(move |auth_ctx| {
             let expected = expected_origin.clone();
             async move { Ok((auth_ctx.origin() == expected).then(|| Principal::local("local"))) }
         }),
-        auth_driver: Arc::new(LocalAuthDriver::new()),
-        todo_repo: Arc::new(SqliteTodoRepo::open(shell.paths().app_data("app.db"))?),
-        storage: Arc::new(LocalFsStorage::new(shell.paths().documents(), shell.media_origin())),
-        file_picker: Some(shell.native_file_picker()),
-        host_service: Some(shell.create_boxed_host_service()),
-        plugins: vec![],
-        broker: None,
-        lifecycle_hooks: Arc::new(ShellLifecycleHooks::new(shell.handle())),
-    });
+        Arc::new(LocalAuthDriver::new()),
+        Arc::new(SqliteTodoRepo::open(shell.paths().app_data("app.db"))?),
+        Arc::new(LocalFsStorage::new(shell.paths().documents(), shell.media_origin())),
+        Some(shell.native_file_picker()),
+    )
+    .register(shell.create_boxed_host_service())
+    .build();
 
     shell.mount_ipc(ipc_router.clone()); // native in-process binding into main frame of shell.app_origin() (zero TCP)
 
@@ -544,11 +540,6 @@ fn main() -> anyhow::Result<()> {
     shell.on_back_requested(move || {
         let r = r_back.clone();
         async move { on_back_requested(&r, "local").await.unwrap_or(false) }
-    });
-
-    let (sh, r) = (shell.handle(), ipc_router.clone());
-    shell.on_deep_link(move |raw| {
-        r.enqueue_deep_link(Target::view("local", &sh.resolve_or_create_primary_view()), sh.normalize_deep_link(&raw));
     });
 
     shell.run()?;
@@ -613,7 +604,7 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
 
     let upload = tokio::spawn({
         let (handle, cancel) = (handle.clone(), cancel.clone());
-        async move { files.write_stream(WriteStreamReq { handle }, rx, &cancel).await }
+        async move { files.write_stream(WriteStreamReq { handle }, rx).with_cancel(&cancel).await }
     });
 
     tx.send(Bytes::from_static(b"partial")).await.unwrap();

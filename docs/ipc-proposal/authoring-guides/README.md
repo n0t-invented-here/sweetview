@@ -27,7 +27,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 2. **Zero Local TCP in Desktop / Mobile:** Embedded shells inject their native in-process binding strictly into the top-level main frame for `shell.appOrigin` before page JS executes. WebSockets are used **only** outside the desktop shell (standalone browsers in dev/SaaS, or explicit outbound remote cloud peers in hybrid apps) — and frontend code never installs or imports a transport package.
 3. **Composable Per-Service Contracts (No Monolithic `AppContract`):** Connections (`createIpc`) and backend routers (`createRouter` / `Router`) are completely decoupled from any single central app manifest. Feature packages, UI libraries, and plugins define, version, register (`router.register(...)`), and bind (`ipc.use(service)`) their own service contracts independently.
 4. **Zero Framework Sniffing:** App code never checks `window.__SHELL__` or `navigator.userAgent`. `createIpc()` binds automatically to any host-injected native transport (and falls back to `fallbackUrl` only when running standalone in a browser).
-5. **YAGNI Complexity Belongs in the Library, Not App Code:** Backpressure, cancellation, reconnect re-subscription, auto-acked deep links, iframe `MessagePort` handshakes, and snapshot-vs-signal buffering live inside `@mrowr/desktop-common-ipc` so app code stays tiny and readable.
+5. **YAGNI Complexity Belongs in the Library, Not App Code:** Backpressure, cancellation, reconnect re-subscription, shell view-lifecycle/deep-link wiring, auto-acked deep links, iframe `MessagePort` handshakes, and snapshot-vs-signal buffering live inside `@mrowr/desktop-common-ipc` so app code stays tiny and readable.
 
 ---
 
@@ -37,8 +37,9 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 | :--- | :--- | :--- | :--- |
 | **Core IPC + Contracts + `hostService` + Browser Client + Testing** | `@mrowr/desktop-common-ipc` | `desktop-common-ipc` | App frontend & backend |
 | **WebSocket Server Adapter** | `@mrowr/desktop-common-ipc-ws` | `desktop-common-ipc-ws` | **HTTP/WS app server only** (`apps/server`) |
-| **Multi-Replica Broker (optional, SaaS scale)** | `@mrowr/desktop-common-ipc-redis` | `desktop-common-ipc-redis` | Multi-replica SaaS server only |
 | **Native Webview Binding** | `@mrowr/desktop-common-ipc-webview` | `desktop-common-ipc-webview` | **Desktop/mobile shell only** (never imported by app code) |
+
+*(Multi-replica SaaS deployments can optionally attach a shared pub/sub broker via `createRouter({ broker })` / `Router::builder().broker(...)`.)*
 
 ---
 
@@ -63,14 +64,15 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 
 Every connected view receives an `EndpointId` (`viewId`, `docId`, `windowId`, `frameId`, `viewKind`: `'window' | 'tab' | 'dialog' | 'iframe'`, `origin`).
 
-- **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(every top-level view in the window, including loading/disconnected/crashed views, excluding iframes)*, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `router.revokeSubscriptions(...)` synchronously drops matching live subscriptions and cancels in-flight subscribe grants when entity ACLs change mid-session.
-- **Iframes:** Parent validates distinct origin during render, mounts `<iframe key={resolved.href} sandbox="allow-scripts" />`, and calls `ipc.attachIframe(el, { allow: [allowService(todosService, ...)] })` (opaque sandbox is the default; passing `allowSameOrigin: true` is an explicit opt-in downgrade). The child declares `createIpc({ mode: 'iframe', parentOrigins })` and binds only the services it uses via `pluginIpc.use(todosService)`. The library verifies the initial loaded document and `event.source === el.contentWindow` before granting a `MessagePort`, permanently revokes the grant on any navigation/redirect, and enforces the allowlist server-side.
+- **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(every top-level view in the window, including loading/disconnected/crashed views, excluding iframes)*, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `ctx.revokeSubscriptions(...)` / `router.revokeSubscriptions(...)` drops matching live subscriptions and cancels in-flight subscribe grants on this replica before resolving (invoke immediately after committing an ACL revocation so no further private events deliver on the local replica, and broadcast to peers in multi-replica deployments).
+- **Dialogs:** `host.awaitViewClosed({ viewId })` returns the dialog's terminal result retained by the host for its authorized opener, preventing lost-wakeup races if the dialog closes immediately after `openView`.
+- **Iframes:** Parent validates distinct origin during render, mounts `<iframe key={resolved.href} sandbox="allow-scripts" />`, and calls `ipc.attachIframe(el, { allow: [allowService(todosService, ...)] })` (opaque sandbox is the default; passing `allowSameOrigin: true` is an explicit opt-in downgrade). The child declares `createIpc({ mode: 'iframe', parentOrigins })` and binds only the services it uses via `pluginIpc.use(todosService)`. The library binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any `load`/navigation/redirect, and enforces the allowlist server-side.
 
 ---
 
 ## Reserved Bridges (Consistent API Across Every Transport)
 
-All local/reserved `.on.*` hooks return `() => void`; all parameterized server signals return a `Subscription` (`{ ready: Promise<void>, onError(cb), unsubscribe() }`):
+All local/reserved `.on.*` hooks return `() => void`; all parameterized server signals return a `Subscription` (`{ ready: Promise<void>, unsubscribe(): void }`):
 
 ```ts
 interface AppRoute { path: string; query: string; hash: string } // `query` starts with `?`, `hash` with `#` when non-empty
@@ -93,7 +95,7 @@ interface CapabilitiesBridge {
 interface SessionBridge {
   readonly ready: boolean;
   readonly current: { userId: string | null; tenantId: string | null; roles: readonly string[] } | null;
-  reauthenticate(opts: { token?: string; reconnect?: boolean }): Promise<void>;
+  reauthenticate(): Promise<void>; // re-runs `authProvider` / refreshes cookies and updates session
   readonly on: { change(cb: () => void): () => void; revoked(cb: (reason: string) => void): () => void };
 }
 interface EndpointBridge {
@@ -109,5 +111,5 @@ interface EndpointBridge {
 | Stage | Frontend | Backend Host | Auth & Storage | UI / Service Changes |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Localhost Dev** | `@mrowr/desktop-common-ipc` (`fallbackUrl: '/_ipc'`, Vite proxy) | Bun / Rust WS server on `127.0.0.1` (default-deny origin) | Dev principal, local SQLite/FS | Baseline |
-| **2. Hosted SaaS** | Same `fallbackUrl: '/_ipc'` (`wss://` auto-resolved) | Same router behind HTTPS/WSS (single-replica default; optional Redis broker) | Anonymous → cookie/token auth, Postgres, S3 | **0 lines** |
+| **2. Hosted SaaS** | Same `fallbackUrl: '/_ipc'` (`wss://` auto-resolved) | Same router behind HTTPS/WSS | Anonymous → cookie/token auth, Postgres, S3 | **0 lines** |
 | **3. Desktop / Mobile** | Host-injected native binding (**zero TCP**, `fallbackUrl` ignored, `shell.appOrigin` with path routing) | Same router via `shell.mountIpc` *(Bun desktop; Rust desktop & mobile)* | Local principal (or hybrid `cloudIpc`), SQLite/FS, optional `hostService` | **0 lines** |
