@@ -1,45 +1,76 @@
 # Frontend Authoring Guide (`@mrowr/desktop-common-ipc`)
 
-Build your web UI once against `@mrowr/desktop-common-ipc`. The exact same components run unchanged on `localhost` (WebSockets), hosted SaaS (`wss://`), embedded desktop/mobile shells (native in-process bindings — **zero TCP**), sandboxed iframes, and in-memory unit tests.
+Build your web UI once against `@mrowr/desktop-common-ipc`. The exact same components and feature packages run unchanged on `localhost`, hosted SaaS, embedded desktop/mobile shells (native in-process bindings — **zero TCP**), sandboxed iframes, and in-memory unit tests — with **zero transport imports** and **no monolithic app contract**.
 
 ---
 
-## 1. One-File Bootstrap (`src/ipc.ts`)
+## 1. Connection Bootstrap & Composable Service Contracts
+
+Install **one** package on the frontend:
 
 ```bash
-bun add @mrowr/desktop-common-ipc @mrowr/desktop-common-ipc-ws
+bun add @mrowr/desktop-common-ipc
 ```
 
-> Never install or import a webview package (`@mrowr/desktop-common-ipc-webview`). Desktop/mobile shells inject their native transport automatically before your bundle runs.
+> Never install or import a transport or webview package (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code. Desktop/mobile shells inject their native transport automatically before your bundle runs, and the core client uses the browser's built-in `WebSocket` automatically when running standalone in a browser.
 
-`src/ipc.ts` is the **only** frontend file that knows WebSockets exist:
+### Connection Only (`src/ipc.ts`)
+`src/ipc.ts` configures only the connection — it does **not** import or couple to any app service contracts:
 
 ```ts
 // src/ipc.ts
-import { createIpc } from '@mrowr/desktop-common-ipc';
-import { wsTransport } from '@mrowr/desktop-common-ipc-ws';
-import { appContract } from '@my-app/contract'; // shared TS contract or Rust-generated contract
+import { createIpc, hostService } from '@mrowr/desktop-common-ipc';
 
-export const ipc = createIpc(appContract, {
+export const ipc = createIpc({
   authProvider: () => ({ token: getInMemoryAccessToken() }), // return {} for HttpOnly cookies
-  fallback: () => wsTransport({ url: '/_ipc' }),             // skipped when host transport is injected
+  // Used ONLY in standalone browsers (dev/SaaS); ignored when a desktop/mobile shell injects native IPC.
+  // Desktop-only apps can omit `fallbackUrl` entirely so `createIpc()` fails closed outside a shell.
+  fallbackUrl: '/_ipc',
 });
 
-export const { auth, todos, files, host, lifecycle, capabilities, session, endpoint } = ipc;
+export const host = ipc.use(hostService); // framework-owned optional host bridge (no app-contract coupling)
+export const { lifecycle, capabilities, session, endpoint } = ipc;
 ```
 
-- **Desktop / mobile:** Shell pre-registers the native in-process transport on `shell.appOrigin` → `fallback` never runs, zero TCP ports.
-- **Localhost / SaaS:** `fallback()` connects to `/_ipc` (`ws://` via Vite proxy in dev; `wss://` in prod). Proxy `/_ipc` in `vite.config.ts` (`server.proxy['/_ipc'] = { target: 'http://127.0.0.1:3000', ws: true }`).
-- **Lazy connect:** Importing `@/ipc` in tests never opens a socket; the first call, subscription, `lifecycle.ready()`, or `session.on.change` subscription initiates the handshake automatically.
+- **Desktop / mobile:** Shell pre-registers the native in-process binding on `shell.appOrigin` → `fallbackUrl` is ignored, zero TCP ports.
+- **Standalone browser (localhost / SaaS):** Connects to `/_ipc` automatically (`ws://` via Vite proxy in dev; `wss://` in prod). Proxy `/_ipc` in `vite.config.ts` (`server.proxy['/_ipc'] = { target: 'http://127.0.0.1:3000', ws: true }`).
+- **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, subscription, `lifecycle.ready()`, or `session.on.change` subscription initiates the handshake automatically.
+
+### Bind Services Per Feature, Package, or Plugin (`ipc.use(...)`)
+Any feature module, reusable UI library, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
+
+```ts
+// features/todos/ipc.ts (or inside a standalone @my-org/todos-ui package)
+import { todosService } from '@my-app/todos-contract';
+import { ipc } from '@/ipc';
+
+export const todos = ipc.use(todosService);
+```
+
+```ts
+// features/files/ipc.ts
+import { filesService } from '@my-app/files-contract';
+import { ipc } from '@/ipc';
+
+export const files = ipc.use(filesService);
+```
+
+```ts
+// features/auth/ipc.ts
+import { authService } from '@my-app/auth-contract';
+import { ipc } from '@/ipc';
+
+export const auth = ipc.use(authService);
+```
 
 ---
 
 ## 2. RPC Calls (Request / Response)
 
-Domain proxies are synchronous and typed — no React Context providers, no top-level `await`, no `if (!todos) return` null guards. Early calls queue briefly until the handshake completes.
+Early calls queue briefly until the handshake completes:
 
 ```ts
-import { todos } from '@/ipc';
+import { todos } from '@/features/todos/ipc';
 
 // Always pass a single named request object (never positional args)
 const list = await todos.createList({ name: 'Groceries' });
@@ -60,8 +91,8 @@ Streams deliver raw `Uint8Array` chunks (never base64) with automatic pull backp
 ### Download & Upload Streams
 ```ts
 import { fromReadableStream } from '@mrowr/desktop-common-ipc';
-import { files } from '@/ipc';
-import type { ResourceHandle } from '@my-app/contract';
+import type { ResourceHandle } from '@my-app/files-contract';
+import { files } from '@/features/files/ipc';
 
 // Server -> Client download (O(chunk) memory)
 for await (const chunk of files.readStream({ handle }, { signal })) {
@@ -106,8 +137,8 @@ For live-synced lists/documents, use the SDK's built-in `useSyncedResource` help
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
-import type { ListChangeEvent, TodoItem } from '@my-app/contract';
-import { todos } from '@/ipc';
+import type { ListChangeEvent, TodoItem } from '@my-app/todos-contract';
+import { todos } from '@/features/todos/ipc';
 
 function applyListChange(items: TodoItem[], ev: ListChangeEvent): TodoItem[] {
   switch (ev.kind) {
@@ -137,10 +168,11 @@ export function TodoListView({ listId }: { listId: string }) {
 
 ## 5. Reverse Calls (Host / Server → Client)
 
-Register client handlers under `.handle`. Multi-handler behavior is defined by the contract (`single`, LIFO `stack` for `saveRequested`/`backRequested`, or `all` returning `Output[]` for `beforeClose`). Keep React callbacks behind a ref so handlers don't churn on keystrokes:
+Register client handlers under `.handle`. Multi-handler behavior is defined by the service contract (`single`, LIFO `stack` for `saveRequested`/`backRequested`, or `all` returning `Output[]` for `beforeClose`). Keep React callbacks behind a ref so handlers don't churn on keystrokes:
 
 ```tsx
 import { useEffect, useRef } from 'react';
+import { hostService } from '@mrowr/desktop-common-ipc';
 import { capabilities, host } from '@/ipc';
 
 export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow: () => Promise<void> }) {
@@ -159,7 +191,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 
     // Browser-only fallback when the host doesn't advertise native `host.beforeClose`
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!capabilities.has('host', 'beforeClose') && ref.current.isDirty) e.preventDefault();
+      if (!capabilities.has(hostService, 'beforeClose') && ref.current.isDirty) e.preventDefault();
     };
     window.addEventListener('beforeunload', onBeforeUnload);
 
@@ -216,7 +248,8 @@ Unauthenticated SaaS users connect cleanly as anonymous (`session.current.userId
 ```tsx
 import { useEffect, useSyncExternalStore } from 'react';
 import { useNavigate } from 'react-router';
-import { auth, lifecycle, session } from '@/ipc';
+import { lifecycle, session } from '@/ipc';
+import { auth } from '@/features/auth/ipc';
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const navigate = useNavigate();
@@ -262,18 +295,20 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
 ## 7. Reactive Capabilities & Browser User Activation
 
-Read capabilities reactively (`useCapability`) so UI updates when the handshake finishes or auth changes, and check `capabilities.has(...)` synchronously **before any `await`** in click handlers so browser `<input type="file">`, `window.open`, and `navigator.clipboard` keep transient user activation:
+Pass the service contract directly to `useCapability` and `capabilities.has` for full member autocomplete without a central app contract. Check `capabilities.has(...)` synchronously **before any `await`** in click handlers so browser `<input type="file">`, `window.open`, and `navigator.clipboard` keep transient user activation:
 
 ```tsx
 import { useCapability } from '@mrowr/desktop-common-ipc/react';
-import { capabilities, files, ipc } from '@/ipc';
+import { filesService } from '@my-app/files-contract';
+import { capabilities, ipc } from '@/ipc';
+import { files } from '@/features/files/ipc';
 
 export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void }) {
-  const canUseNativePicker = useCapability(ipc, 'files', 'pickFile');
+  const canUseNativePicker = useCapability(ipc, filesService, 'pickFile');
 
   const handleOpen = async () => {
     // Check live capability synchronously BEFORE any `await` to preserve browser user activation
-    if (capabilities.has('files', 'pickFile')) {
+    if (capabilities.has(filesService, 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
       if (!picked.cancelled) onLoaded((await files.readText({ handle: picked.handles[0] })).text);
       return;
@@ -290,7 +325,7 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
 }
 ```
 
-For native OS drag-and-drop, gate on `useCapability(ipc, 'host', 'filesDropped')` and subscribe to `host.on.filesDropped({}, ({ handles }) => ...)` (routed only to the drop-target view); otherwise handle HTML5 `onDrop` via `uploadBrowserFile(...)`.
+For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDropped')` and subscribe to `host.on.filesDropped({}, ({ handles }) => ...)` (routed only to the drop-target view); otherwise handle HTML5 `onDrop` via `uploadBrowserFile(...)`.
 
 ---
 
@@ -300,8 +335,11 @@ For native OS drag-and-drop, gate on `useCapability(ipc, 'host', 'filesDropped')
 Read `endpoint.current` reactively (`useSyncExternalStore(endpoint.on.change, () => endpoint.current)`). To open a dialog and await its result without lost-wakeup races:
 
 ```ts
+import { hostService } from '@mrowr/desktop-common-ipc';
+import { capabilities, host } from '@/ipc';
+
 async function openQuickAdd(signal: AbortSignal) {
-  if (!capabilities.has('host', 'openView')) return openInPageModal();
+  if (!capabilities.has(hostService, 'openView')) return openInPageModal();
   const { viewId } = await host.openView({ route: '/quick-add', target: 'dialog' });
   return (await host.awaitViewClosed({ viewId }, { signal })).result;
 }
@@ -314,6 +352,11 @@ await host.closeView({ result: { createdListId: list.id } });
 Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default (`allowOpaqueOrigin: true` matches `sandbox="allow-scripts"`'s `'null'` origin) so plugins cannot touch `window.parent` or parent cookies. `ipc.attachIframe` verifies `event.source === el.contentWindow`, binds the grant to the loaded document, immediately revokes and re-handshakes on any iframe navigation/redirect, and enforces the allowlist server-side:
 
 ```tsx
+import { useEffect, useRef } from 'react';
+import { allowService } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+import { ipc } from '@/ipc';
+
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const resolved = new URL(src, window.location.href);
@@ -326,7 +369,7 @@ export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: 
     return ipc.attachIframe(iframeRef.current, {
       allowOpaqueOrigin: true,
       frameLabel: 'plugin-preview',
-      allow: { todos: { calls: ['listLists', 'listItems'], signals: ['listChanged'] } },
+      allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
     });
   }, [src, pluginOrigin]);
 
@@ -334,24 +377,34 @@ export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: 
 }
 ```
 
-Inside the plugin iframe, declare `mode: 'iframe'` so it waits for the parent `MessagePort` instead of falling back to WebSockets:
+Inside the plugin iframe, declare `mode: 'iframe'` so it waits for the parent `MessagePort` and binds only the services it needs:
 
 ```ts
-export const pluginIpc = createIpc(appContract, {
+import { createIpc } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+
+export const pluginIpc = createIpc({
   mode: 'iframe',
   parentOrigins: [import.meta.env.VITE_HOST_ORIGIN, 'https://app.example.com'].filter(Boolean),
 });
+export const todos = pluginIpc.use(todosService);
 ```
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
-A desktop/mobile app talking to local native services AND a remote cloud backend creates two typed clients — zero local TCP. Passing an explicit `transport` overrides any host-injected native binding, and the cloud WS server explicitly allowlists the desktop `shell.appOrigin` alongside token auth:
+A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the desktop `shell.appOrigin` alongside token auth:
 
 ```ts
-export const hostIpc = createIpc(hostContract); // native webview only; fails closed if absent
-export const cloudIpc = createIpc(cloudContract, {
+import { createIpc, hostService } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+
+export const hostIpc = createIpc(); // native webview only; fails closed if absent
+export const cloudIpc = createIpc({
+  url: 'wss://api.example.com/_ipc', // explicit remote peer (overrides injected native binding)
   authProvider: () => ({ token: getInMemoryAccessToken() }),
-  transport: wsTransport({ url: 'wss://api.example.com/_ipc' }), // overrides injected native binding
 });
+
+export const host = hostIpc.use(hostService);
+export const cloudTodos = cloudIpc.use(todosService);
 ```
 
 ---
@@ -373,15 +426,15 @@ try {
 ```
 
 ```ts
-// Parallel unit tests — real router + real client in memory (< 10ms, zero sockets)
+// Parallel unit tests — mock only the service under test (< 10ms, zero sockets)
 import { test, expect } from 'bun:test';
 import { createIpc } from '@mrowr/desktop-common-ipc';
 import { createMemoryPair, createMockRouter } from '@mrowr/desktop-common-ipc/testing';
-import { appContract } from '@my-app/contract';
+import { todosService } from '@my-app/todos-contract';
 
 test('creates a list and receives signal', async () => {
-  const router = createMockRouter(appContract, {
-    todos: {
+  const router = createMockRouter().register(todosService, {
+    calls: {
       async createList({ name }, ctx) {
         const list = { id: '2', name, itemCount: 0 };
         // In real services, use ctx.emitTo(Target.user(ctx.auth.userId!), ...) for private lists
@@ -393,13 +446,14 @@ test('creates a list and receives signal', async () => {
 
   const pair = createMemoryPair();
   pair.mountServer(router);
-  const client = createIpc(appContract, { transport: pair.clientTransport });
+  const client = createIpc({ transport: pair.clientTransport });
+  const todos = client.use(todosService);
 
   const seen: string[] = [];
-  const sub = client.todos.on.listAdded({}, ({ list }) => seen.push(list.name));
+  const sub = todos.on.listAdded({}, ({ list }) => seen.push(list.name));
   await sub.ready;
 
-  expect((await client.todos.createList({ name: 'Groceries' })).name).toBe('Groceries');
+  expect((await todos.createList({ name: 'Groceries' })).name).toBe('Groceries');
   await router.flushSignals();
   expect(seen).toEqual(['Groceries']);
 
@@ -412,9 +466,9 @@ test('creates a list and receives signal', async () => {
 
 ## 10. Rules & Anti-Patterns
 
-- **DO** keep `createIpc` + `wsTransport` in `src/ipc.ts` only; import domain proxies everywhere else.
-- **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` for reactive capabilities, and `host.awaitViewClosed` for modal dialog results.
+- **DO** keep `createIpc(...)` in `src/ipc.ts` and bind services per feature/package via `ipc.use(serviceContract)`.
+- **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability(ipc, serviceContract, member)` for reactive capabilities, and `host.awaitViewClosed` for modal dialog results.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
-- **DO NOT** import `@mrowr/desktop-common-ipc-webview` or sniff shell globals (`window.__...`, `navigator.userAgent`).
+- **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO NOT** combine `sandbox="allow-scripts allow-same-origin"` with same-origin plugins.
-- **DO NOT** redirect `FORBIDDEN` to `/login`, or register `beforeunload` unconditionally when `capabilities.has('host', 'beforeClose')` is `true`.
+- **DO NOT** redirect `FORBIDDEN` to `/login`, or register `beforeunload` unconditionally when `capabilities.has(hostService, 'beforeClose')` is `true`.

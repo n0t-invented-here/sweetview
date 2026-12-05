@@ -1,38 +1,40 @@
 # Backend Authoring Guide — Bun / TypeScript (`@mrowr/desktop-common-ipc`)
 
-Author your TypeScript backend once (**Bun** primary; **Node.js** compatible). The exact same contract and domain services run on `localhost` (Bun WebSockets), hosted multi-tenant SaaS (`wss://`), embedded desktop shells (in-process — **zero TCP**), and in-memory `bun test` suites.
+Author your TypeScript backend once (**Bun** primary; **Node.js** compatible). Independent, composable service contracts and pure domain services run unchanged on `localhost` (Bun WebSockets), hosted multi-tenant SaaS (`wss://`), embedded desktop shells (in-process — **zero TCP**), and in-memory `bun test` suites.
 
-> **Portability Note:** Keep `@my-app/core` on standard Web APIs (`crypto.subtle`, `AbortSignal`, `Uint8Array`) instead of Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`) so it runs under Bun, Node, and embedded JS runtimes. For embedded **mobile (iOS/Android)** backends, use the [Rust Backend Authoring Guide](./backend-authoring-rust.md).
+> **Portability Note:** Keep domain service packages on standard Web APIs (`crypto.subtle`, `AbortSignal`, `Uint8Array`) instead of Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`) so they run under Bun, Node, and embedded JS runtimes. For embedded **mobile (iOS/Android)** backends, use the [Rust Backend Authoring Guide](./backend-authoring-rust.md).
 
 ---
 
-## 1. Monorepo Layout (Zero Codegen)
+## 1. Composable Monorepo Layout (Zero Codegen, No Monolith)
 
-Frontend and backend import `@my-app/contract` directly:
+Each domain feature or plugin can own its own contract package — frontend and backend import only the contracts they use (or group them in one folder for small apps):
 
 ```text
 packages/
-  contract/        # @my-app/contract — schemas, services, errors (no I/O)
-  core/            # @my-app/core — pure domain services & router (no WS, no shell)
+  auth-contract/   # @my-app/auth-contract  — independent auth service contract (no I/O)
+  todos-contract/  # @my-app/todos-contract — independent todos service contract (no I/O)
+  files-contract/  # @my-app/files-contract — independent files service contract (no I/O)
+  core/            # @my-app/core — pure domain services & router composition (no WS, no shell)
 apps/
-  web/             # Vite frontend
+  web/             # Vite frontend (depends ONLY on @mrowr/desktop-common-ipc + feature contracts)
   server/          # Bun WS server for localhost & SaaS (@mrowr/desktop-common-ipc-ws)
   desktop/         # Desktop shell entrypoint (in-process mount; zero TCP)
 ```
 
 ```bash
-bun add @mrowr/desktop-common-ipc zod                  # packages/contract & packages/core
-bun add @mrowr/desktop-common-ipc-ws                   # apps/server only (+ optional -redis for multi-replica SaaS)
+bun add @mrowr/desktop-common-ipc zod                  # contract packages & packages/core
+bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY (+ optional -redis for multi-replica SaaS)
 ```
 
 ---
 
-## 2. Defining Contracts (`packages/contract`)
+## 2. Defining Independent Service Contracts
 
-Contracts use the portable Zod 4 / Standard Schema subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.trimmedString(...)`). `defineService` makes request objects strict/closed, measures string lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
+Each service contract is self-contained with its own namespace and major version (`defineService(name, { version, ... })`), using the portable Zod 4 / Standard Schema subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.trimmedString(...)`). `defineService` makes request objects strict/closed, measures string lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
 
 ```ts
-// packages/contract/src/todos.ts
+// packages/todos-contract/src/index.ts
 import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
@@ -58,7 +60,8 @@ export const ListChangeEvent = z.discriminatedUnion('kind', [
 ]);
 export type ListChangeEvent = z.infer<typeof ListChangeEvent>;
 
-export const todosService = defineService({
+export const todosService = defineService('todos', {
+  version: '1',
   errors: {
     LIST_LIMIT_REACHED: z.object({ max: t.int53({ min: 1 }) }),
   },
@@ -79,14 +82,15 @@ export const todosService = defineService({
 
 ### Handle-Based Files, Auth & Optional `hostService`
 ```ts
-// packages/contract/src/files.ts
+// packages/files-contract/src/index.ts
 import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
 export const ResourceHandle = z.string().brand<'ResourceHandle'>();
 export type ResourceHandle = z.infer<typeof ResourceHandle>;
 
-export const filesService = defineService({
+export const filesService = defineService('files', {
+  version: '1',
   calls: {
     pickFile: {
       optionalCapability: true, // required methods remain compile-time exhaustive
@@ -106,34 +110,20 @@ export const filesService = defineService({
   },
 });
 
-// packages/contract/src/auth.ts
+// packages/auth-contract/src/index.ts
 import { defineService } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
-export const authService = defineService({
+export const authService = defineService('auth', {
+  version: '1',
   calls: {
     signIn:  { input: z.object({ email: z.string().min(3), password: z.string().min(8) }), output: z.object({ token: z.string() }) },
     signOut: {},
   },
 });
-
-// packages/contract/src/index.ts
-import { defineContract, hostService } from '@mrowr/desktop-common-ipc';
-import { authService } from './auth';
-import { todosService } from './todos';
-import { filesService } from './files';
-
-export const appContract = defineContract({
-  version: '1.0',
-  services: { auth: authService, todos: todosService, files: filesService, host: hostService },
-});
-export type AppContract = typeof appContract;
-export * from './auth';
-export * from './todos';
-export * from './files';
 ```
 
-*(Framework-owned `hostService` is marked `optionalCapability: true` at service level and defines `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`].)*
+*(Framework-owned `hostService` is imported directly from `@mrowr/desktop-common-ipc` as an independent optional service defining `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`]. No central `appContract` wrapper is needed anywhere.)*
 
 ---
 
@@ -144,7 +134,7 @@ Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enf
 ```ts
 // packages/core/src/services/todos.ts
 import { createService, RpcError, Target } from '@mrowr/desktop-common-ipc';
-import { todosService } from '@my-app/contract';
+import { todosService } from '@my-app/todos-contract';
 import type { TodoRepo } from '../repos/todo-repo';
 
 export function makeTodosService(repo: TodoRepo, logger: Logger) {
@@ -204,8 +194,8 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
 ### Streams, Handles & Capability Filtering
 ```ts
 // packages/core/src/services/files.ts
-import { createService, abortable, RpcError } from '@mrowr/desktop-common-ipc';
-import { filesService } from '@my-app/contract';
+import { createService, abortable } from '@mrowr/desktop-common-ipc';
+import { filesService } from '@my-app/files-contract';
 import type { StorageDriver } from '../storage';
 
 export function makeFilesService(storage: StorageDriver) {
@@ -259,24 +249,24 @@ export function makeFilesService(storage: StorageDriver) {
 
 ---
 
-## 4. Reverse Calls & Router Composition
+## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Target.window` targets top-level views only (excluding untrusted iframes), and the library tracks active window tabs so unresponsive/crashed tabs surface as fail-closed errors:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass the service contract (`hostService`) directly, so they stay reusable across apps and packages. `Target.window` targets top-level views only (excluding untrusted iframes), and the library tracks active window tabs so unresponsive/crashed tabs surface as fail-closed errors:
 
 ```ts
-import { isRpcError, Target } from '@mrowr/desktop-common-ipc';
+import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
 
-export async function onMenuSave(router: AppRouter, userId: string): Promise<boolean> {
+export async function onMenuSave(router: Router, userId: string): Promise<boolean> {
   try {
-    return (await router.callClient(Target.activePrimary(userId), 'host', 'saveRequested', undefined, { timeoutMs: 2_000 })).handled;
+    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', undefined, { timeoutMs: 2_000 })).handled;
   } catch (err) {
     if (isRpcError(err, 'NO_HANDLER')) return false;
     throw err;
   }
 }
 
-export async function canCloseWindow(router: AppRouter, userId: string, windowId: string) {
-  const results = await router.callClients(Target.window(userId, windowId), 'host', 'beforeClose', undefined, { timeoutMs: 3_000 });
+export async function canCloseWindow(router: Router, userId: string, windowId: string) {
+  const results = await router.callClients(Target.window(userId, windowId), hostService, 'beforeClose', undefined, { timeoutMs: 3_000 });
   const reasons: string[] = [];
   for (const entry of results) {
     if (entry.ok) {
@@ -289,20 +279,15 @@ export async function canCloseWindow(router: AppRouter, userId: string, windowId
 }
 ```
 
+Compose any combination of core services, feature modules, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
+
 ```ts
 // packages/core/src/router.ts
 import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
-import { appContract } from '@my-app/contract';
 
 export function buildAppRouter(deps: AppDeps) {
-  return createRouter(appContract, {
+  const router = createRouter({
     authenticate: deps.authenticate, // returns Principal, Principal.anonymous(), or null (reject)
-    services: {
-      auth: makeAuthService(deps.authDriver),
-      todos: makeTodosService(deps.todoRepo, deps.logger),
-      files: makeFilesService(deps.storage),
-      host: deps.hostService,        // optional: omitted in SaaS
-    },
     broker: deps.broker,             // optional Redis/NATS broker for multi-replica SaaS
     lifecycle: {
       onReady: (ctx) => deps.onViewReady?.(ctx.endpoint),
@@ -320,7 +305,14 @@ export function buildAppRouter(deps: AppDeps) {
         return next();
       },
     ],
-  });
+  })
+    .register(makeAuthService(deps.authDriver))
+    .register(makeTodosService(deps.todoRepo, deps.logger))
+    .register(makeFilesService(deps.storage));
+
+  if (deps.hostService) router.register(deps.hostService); // omitted in SaaS
+  for (const plugin of deps.plugins ?? []) router.register(plugin);
+  return router;
 }
 ```
 
@@ -429,7 +421,7 @@ shell.start();
 import { test, expect } from 'bun:test';
 import { createIpc } from '@mrowr/desktop-common-ipc';
 import { createMemoryPair } from '@mrowr/desktop-common-ipc/testing';
-import { appContract } from '@my-app/contract';
+import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 
 test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-tenant Bob do not', async () => {
@@ -448,28 +440,28 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
   const bob     = createMemoryPair({ auth: { userId: 'bob',     tenantId: 't2', roles: ['owner'] } });
   for (const p of [alice1, alice2, charlie, bob]) p.mountServer(router);
 
-  const [cA1, cA2, cCh, cBob] = [alice1, alice2, charlie, bob].map((p) =>
-    createIpc(appContract, { transport: p.clientTransport }),
+  const [tA1, tA2, tCh, tBob] = [alice1, alice2, charlie, bob].map((p) =>
+    createIpc({ transport: p.clientTransport }).use(todosService),
   );
 
   const a2Lists: string[] = [];
   const chLists: string[] = [];
   await Promise.all([
-    cA2.todos.on.listAdded({}, ({ list }) => a2Lists.push(list.name)).ready,
-    cCh.todos.on.listAdded({}, ({ list }) => chLists.push(list.name)).ready,
+    tA2.on.listAdded({}, ({ list }) => a2Lists.push(list.name)).ready,
+    tCh.on.listAdded({}, ({ list }) => chLists.push(list.name)).ready,
   ]);
 
-  const list = await cA1.todos.createList({ name: 'Private' });
+  const list = await tA1.createList({ name: 'Private' });
   await router.flushSignals();
   expect(a2Lists).toEqual(['Private']);
   expect(chLists).toEqual([]);
 
   const a2Items: string[] = [];
-  await cA2.todos.on.listChanged({ listId: list.id }, (ev) => a2Items.push(ev.item.text)).ready;
-  await expect(cCh.todos.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
-  await expect(cBob.todos.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  await tA2.on.listChanged({ listId: list.id }, (ev) => a2Items.push(ev.item.text)).ready;
+  await expect(tCh.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  await expect(tBob.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-  await cA1.todos.addItem({ listId: list.id, text: 'Secret' });
+  await tA1.addItem({ listId: list.id, text: 'Secret' });
   await router.flushSignals();
   expect(a2Items).toEqual(['Secret']);
 });
@@ -479,7 +471,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 
 ## 7. Rules & Anti-Patterns
 
-- **DO** keep `@my-app/contract` and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`).
+- **DO** keep service contracts independent (`defineService(name, { version, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
+- **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`).
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, and fail closed on `beforeClose` (only `NO_HANDLER` means unguarded).
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.

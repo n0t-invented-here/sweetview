@@ -1,25 +1,29 @@
 # Backend Authoring Guide — Rust (`desktop-common-ipc`)
 
-Author your Rust backend once against `desktop-common-ipc`. The exact same trait contracts and pure Rust services run on `localhost` (Axum WebSockets), hosted multi-tenant SaaS (`wss://`), embedded **desktop and mobile** shells (in-process — **zero TCP**), and in-memory `cargo test` suites — while automatically exporting `@my-app/contract` for the [Frontend Authoring Guide](./frontend-authoring.md).
+Author your Rust backend once against `desktop-common-ipc`. Independent, trait-first service contracts and pure Rust services compose onto a non-generic `Router` that runs unchanged on `localhost` (Axum WebSockets), hosted multi-tenant SaaS (`wss://`), embedded **desktop and mobile** shells (in-process — **zero TCP**), and in-memory `cargo test` suites — while automatically exporting independent TS service contracts for the [Frontend Authoring Guide](./frontend-authoring.md).
 
 ---
 
-## 1. Workspace Layout & Crates
+## 1. Composable Workspace Layout & Crates
+
+Each domain feature or plugin can own its own contract crate — or keep multiple services in one workspace crate without any central `AppContract` monolith:
 
 ```text
 Cargo.toml
 crates/
-  app-contract/          # DTOs, service traits, signal/client-call structs + TS exporter
-  app-core/              # Pure Rust services & router (no Axum, no shell)
+  todos-contract/        # Independent todos DTOs, trait, signals + TS export
+  files-contract/        # Independent files DTOs, trait + TS export
+  auth-contract/         # Independent auth DTOs, trait + TS export
+  app-core/              # Pure Rust services & router composition (no Axum, no shell)
   app-server/            # Binary for localhost & SaaS (Axum + desktop-common-ipc-ws)
   app-desktop/           # Desktop/mobile shell binary (in-process mount; zero TCP)
 web/
-  packages/contract/     # Generated @my-app/contract (TS types + runtime descriptors)
+  packages/              # Generated per-service TS contracts (@my-app/*-contract)
   apps/web/              # Frontend app (identical to the Bun-backed frontend)
 ```
 
 ```toml
-# crates/app-contract/Cargo.toml & crates/app-core/Cargo.toml
+# Contract crates & crates/app-core/Cargo.toml
 [dependencies]
 desktop-common-ipc = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -42,15 +46,15 @@ anyhow = "1"
 
 ---
 
-## 2. Explicit Trait-First Contracts (`crates/app-contract`)
+## 2. Explicit Independent Trait-First Contracts
 
 Contracts stay 100% visible to `rust-analyzer` and AI agents:
 - `#[ipc::dto]` derives `Debug, Clone, Serialize, Deserialize, IpcType`, sets `camelCase`, enforces non-null `Option<T>` (absent vs. `Nullable<T>`), rejects unknown request fields, and runs `#[ipc(...)]` validation before handlers enter.
-- `#[ipc::service]` desugars `async fn` to `+ Send` futures, generates `<Service>SubscribeTopic` from `signals = [...]`, and **never** strips trait methods or invents hidden `supports_*` methods.
+- `#[ipc::service(name = "...", version = 1, ...)]` desugars `async fn` to `+ Send` futures, generates `<Service>Client` (typed client handle & TS export descriptor, e.g. `TodosClient`) and `<Service>SubscribeTopic` (when `signals = [...]` is set), and **never** strips trait methods or invents hidden `supports_*` methods.
 - Signals (`#[ipc::signal]`) and reverse calls (`#[ipc::client_call]`) are ordinary visible structs.
 
 ```rust
-// crates/app-contract/src/todos.rs
+// crates/todos-contract/src/lib.rs
 use desktop_common_ipc::prelude::*;
 
 #[ipc::dto] pub struct TodoList { pub id: String, pub name: String, pub item_count: u32 }
@@ -83,7 +87,7 @@ pub struct ListAddedSignal { pub topic: EmptyTopic, pub payload: ListAddedEvent 
 #[ipc::signal(service = "todos", name = "listChanged")]
 pub struct ListChangedSignal { pub topic: ListTopic, pub payload: ListChangeEvent }
 
-#[ipc::service(name = "todos", error = TodosError, signals = [ListAddedSignal, ListChangedSignal])]
+#[ipc::service(name = "todos", version = 1, error = TodosError, signals = [ListAddedSignal, ListChangedSignal])]
 pub trait TodosService: Send + Sync + 'static {
     async fn list_lists(&self, ctx: &Ctx) -> RpcResult<Vec<TodoList>>;
     async fn create_list(&self, req: CreateListReq, ctx: &Ctx) -> RpcResult<TodoList>;
@@ -95,9 +99,9 @@ pub trait TodosService: Send + Sync + 'static {
 }
 ```
 
-### Handle-Based Files, Auth & Contract Export
+### Handle-Based Files, Auth & Per-Service TS Export
 ```rust
-// crates/app-contract/src/files.rs
+// crates/files-contract/src/lib.rs
 use bytes::Bytes;
 use desktop_common_ipc::prelude::*;
 
@@ -114,7 +118,7 @@ use desktop_common_ipc::prelude::*;
 #[ipc::dto] pub struct WriteStreamReq { pub handle: ResourceHandle, pub content_type: Option<String> }
 #[ipc::dto] pub struct WriteStreamRes { #[ipc(min = 0)] pub bytes_written: Int53, pub sha256: String }
 
-#[ipc::service(name = "files")]
+#[ipc::service(name = "files", version = 1)]
 pub trait FilesService: Send + Sync + 'static {
     /// Advertised in capabilities AND enforced at dispatch (`CAPABILITY_UNAVAILABLE`).
     fn is_capability_enabled(&self, op: &str, session: &SessionInfo) -> bool;
@@ -135,40 +139,36 @@ pub trait FilesService: Send + Sync + 'static {
     async fn write_stream(&self, req: WriteStreamReq, chunks: IncomingStream<Bytes>, ctx: &Ctx) -> RpcResult<WriteStreamRes>;
 }
 
-// crates/app-contract/src/auth.rs
+// crates/auth-contract/src/lib.rs
+use desktop_common_ipc::prelude::*;
+
 #[ipc::dto] pub struct SignInReq { #[ipc(min_chars = 3)] pub email: String, #[ipc(min_chars = 8)] pub password: String }
 #[ipc::dto] pub struct SignInRes { pub token: String }
 
-#[ipc::service(name = "auth")]
+#[ipc::service(name = "auth", version = 1)]
 pub trait AuthService: Send + Sync + 'static {
     async fn sign_in(&self, req: SignInReq, ctx: &Ctx) -> RpcResult<SignInRes>;
     async fn sign_out(&self, ctx: &Ctx) -> RpcResult<()>;
 }
-
-// crates/app-contract/src/lib.rs
-use desktop_common_ipc::host::HostService; // framework-owned optional service (`open_view`, `await_view_closed`, `BeforeCloseCall`, etc.)
-
-desktop_common_ipc::define_contract! {
-    pub struct AppContract {
-        version: "1.0",
-        services: { auth: AuthService, todos: TodosService, files: FilesService, host: HostService }
-    }
-}
 ```
 
-Export `@my-app/contract` (`export const appContract = ...`) via a tiny workspace binary and verify zero drift in CI:
+Export each service contract (`export const todosService = ...`) per crate or from one workspace exporter binary and verify zero drift in CI — no monolithic `AppContract` required:
 
 ```rust
-// crates/app-contract/src/bin/export_ts.rs
+// crates/todos-contract/src/bin/export_ts.rs (or a workspace CLI exporting multiple services)
 fn main() -> anyhow::Result<()> {
-    desktop_common_ipc::cli::export_ts::<app_contract::AppContract>()
+    desktop_common_ipc::cli::Exporter::new()
+        .service::<todos_contract::TodosClient>()
+        .run()
 }
 ```
 
 ```bash
-cargo run -p app-contract --bin export-ts -- --ts web/packages/contract/src/generated.ts
-cargo run -p app-contract --bin export-ts -- --check web/packages/contract/src/generated.ts
+cargo run -p todos-contract --bin export-ts -- --ts web/packages/todos-contract/src/generated.ts
+cargo run -p todos-contract --bin export-ts -- --check web/packages/todos-contract/src/generated.ts
 ```
+
+*(Framework-owned `desktop_common_ipc::host::HostService` ships with the crate and maps directly to `hostService` from `@mrowr/desktop-common-ipc`.)*
 
 ---
 
@@ -177,8 +177,8 @@ cargo run -p app-contract --bin export-ts -- --check web/packages/contract/src/g
 ```rust
 // crates/app-core/src/todos.rs
 use std::sync::Arc;
-use app_contract::todos::*;
 use desktop_common_ipc::prelude::*;
+use todos_contract::*;
 
 pub struct TodosImpl { repo: Arc<dyn TodoRepo> }
 
@@ -239,12 +239,12 @@ impl TodosService for TodosImpl {
 ### Zero-Copy `BytesMut` Download & Cooperative Async Upload Abort
 ```rust
 // crates/app-core/src/files.rs
-use app_contract::files::*;
 use bytes::{Bytes, BytesMut};
 use desktop_common_ipc::prelude::*;
+use files_contract::*;
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 
 impl FilesService for FilesImpl {
     fn is_capability_enabled(&self, op: &str, session: &SessionInfo) -> bool {
@@ -321,14 +321,16 @@ impl FilesService for FilesImpl {
 
 ---
 
-## 4. Reverse Calls & Router Composition
+## 4. Reverse Calls & Non-Generic Composable `Router`
+
+Because `Router` is non-generic, reverse-call helpers like `can_close_window` and `on_menu_save` work with **any** app or reusable crate without knowing about other mounted services:
 
 ```rust
 use std::time::Duration;
 use desktop_common_ipc::host::{BeforeCloseCall, SaveRequestedCall};
 use desktop_common_ipc::prelude::*;
 
-pub async fn can_close_window(router: &Router<AppContract>, user_id: &str, window_id: &str) -> (bool, Vec<String>) {
+pub async fn can_close_window(router: &Router, user_id: &str, window_id: &str) -> (bool, Vec<String>) {
     let outcomes = router
         .call_clients::<BeforeCloseCall>(Target::window(user_id, window_id), &(), CallOpts::timeout(Duration::from_secs(3)))
         .await;
@@ -343,7 +345,7 @@ pub async fn can_close_window(router: &Router<AppContract>, user_id: &str, windo
     (reasons.is_empty(), reasons)
 }
 
-pub async fn on_menu_save(router: &Router<AppContract>, user_id: &str) -> RpcResult<bool> {
+pub async fn on_menu_save(router: &Router, user_id: &str) -> RpcResult<bool> {
     match router.call_client::<SaveRequestedCall>(Target::active_primary(user_id), &(), CallOpts::timeout(Duration::from_secs(2))).await {
         Ok(res) => Ok(res.handled),
         Err(e) if e.code() == ErrorCode::NoHandler => Ok(false),
@@ -352,10 +354,10 @@ pub async fn on_menu_save(router: &Router<AppContract>, user_id: &str) -> RpcRes
 }
 ```
 
+Compose any set of services, host adapters, or plugin `BoxedService`s via `Router::builder()` (duplicate service names fail immediately at `build()`):
+
 ```rust
 // crates/app-core/src/lib.rs
-use app_contract::AppContract;
-use desktop_common_ipc::host::BoxedHostService;
 use desktop_common_ipc::prelude::*;
 
 pub struct RequireAuthMiddleware;
@@ -370,8 +372,8 @@ impl ServiceMiddleware for RequireAuthMiddleware {
     }
 }
 
-pub fn build_app_router(deps: AppDeps) -> Router<AppContract> {
-    let mut b = Router::<AppContract>::builder()
+pub fn build_app_router(deps: AppDeps) -> Router {
+    let mut b = Router::builder()
         .authenticator(deps.authenticator)
         .register(AuthImpl::new(deps.auth_driver))
         .register(TodosImpl::new(deps.todo_repo))
@@ -380,7 +382,8 @@ pub fn build_app_router(deps: AppDeps) -> Router<AppContract> {
         .on_internal_error(sanitize_and_log_internal_error)
         .service_middleware(RequireAuthMiddleware);
 
-    if let Some(host_svc) = deps.host_service { b = b.register_boxed_host(host_svc); } // Option<BoxedHostService>
+    if let Some(host_svc) = deps.host_service { b = b.register_boxed(host_svc); } // Option<BoxedService>
+    for plugin in deps.plugins { b = b.register_boxed(plugin); }
     if let Some(broker) = deps.broker { b = b.broker(broker); }
     b.build()
 }
@@ -407,6 +410,7 @@ async fn main() -> anyhow::Result<()> {
         storage: LocalFsStorage::new("./dev-workspace", "http://127.0.0.1:3001"), // isolated local media origin
         file_picker: None,
         host_service: None,
+        plugins: vec![],
         broker: None,
         lifecycle_hooks: DevLifecycleHooks::new(),
     });
@@ -440,6 +444,7 @@ async fn main() -> anyhow::Result<()> {
         storage: S3Storage::from_env("https://media.example.com").await?,
         file_picker: None,
         host_service: None,
+        plugins: vec![],
         broker: Some(RedisBroker::connect(&env_var("REDIS_URL")?).await?),
         lifecycle_hooks: SaasLifecycleHooks::new(),
     });
@@ -483,6 +488,7 @@ fn main() -> anyhow::Result<()> {
         storage: LocalFsStorage::new(shell.paths().documents(), shell.media_origin()),
         file_picker: Some(shell.native_file_picker()),
         host_service: Some(shell.create_boxed_host_service()),
+        plugins: vec![],
         broker: None,
         lifecycle_hooks: DesktopLifecycleHooks::new(shell.handle()),
     });
@@ -516,36 +522,41 @@ fn main() -> anyhow::Result<()> {
 ## 6. Testing (`cargo test` — Zero Sockets)
 
 ```rust
+use bytes::Bytes;
+use desktop_common_ipc::prelude::*;
+use files_contract::{CreateUploadHandleReq, FilesClient, WriteStreamReq};
+use todos_contract::{AddItemReq, CreateListReq, ListChangeEvent, ListTopic, TodosClient};
+
 #[tokio::test]
 async fn tenant_and_intra_tenant_acl_isolation() {
-    let (router, repo) = test_router_with_repo();
+    let router = test_router();
     let alice1  = MemoryPair::new(Principal::tenant("alice",   "org_1", ["owner"]));
     let alice2  = MemoryPair::new(Principal::tenant("alice",   "org_1", ["owner"]));
     let charlie = MemoryPair::new(Principal::tenant("charlie", "org_1", ["guest"]));
     let bob     = MemoryPair::new(Principal::tenant("bob",     "org_2", ["owner"]));
     for p in [&alice1, &alice2, &charlie, &bob] { p.mount(&router); }
 
-    let (c_a1, c_a2, c_ch, c_bob) = (
-        TestClient::<AppContract>::new(alice1.client_transport()),
-        TestClient::<AppContract>::new(alice2.client_transport()),
-        TestClient::<AppContract>::new(charlie.client_transport()),
-        TestClient::<AppContract>::new(bob.client_transport()),
+    let (t_a1, t_a2, t_ch, t_bob) = (
+        TestClient::new(alice1.client_transport()).service::<TodosClient>(),
+        TestClient::new(alice2.client_transport()).service::<TodosClient>(),
+        TestClient::new(charlie.client_transport()).service::<TodosClient>(),
+        TestClient::new(bob.client_transport()).service::<TodosClient>(),
     );
 
-    let mut sub_a2_lists = c_a2.todos().subscribe_list_added(&EmptyTopic).await.unwrap();
-    let mut sub_ch_lists = c_ch.todos().subscribe_list_added(&EmptyTopic).await.unwrap();
+    let mut sub_a2_lists = t_a2.subscribe_list_added(&EmptyTopic).await.unwrap();
+    let mut sub_ch_lists = t_ch.subscribe_list_added(&EmptyTopic).await.unwrap();
 
-    let list = c_a1.todos().create_list(CreateListReq { name: "Private".into() }).await.unwrap();
+    let list = t_a1.create_list(CreateListReq { name: "Private".into() }).await.unwrap();
     router.flush_signals().await;
     assert_eq!(sub_a2_lists.try_recv().unwrap().list.name, "Private");
     assert!(sub_ch_lists.try_recv().is_none());
 
     let topic = ListTopic { list_id: list.id.clone() };
-    let mut sub_a2 = c_a2.todos().subscribe_list_changed(&topic).await.unwrap();
-    assert_eq!(c_ch.todos().subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
-    assert_eq!(c_bob.todos().subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
+    let mut sub_a2 = t_a2.subscribe_list_changed(&topic).await.unwrap();
+    assert_eq!(t_ch.subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
+    assert_eq!(t_bob.subscribe_list_changed(&topic).await.unwrap_err().code(), ErrorCode::Forbidden);
 
-    c_a1.todos().add_item(AddItemReq { list_id: list.id.clone(), text: "Secret".into() }).await.unwrap();
+    t_a1.add_item(AddItemReq { list_id: list.id.clone(), text: "Secret".into() }).await.unwrap();
     router.flush_signals().await;
     assert!(matches!(sub_a2.try_recv(), Some(ListChangeEvent::Added { item, .. }) if item.text == "Secret"));
 }
@@ -555,15 +566,15 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
     let (router, storage) = test_router_with_storage();
     let pair = MemoryPair::new(Principal::local("dev"));
     pair.mount(&router);
-    let client = TestClient::<AppContract>::new(pair.client_transport());
+    let files = TestClient::new(pair.client_transport()).service::<FilesClient>();
 
-    let handle = client.files().create_upload_handle(CreateUploadHandleReq { filename: "big.bin".into(), content_type: None }).await.unwrap().handle;
+    let handle = files.create_upload_handle(CreateUploadHandleReq { filename: "big.bin".into(), content_type: None }).await.unwrap().handle;
     let cancel = CancellationToken::new();
     let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
 
     let upload = tokio::spawn({
         let (handle, cancel) = (handle.clone(), cancel.clone());
-        async move { client.files().write_stream(WriteStreamReq { handle, content_type: None }, rx, &cancel).await }
+        async move { files.write_stream(WriteStreamReq { handle, content_type: None }, rx, &cancel).await }
     });
 
     tx.send(Bytes::from_static(b"partial")).await.unwrap();
@@ -580,8 +591,9 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
 
 ## 7. Rules & Anti-Patterns
 
+- **DO** define independent service contracts (`#[ipc::service(name = "...", version = 1)]`) and compose them on a non-generic `Router` — never couple unrelated crates into a monolithic `AppContract`.
 - **DO** use `#[ipc::dto]` (handles `camelCase`, non-null `Option<T>`, strict decode, and validation) and run `export-ts --check` in CI.
-- **DO** keep `app-contract` and `app-core` free of Axum, WS, and desktop-shell crates.
+- **DO** keep contract crates and `app-core` free of Axum, WS, and desktop-shell crates.
 - **DO** use `BytesMut` + `read_buf` + `split().freeze()` for downloads and explicit `writer.abort().await` on upload failure.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowed_origins`, enforce atomic `(tenant_id, user_id)` ACLs, and verify `auth_ctx.origin() == shell.app_origin()` on desktop.
 - **DO NOT** open a local TCP/WebSocket server inside `app-desktop`, block Tokio on GUI-thread modal waits, or return raw `anyhow::Error` strings across the wire.
