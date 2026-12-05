@@ -133,7 +133,7 @@ pub enum ListChangeEvent {
 
 #[ipc::error_enum]
 pub enum TodosError {
-    ListLimitReached { #[ipc(min = 1)] max: u32 },
+    ListLimitReached { #[ipc(min = 1)] max: Int53 },
 }
 
 #[ipc::signal(service = "todos", name = "listAdded", slow_consumer = "disconnect_slow")]
@@ -355,9 +355,10 @@ impl TodosService for TodosImpl {
     }
 
     async fn create_list(&self, req: CreateListReq, ctx: &Ctx) -> RpcResult<TodoList> {
+        let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
         let outcome = self.repo.create_list_atomic(
-            ctx.auth().require_tenant()?,
-            ctx.auth().require_user()?,
+            tenant,
+            user,
             &req.name,
             100,
             ctx.idempotency_key(), // protocol Call.idempotencyKey
@@ -368,9 +369,13 @@ impl TodosService for TodosImpl {
                 Err(RpcError::domain(TodosError::ListLimitReached { max }, "Maximum of 100 lists per workspace."))
             }
             CreateOutcome::Ok { list, rev, created } => {
-                // Emit ONLY after commit; log transient broker errors best-effort (never fail a committed write)
+                // Emit ONLY after commit, scoped to authorized user so private lists never leak
+                // to unauthorized same-tenant members; log transient broker errors best-effort
                 if created {
-                    if let Err(err) = ctx.emit::<ListAddedSignal>(&EmptyTopic, &ListAddedEvent { rev, list: list.clone() }).await {
+                    if let Err(err) = ctx
+                        .emit_to::<ListAddedSignal>(Target::user(user), &EmptyTopic, &ListAddedEvent { rev, list: list.clone() })
+                        .await
+                    {
                         tracing::warn!(?err, list_id = %list.id, "Signal publish failed after commit");
                     }
                 }
@@ -380,19 +385,16 @@ impl TodosService for TodosImpl {
     }
 
     async fn rename_list(&self, req: RenameListReq, ctx: &Ctx) -> RpcResult<TodoList> {
+        // Atomic ACL + mutation inside one transaction (no check-then-act race)
         let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
-        if !self.repo.can_access_list(tenant, user, &req.list_id).await? {
-            return Err(RpcError::forbidden("No access to this list."));
-        }
-        self.repo.rename_list_atomic(tenant, &req.list_id, &req.name).await
+        self.repo.rename_list_atomic(tenant, user, &req.list_id, &req.name).await
     }
 
     async fn list_items(&self, req: ListItemsReq, ctx: &Ctx) -> RpcResult<ListItemsRes> {
+        // Atomic ACL + snapshot read inside one transaction (call `router.revoke_subscriptions`
+        // when entity ACLs are revoked mid-session)
         let (tenant, user) = (ctx.auth().require_tenant()?, ctx.auth().require_user()?);
-        if !self.repo.can_access_list(tenant, user, &req.list_id).await? {
-            return Err(RpcError::forbidden("No access to this list."));
-        }
-        self.repo.list_items_with_rev(tenant, &req.list_id, ctx.cancel_token()).await
+        self.repo.list_items_with_rev(tenant, user, &req.list_id, ctx.cancel_token()).await
     }
 
     async fn search(&self, req: SearchReq, ctx: &Ctx) -> RpcResult<Vec<TodoItem>> {
@@ -492,11 +494,17 @@ impl FilesService for FilesImpl {
             }
             let bytes_written = Int53::try_from(bytes_written)
                 .map_err(|_| RpcError::payload_too_large("Upload exceeds int53 limit"))?;
+            // Re-check cancellation / authEpoch immediately before durable commit
+            if ctx.cancel_token().is_cancelled() {
+                return Err(RpcError::cancelled());
+            }
             writer.commit().await.map_err(RpcError::from_internal)?;
             Ok(WriteStreamRes { bytes_written, sha256: hex::encode(hasher.finalize()) })
         }.await;
 
-        // Explicit async abort (supports S3 AbortMultipartUpload without blocking Tokio in Drop!)
+        // Normative cooperative cancellation: router trips cancel_token and grants a bounded
+        // cleanup grace period (instead of dropping the handler future immediately) so async
+        // `writer.abort().await` (e.g., S3 AbortMultipartUpload) completes cleanly.
         if let Err(err) = upload_res {
             let _ = writer.abort().await;
             return Err(err);
@@ -522,7 +530,7 @@ pub async fn can_close_window(
     router: &Router<AppContract>,
     user_id: &str,
     window_id: &str,
-    expected_view_ids: &[String],
+    expected_docs: &[(String, String)], // authoritative (view_id, doc_id) cohort
 ) -> (bool, Vec<String>) {
     // Target::window excludes untrusted iframes by default; mode = "all" returns Vec<BeforeCloseRes>
     let outcomes = router
@@ -534,10 +542,10 @@ pub async fn can_close_window(
         .await;
 
     let mut reasons = Vec::new();
-    let mut responded = HashSet::new();
+    let mut responded_docs = HashSet::new();
 
     for entry in outcomes {
-        responded.insert(entry.endpoint.view_id.clone());
+        responded_docs.insert((entry.endpoint.view_id.clone(), entry.endpoint.doc_id.clone()));
         match entry.result {
             Ok(guards) => {
                 for g in guards {
@@ -551,9 +559,9 @@ pub async fn can_close_window(
         }
     }
 
-    for view_id in expected_view_ids {
-        if !responded.contains(view_id) {
-            reasons.push(format!("Tab {view_id} is unresponsive or crashed"));
+    for pair in expected_docs {
+        if !responded_docs.contains(pair) {
+            reasons.push(format!("Tab {} ({}) is unresponsive, crashed, or navigated mid-close", pair.0, pair.1));
         }
     }
     (reasons.is_empty(), reasons)
@@ -758,7 +766,14 @@ async fn tenant_and_intra_tenant_acl_isolation() {
     let c_ch = TestClient::<AppContract>::new(charlie.client_transport());
     let c_bob = TestClient::<AppContract>::new(bob.client_transport());
 
+    let mut sub_a2_lists = c_a2.todos().subscribe_list_added(&EmptyTopic).await.unwrap();
+    let mut sub_ch_lists = c_ch.todos().subscribe_list_added(&EmptyTopic).await.unwrap();
+
     let list = c_a1.todos().create_list(CreateListReq { name: "Private".into() }).await.unwrap();
+    router.flush_signals().await;
+    assert_eq!(sub_a2_lists.try_recv().unwrap().list.name, "Private");
+    assert!(sub_ch_lists.try_recv().is_none()); // same-tenant Charlie never sees Alice's private list
+
     let topic = ListTopic { list_id: list.id.clone() };
 
     let mut sub_a2 = c_a2.todos().subscribe_list_changed(&topic).await.unwrap();
@@ -803,6 +818,7 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
 
     let err = upload.await.unwrap().unwrap_err();
     assert_eq!(err.code(), ErrorCode::Cancelled);
+    storage.wait_for_abort(&handle).await; // deterministic barrier before asserting async server cleanup
     assert!(storage.was_aborted(&handle));
     assert!(!storage.was_committed(&handle));
 }

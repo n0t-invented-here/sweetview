@@ -31,14 +31,11 @@ import { wsTransport } from '@mrowr/desktop-common-ipc-ws';
 import { appContract } from '@my-app/contract'; // shared TS contract or Rust-generated Contract IR
 
 export const ipc = createIpc(appContract, {
+  // Protocol-level auth provider replayed on every Hello / reconnect (return {} for HttpOnly cookies)
+  authProvider: () => ({ token: getInMemoryAccessToken() }),
   // Used ONLY when no host-injected transport is present.
   // Connection is lazy: importing this module in unit tests never opens a socket.
-  fallback: () =>
-    wsTransport({
-      url: '/_ipc',
-      // Replayed on every Hello / reconnect (return {} when using HttpOnly cookies)
-      authProvider: () => ({ token: getInMemoryAccessToken() }),
-    }),
+  fallback: () => wsTransport({ url: '/_ipc' }),
 });
 
 // Synchronous, typed domain proxies + reserved system bridges
@@ -187,9 +184,9 @@ await readLoop;
 
 ## 4. Parameterized Signals & Revisioned Snapshot Sync
 
-All parameterized server signals under `.on` return a **`Subscription`** (`{ ready: Promise<void>, onGap(cb): () => void, unsubscribe(): void }`). All local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return **`() => void`**.
+All parameterized server signals under `.on` return a **`Subscription`** (`{ ready: Promise<void>, onGap(cb): () => void, onError(cb): () => void, unsubscribe(): void }`). All local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return **`() => void`**.
 
-Use a **single ordered change feed per entity** (`todos.on.listChanged({ listId })`) with a per-list revision number `rev` so snapshot + live updates + reconnects are mathematically race-free:
+Use a **single ordered change feed per entity** (`todos.on.listChanged({ listId })`) with a dense per-list revision number `rev` (`appliedRev + 1` check detects any end-to-end missed event, while `onGap` catches edge delivery skips and `onError` surfaces `Control::subRevoked` or failed reconnect re-subscribes):
 
 ```tsx
 import { useEffect, useState } from 'react';
@@ -199,6 +196,7 @@ import { lifecycle, todos } from '@/ipc';
 
 export function TodoListView({ listId }: { listId: string }) {
   const [items, setItems] = useState<TodoItem[]>([]);
+  const [accessLost, setAccessLost] = useState(false);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -207,8 +205,15 @@ export function TodoListView({ listId }: { listId: string }) {
     let loading = true;
     let buffered: ListChangeEvent[] = [];
 
+    let resync: (awaitInitialAck?: boolean) => void = () => {};
+
     const applyChange = (ev: ListChangeEvent) => {
       if (ev.rev <= appliedRev) return;
+      if (ev.rev > appliedRev + 1) {
+        // Dense entity revision gap -> fetch authoritative snapshot immediately
+        resync(false);
+        return;
+      }
       appliedRev = ev.rev;
       setItems((prev) => {
         switch (ev.kind) {
@@ -244,27 +249,33 @@ export function TodoListView({ listId }: { listId: string }) {
       buffered = [];
     };
 
-    const resync = (awaitInitialAck = false) => {
+    resync = (awaitInitialAck = false) => {
       loadSnapshot(awaitInitialAck).catch((err) => {
-        if (!isRpcError(err, 'CANCELLED')) console.error(err);
+        if (isRpcError(err, 'FORBIDDEN')) setAccessLost(true);
+        else if (!isRpcError(err, 'CANCELLED')) console.error(err);
       });
     };
 
     resync(true);
 
     // 2. Normative protocol guarantee: `lifecycle.on.reconnected` fires ONLY AFTER
-    //    all active subscriptions have received their new SubscribeAck.
+    //    all active subscriptions have received their new SubscribeAck (failures hit `sub.onError`).
     const offReconnect = lifecycle.on.reconnected(() => resync(false));
     const offGap = sub.onGap(() => resync(false));
+    const offErr = sub.onError((err) => {
+      if (err.code === 'FORBIDDEN' || err.code === 'UNAUTHENTICATED') setAccessLost(true);
+    });
 
     return () => {
       ac.abort();
       offReconnect();
       offGap();
+      offErr();
       sub.unsubscribe();
     };
   }, [listId]);
 
+  if (accessLost) return <AccessRevokedBanner />;
   // ...
 }
 ```
@@ -278,7 +289,7 @@ Register client handlers under `.handle`. Composition mode is contract-declared 
 - **`mode: 'stack'`** (e.g., `host.handle.saveRequested`, `host.handle.backRequested`): LIFO **registration order** — stops at the first handler returning `{ handled: true }`.
 - **`mode: 'all'`** (e.g., `host.handle.beforeClose`): invokes all registered handlers on the document and returns `BeforeCloseRes[]` to the caller so every dirty pane's reason is preserved.
 
-Keep callbacks behind a stable ref (zero registration churn on keystroke), and gate browser `beforeunload` on `!capabilities.has('host', 'nativeCloseGuard')` to avoid double prompts in desktop shells:
+Keep callbacks behind a stable ref (zero registration churn on keystroke), and gate browser `beforeunload` on `!capabilities.has('host', 'beforeClose')` to avoid double prompts in desktop shells:
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -299,9 +310,9 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
       return { allow: false, reason: 'Unsaved changes in document.' };
     });
 
-    // Browser-only synchronous fallback when the host does not own native window close
+    // Browser-only synchronous fallback when the host does not advertise `host.beforeClose`
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (!capabilities.has('host', 'nativeCloseGuard') && stateRef.current.isDirty) {
+      if (!capabilities.has('host', 'beforeClose') && stateRef.current.isDirty) {
         e.preventDefault();
       }
     };
@@ -588,12 +599,11 @@ import { cloudContract } from '@my-app/contract';
 // Local native webview binding only — NO fallback, fails closed if native binding is absent
 export const hostIpc = createIpc(hostContract);
 
-// Remote cloud SaaS backend (cloud WS server allowlists desktop `shell.appOrigin` or uses token auth)
+// Remote cloud SaaS backend (cloud WS server explicitly allowlists the desktop
+// shell origin in `allowedOrigins` alongside token/cookie authentication)
 export const cloudIpc = createIpc(cloudContract, {
-  transport: wsTransport({
-    url: 'wss://api.example.com/_ipc',
-    authProvider: () => ({ token: getInMemoryAccessToken() }),
-  }),
+  authProvider: () => ({ token: getInMemoryAccessToken() }),
+  transport: wsTransport({ url: 'wss://api.example.com/_ipc' }),
 });
 ```
 
@@ -697,4 +707,4 @@ Start your Bun or Rust WS server on `127.0.0.1:0`, navigate Playwright to the ap
 - **DO NOT** import `@mrowr/desktop-common-ipc-webview` or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO NOT** wire post-ready `window` `error`/`unhandledrejection` events to `lifecycle.reportBootFatal`.
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or blindly retry non-idempotent mutations without a stable `idempotencyKey`.
-- **DO NOT** register browser `beforeunload` unconditionally when `capabilities.has('host', 'nativeCloseGuard')` is `true`.
+- **DO NOT** register browser `beforeunload` unconditionally when `capabilities.has('host', 'beforeClose')` is `true`.

@@ -36,7 +36,7 @@ export interface Transport {
 
 All frames use **definite-length CBOR (RFC 8949)** with **schema-directed encoding/decoding** (no indefinite-length items; no deterministic map-key sorting overhead required):
 
-- **Strict validation on decode:** Duplicate map keys MUST be rejected prior to constructing a language map (`INVALID_INPUT`). Invalid UTF-8 rejects with `INVALID_INPUT`. Unknown request fields are rejected when `clientMinor <= serverMinor` and ignored when `clientMinor > serverMinor` (additive forward compatibility within a matching major version).
+- **Strict validation on decode:** Duplicate map keys MUST be rejected prior to constructing a language map (`INVALID_INPUT`). Invalid UTF-8 rejects with `INVALID_INPUT`. For rolling upgrades within a matching major version (`effectiveMinor = min(clientMinor, serverMinor)`), a decoder MUST ignore unknown fields whenever the peer's minor version is higher than its own (requests when `clientMinor > serverMinor`; responses, signals, and reverse calls when `serverMinor > clientMinor`), and reject unknown fields when the peer's minor is equal or lower.
 - **Schema-directed numerics (zero JS↔Rust mismatch):**
   - `int53` (`[-(2^53 - 1), 2^53 - 1]`): encoded as CBOR integer (major types 0/1); maps to JS `number` and Rust `Int53` / bounded `u32` / `i32`.
   - `int64` / `uint64`: encoded as CBOR integer (major types 0/1); maps to JS `bigint` and Rust `i64` / `u64`.
@@ -57,7 +57,9 @@ Every frame is a 3-element CBOR array `[tag, subSession, body]`.
 - **ID allocation:** Client-originated call/stream IDs are **odd** (`1, 3, 5, ...`); server-originated reverse-call IDs are **even** (`2, 4, 6, ...`), unique within each `(sessionId, subSession)`.
 
 ```cddl
-frame = [tag: uint, subSession: uint / null, body: { * tstr => any }]
+frame = hello / welcome / hello_err / call / call_ok / call_err /
+        stream_open / stream_open_ok / stream_data / stream_end / credit / cancel /
+        subscribe / subscribe_ack / unsubscribe / signal / control / sub_session
 
 ; 0: Hello (C -> S, subSession = null)
 hello = [0, null, {
@@ -70,7 +72,8 @@ hello = [0, null, {
 }]
 
 ; 1: Welcome (S -> C, subSession = null)
-welcome = [1, null, {
+welcome = [1, null, welcome_body]
+welcome_body = {
   protocolVersion: uint,
   contractVersion: tstr,
   effectiveMinor: uint,        ; min(clientMinor, serverMinor)
@@ -79,7 +82,7 @@ welcome = [1, null, {
   principal: principal,
   capabilities: capability_map,
   limits: session_limits,
-}]
+}
 
 ; 2: HelloErr (S -> C, subSession = null) — rejects Hello (VERSION_MISMATCH, UNAUTHENTICATED, etc.)
 hello_err = [2, null, { error: rpc_error }]
@@ -125,7 +128,10 @@ unsubscribe = [14, uint / null, { subId: uint }]
 ; 15: Signal (S -> C) — seq is strictly monotonic per subId (1, 2, 3, ...)
 signal = [15, uint / null, { subId: uint, seq: uint, payload: any }]
 
-; 16: Control (Both)
+; 16: Control — per-variant legal sender:
+;   Both: ping, pong
+;   C -> S only: viewState
+;   S -> C only: endpointUpdate, sessionUpdate, sessionRevoked, subRevoked, goAway
 control = [16, uint / null,
   { kind: "ping", ts: uint } /
   { kind: "pong", ts: uint } /
@@ -137,24 +143,46 @@ control = [16, uint / null,
   { kind: "goAway", code: tstr, message: tstr, ? details: { * tstr => any }, ? retryAfterMs: uint }
 ]
 
-; 17: SubSession (Both, subSession field = target child subSession uint)
+; 17: SubSession (subSession field = parent-allocated child subSession uint)
+;   C -> S: open, close   |   S -> C: ready, err, close
 sub_session = [17, uint,
-  { kind: "open", ? parentSubSession: uint, docId: tstr, allow: allow_spec,
-    targetOrigin: tstr, ? frameLabel: tstr } /
+  { kind: "open", ? parentSubSession: uint, contractVersion: tstr, docId: tstr,
+    allow: allow_spec, targetOrigin: tstr, ? frameLabel: tstr } /
   { kind: "ready", welcome: welcome_body } /
-  { kind: "close", reason: tstr }
+  { kind: "err", error: rpc_error } /
+  { kind: "close", reason: tstr, ? error: rpc_error }
 ]
+
+; Shared helper rules referenced above
+endpoint_id = {
+  viewId: tstr, docId: tstr, sessionId: tstr, windowId: tstr,
+  ? tabId: tstr, frameId: tstr, ? frameLabel: tstr, ? parentViewId: tstr,
+  viewKind: "window" / "tab" / "dialog" / "iframe", origin: tstr,
+}
+principal = { userId: tstr / null, tenantId: tstr / null, roles: [* tstr] }
+rpc_error = { code: tstr, message: tstr, retryable: bool, ? details: { * tstr => any } }
+service_ops = { ? calls: [* tstr], ? streams: [* tstr], ? signals: [* tstr], ? clientCalls: [* tstr] }
+capability_map = { * tstr => service_ops } ; service name -> permitted members
+allow_spec = { * tstr => service_ops }     ; requested iframe grant allowlist
+session_limits = {
+  maxFrameBytes: uint, maxNestingDepth: uint,
+  maxConcurrentStreams: uint, maxSubscriptions: uint,
+  maxSubSessions: uint, maxPreConnectQueue: uint,
+}
 ```
 
-### Stream, Backpressure, Priority & Reconnect Rules
+### Stream, Backpressure, Cancellation, Signal & Reconnect Rules
 - **Stream lifecycle:**
   - `StreamOpen` is answered by `StreamOpenOk` (accepted) or `CallErr` (rejected before any upload bytes are sent).
-  - **Upload (`client-to-server`):** Client sends `StreamData` while upload credit `> 0`, then sends `StreamEnd { id, ok: true }` to half-close (allowed even for 0-byte uploads once `StreamOpenOk` arrives). Server commits ONLY after receiving `StreamEnd { ok: true }` and replies `StreamEnd { id, ok: true, output }` with the final response DTO (or `StreamEnd { id, ok: false, error }`).
+  - **Download (`server-to-client`):** Client half is implicitly closed at `StreamOpen`; server streams `StreamData` while client credit `> 0`, then terminates with `StreamEnd { id, ok: true }` (or `ok: false, error`).
+  - **Upload (`client-to-server`):** Client sends `StreamData` while upload credit `> 0`, then sends `StreamEnd { id, ok: true }` to half-close (allowed even for 0-byte uploads once `StreamOpenOk` arrives). Server verifies cancellation / `authEpoch` before committing, commits ONLY after receiving `StreamEnd { ok: true }`, and replies `StreamEnd { id, ok: true, output }` (or `ok: false, error`).
   - **Duplex:** Each side independently half-closes with `StreamEnd { ok: true }`; the stream closes cleanly once both halves close. `StreamEnd { ok: false }` or `Cancel` aborts both directions immediately.
   - **Byte-credit overrun rule:** `addBytes` counts CBOR-encoded `payload` bytes. A sender may emit one valid frame (`<= maxFrameBytes`) whenever `credit > 0`, debiting `credit` into negative until replenished by `Credit` — preventing deadlocks on atomic typed chunks.
+- **Cancellation & cooperative server cleanup:** `Cancel` is terminal for the sender (no separate `CancelAck`); any late racing `CallOk`/`CallErr`/`StreamEnd` for that `id` MUST be discarded. On the server, cancellation is **cooperative**: the router trips `ctx.signal`/`cancel_token`, ends `IncomingStream` with `Err(CANCELLED)`, and allows async cleanup (e.g., `writer.abort().await` for S3 multipart abort) to complete up to a bounded shutdown grace period (default 5 s) before force-dropping the task.
 - **Control priority:** `Cancel`, `Control`, `Call`, `CallOk`, `CallErr`, `StreamOpenOk`, and `Credit` MUST be scheduled ahead of queued `StreamData` frames (preventing bulk streams from starving reverse-call replies or cancellation).
 - **Pre-`Welcome` queue bounds:** Client calls queued pre-`Welcome` are capped at `maxPreConnectQueue` (default 64) with a per-call queue TTL (default 10 s). Aborting a queued call cancels locally without sending `Cancel`.
-- **Reconnect ordering guarantee:** On reconnect, the client completes `Hello`/`Welcome` (replaying fresh credentials via `authProvider`), automatically re-subscribes all active subscriptions and awaits their `SubscribeAck`s (reporting failures via `sub.onError`), and **only after all re-acks settle** fires `lifecycle.on.reconnected`.
+- **Signal `slowConsumer` policies & gap integrity:** Allowed `slowConsumer` values are `"disconnect_slow"` (disconnects lagging subscriber; never skips `seq`), `"drop_oldest"` (drops queued events, skipping `seq` → triggers `sub.onGap`), and `"coalesce"` (keeps latest per key/topic, skipping `seq` → triggers `sub.onGap`). Per-subscription `seq` detects **edge-to-client delivery drops only**; end-to-end state convergence uses dense entity revision numbers (`rev`) where any gap (`ev.rev > appliedRev + 1`) triggers a snapshot resync.
+- **Reconnect ordering guarantee:** On reconnect, the client completes `Hello`/`Welcome` (replaying fresh credentials via `createIpc({ authProvider })`), automatically re-subscribes all active subscriptions and awaits their `SubscribeAck`s (reporting failures via `sub.onError`), and **only after all re-acks settle** fires `lifecycle.on.reconnected`.
 - **Call vs. Signal ordering:** Signals emitted during a call are NOT guaranteed to arrive before `CallOk` across multi-replica brokers; clients synchronize via `SubscribeAck` + revisioned snapshots.
 
 ---
@@ -223,17 +251,63 @@ All view-level targets require a `userId` (`'local'` on desktop; implicit inters
 | `Target.active(userId)` | Single | Focused endpoint | `callClient`, `emitTo` | Most recently focused view (`Control::viewState` / OS focus) |
 | `Target.activePrimary(userId)` | Single | No (`window`/`tab` only) | `callClient`, `emitTo` | Excludes dialogs & iframes; most recent active primary view across devices (or `AMBIGUOUS_TARGET` if strict) |
 | `Target.window(userId, windowId, opts?)` | Multi | **No by default** (`includeFrames?: false`) | `callClients`, `emitTo` | Prevents hung untrusted iframes from vetoing window close |
-| `Target.tab(userId, windowId, tabId)` | Single/Multi | No by default | `callClient` / `callClients`, `emitTo` | Top-level tab document |
+| `Target.tab(userId, windowId, tabId)` | Single | No (`frameId === 'main'` only) | `callClient`, `emitTo` | Top-level document of one native tab |
 | `Target.user(userId)` | Multi | No by default | `callClients`, `emitTo` | All views of one user |
 | `Target.tenant(tenantId)` | Multi | Authorized subscribers | `emitTo` (signals only) | Filtered strictly by `onSubscribe` |
 
-### Reserved Wire Bridges (`_lifecycle`, `_session`, `_capabilities`)
+### Reserved Client Bridges (Normative TypeScript Interfaces)
 App services MUST NOT use reserved names (`lifecycle`, `capabilities`, `session`, `endpoint`, `attachIframe`, `useTransport`, `reset`, `reconnect`) — `defineContract` / `define_contract!` rejects collisions at load/compile time.
 
-- **`_lifecycle` calls:** `ready()` (idempotent per `docId`), `reportBootFatal({ message, stack? })` (pre-ready fatal only), `reportError({ message, stack?, context? })` (post-ready telemetry), `ackDeepLink({ deliveryId })`.
-- **`_lifecycle` signal:** `deepLink` (`{ deliveryId: string, route: AppRoute }`, at-least-once per-`viewId` delivery queue until acknowledged, with `AppRoute = { path: string, query: string, hash: string, raw: string, source: 'scheme' | 'universal' | 'web' }`).
-- **`_lifecycle` client states:** `lifecycle.state` ∈ `'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'version_mismatch'`.
-- **`_session` calls:** `reauthenticate({ token?: string, credentials?: CborMap }) -> { authEpoch, principal, capabilities }` (plus local client helper `session.reauthenticate({ reconnect: true })` to re-run WS Upgrade with fresh `HttpOnly` cookies).
+```ts
+export type ConnectionState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'version_mismatch';
+export type AppState = 'active' | 'background' | 'suspended';
+export interface AppRoute { path: string; query: string; hash: string; raw: string; source: 'scheme' | 'universal' | 'web'; }
+export interface Principal { readonly userId: string | null; readonly tenantId: string | null; readonly roles: readonly string[]; }
+export interface SessionInfo { readonly endpoint: EndpointId; readonly auth: Principal; }
+export interface Subscription {
+  readonly ready: Promise<void>;
+  onGap(cb: () => void): () => void;
+  onError(cb: (err: RpcError) => void): () => void; // fires on Control::subRevoked & failed reconnect re-subscribe
+  unsubscribe(): void;
+}
+
+export interface LifecycleBridge {
+  readonly state: ConnectionState;
+  ready(): Promise<void>;                                               // wire: _lifecycle.ready (idempotent per docId)
+  reportBootFatal(err: { message: string; stack?: string }): Promise<void>; // wire: _lifecycle.reportBootFatal (pre-ready only)
+  reportError(err: { message: string; stack?: string; context?: Record<string, unknown> }): Promise<void>;
+  ackDeepLink(req: { deliveryId: string }): Promise<void>;              // wire: _lifecycle.ackDeepLink
+  readonly on: {
+    deepLink(cb: (d: { deliveryId: string; route: AppRoute }) => void): () => void;
+    appStateChange(cb: (s: AppState) => void): () => void;
+    stateChange(cb: (s: ConnectionState) => void): () => void;
+    reconnected(cb: () => void): () => void;
+  };
+}
+
+export interface CapabilitiesBridge {
+  readonly ready: boolean;
+  whenReady(): Promise<void>;
+  has(service: string, member?: string): boolean;
+  readonly on: { change(cb: () => void): () => void };
+}
+
+export interface SessionBridge {
+  readonly ready: boolean;
+  readonly current: Principal | null;
+  reauthenticate(opts: { token?: string; credentials?: Record<string, unknown>; reconnect?: boolean }): Promise<Principal>;
+  readonly on: {
+    change(cb: () => void): () => void;
+    revoked(cb: (reason: string) => void): () => void;
+  };
+}
+
+export interface EndpointBridge {
+  readonly current: EndpointId | null;
+  readonly on: { change(cb: () => void): () => void };
+}
+```
+
 - **Mobile suspend vs. crash:** Shells emit `Control::viewState { visible: false }` on OS backgrounding and pause heartbeat expiry while suspended; renderer crashes/terminations trigger immediate `docId` teardown.
 
 ---
@@ -243,19 +317,21 @@ App services MUST NOT use reserved names (`lifecycle`, `capabilities`, `session`
 1. **Uniform Authentication Contract:** `authenticate(authCtx)` ALWAYS returns `Principal | null`:
    - Returning `null` **rejects** `Hello` with `HelloErr(UNAUTHENTICATED)` (used when desktop origin does not match `shell.appOrigin` or a hard auth gate fails).
    - Returning `Principal.anonymous()` (`{ userId: null, tenantId: null, roles: [] }`) **accepts** the connection as anonymous so login/public views work without HTTP 401 close-code `1006` loops.
-2. **Mid-Session `authEpoch` Fencing:** Whenever `session.reauthenticate`, `Control::SessionUpdate`, or `router.revokeSessions({ userId | tenantId | sessionId }, reason)` runs:
-   - The server increments `authEpoch`, immediately cancels in-flight calls/streams bound to the old principal (on user/tenant change or revocation), re-runs `onSubscribe` on every active subscription (revoking any newly unauthorized subscription via `Control::subRevoked`, or purging all on user/tenant switch), tears down all attached iframe `SubSession`s, invalidates principal-bound `ResourceHandle`s, and pushes `{ authEpoch, principal, capabilities }` atomically (via `ClusterBroker` across SaaS replicas).
-3. **WebSocket Origin & Loopback Defaults:** WS adapters enforce **default-deny same-origin** checks in both dev and prod; localhost dev servers MUST bind `127.0.0.1` (never `0.0.0.0`).
-4. **Iframe Delegation & Sandboxing:**
-   - Parent sends `SubSession::Open { subSession, parentSubSession?, allow, targetOrigin, frameLabel?, docId }` over its authenticated transport. Server computes `effectiveGrant = intersect(parentGrant, allow)` monotonically, assigns a unique `frameId`, enforces `effectiveGrant` on every frame, and replies `SubSession::Ready { subSession, welcome }`.
-   - Parent MUST validate `pluginOrigin !== window.location.origin` **before rendering `<iframe>`** (never after mount in `useEffect`), verify `event.source === iframeEl.contentWindow` on every handshake message, use host-based plugin origins (`app-plugin://<id>/` or `https://plugins.example.com`) rather than dynamic schemes, and **never** combine `sandbox="allow-scripts allow-same-origin"` with same-origin documents.
+2. **Mid-Session `authEpoch` Fencing & Post-Revocation State:** Whenever `session.reauthenticate`, `Control::sessionUpdate`, or `router.revokeSessions({ userId | tenantId | sessionId }, reason)` runs:
+   - The server increments `authEpoch` atomically before admitting new calls, cancels in-flight calls/streams bound to the previous epoch whenever the user, tenant, or **roles narrow/change** (cooperatively via `cancel_token` + epoch check prior to commit), re-runs `onSubscribe` on every active subscription (revoking any newly unauthorized subscription via `Control::subRevoked`, or purging all on user/tenant switch), tears down all attached iframe `SubSession`s, invalidates principal-bound `ResourceHandle`s, and pushes `{ authEpoch, principal, capabilities }` atomically (via `ClusterBroker` across SaaS replicas).
+   - After `Control::sessionRevoked`, the server immediately transitions the connection to `Principal.anonymous()` with empty app capabilities (or closes with `Control::goAway` if anonymous sessions are disabled). Live entity ACL revocations call `router.revokeSubscriptions({ service, signal, topic, userId })` to emit `Control::subRevoked` immediately even when the principal itself did not change.
+3. **WebSocket Origin & Loopback Defaults:** WS adapters enforce **default-deny same-origin** checks in both dev and prod; localhost dev servers MUST bind `127.0.0.1` (never `0.0.0.0`). Hybrid desktop+cloud servers explicitly add the packaged desktop origin to `allowedOrigins` alongside authentication (auth never bypasses origin checks).
+4. **Iframe Delegation, Parent Relay Stamping & Sandboxing:**
+   - **Parent relay ownership (normative):** The child iframe ALWAYS transmits `frame[1] = null` and never sees its `subSession` number. The parent's `attachIframe` `MessagePort` relay MUST allocate a fresh positive `subSession` uint per document, **unconditionally overwrite `frame[1] = assignedSubSession`** on every forwarded child frame, and **drop** child-authored `Hello` (0), privileged `Control` variants (`sessionUpdate`, `sessionRevoked`, `endpointUpdate`, `goAway`), and raw `SubSession` (17) frames (for nested iframes, the parent relay allocates a fresh child ID and stamps `parentSubSession = assignedSubSession`). On any iframe `load`/navigation event, the parent immediately sends `SubSession::close` for the prior document before running a fresh handshake.
+   - **Server enforcement:** The server computes `effectiveGrant = intersect(parentGrant, allow)` monotonically, enforces `effectiveGrant` on every frame, and **MUST reject (`FORBIDDEN`) `_session.*` and top-level `_lifecycle.*` (`reportBootFatal`, `ackDeepLink`, `deepLink`) whenever `subSession !== null`**.
+   - **DOM sandboxing:** Parent MUST validate `pluginOrigin !== window.location.origin` **during render** (before mounting `<iframe>`), verify `event.source === iframeEl.contentWindow`, use host-based plugin origins (`app-plugin://<id>/` or `https://plugins.example.com`) rather than dynamic schemes, and **never** combine `sandbox="allow-scripts allow-same-origin"` with same-origin documents.
 5. **Resource URL Origin Isolation:** `files.getResourceUrl` MUST serve user-controlled files from a **separate, unprivileged, non-allowlisted origin** (never `shell.appOrigin`) with `X-Content-Type-Options: nosniff` and sandboxed/attachment response headers so user HTML cannot inherit native host IPC.
 
 ---
 
 ## 7. Portable Contract IR (`contract.ir.json`)
 
-Both TypeScript (`defineContract` portable subset — load-time error on non-portable Zod nodes such as `.refine()`, `.transform()`, `z.date()`; all request objects compiled strict/closed) and Rust (`#[ipc::dto]` + `#[ipc::service]` + `define_contract!`) compile to **one identical JSON Contract IR**:
+Both TypeScript (`defineContract` portable subset — load-time error on non-portable Zod nodes such as `.refine()`, `.transform()`, `z.date()`; string `.min()`/`.max()` enforced as Unicode scalar counts; all request objects compiled strict/closed) and Rust (`#[ipc::dto]` + `#[ipc::service]` + `define_contract!`) compile to the same JSON Contract IR (**cross-language equivalence is defined as structural equivalence after `$ref` inlining**, independent of local wrapper struct names):
 
 ```json
 {
@@ -308,6 +384,22 @@ Both TypeScript (`defineContract` portable subset — load-time error on non-por
       "id": { "type": "string" },
       "name": { "type": "string" },
       "itemCount": { "type": "int53", "min": 0, "max": 4294967295 }
+    }},
+    "TodoItem": { "type": "object", "fields": {
+      "id": { "type": "string" }, "listId": { "type": "string" },
+      "text": { "type": "string" }, "done": { "type": "boolean" }
+    }},
+    "ListChangeEvent": { "type": "union", "discriminator": "kind", "variants": {
+      "added": { "rev": { "type": "int53", "min": 1 }, "item": { "$ref": "#/types/TodoItem" } },
+      "toggled": { "rev": { "type": "int53", "min": 1 }, "item": { "$ref": "#/types/TodoItem" } },
+      "removed": { "rev": { "type": "int53", "min": 1 }, "item": { "$ref": "#/types/TodoItem" } }
+    }},
+    "HandleReq": { "type": "object", "fields": { "handle": { "type": "string" } } },
+    "WriteStreamReq": { "type": "object", "fields": {
+      "handle": { "type": "string" }, "contentType": { "type": "string", "optional": true }
+    }},
+    "WriteStreamRes": { "type": "object", "fields": {
+      "bytesWritten": { "type": "int53", "min": 0 }, "sha256": { "type": "string" }
     }}
   }
 }

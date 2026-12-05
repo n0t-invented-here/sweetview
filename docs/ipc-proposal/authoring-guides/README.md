@@ -46,7 +46,7 @@ Every protocol feature works **identically** over every transport. There are **n
 
 - **Zero TCP in desktop/mobile production:** Embedded shells inject the native in-process transport strictly into the top-level main frame for `shell.appOrigin` before page scripts execute. The app's WebSocket fallback never runs and no local TCP port is opened.
 - **Zero framework sniffing in app code:** Application code never checks `window.__SOME_SHELL__` or `navigator.userAgent`. One bootstrap module (`createIpc(contract, { fallback })`) binds automatically to any host-injected transport and uses `@mrowr/desktop-common-ipc-ws` only when running standalone in a browser.
-- **Framework-owned optional `hostContract`:** Common host interactions (`openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested`, `beforeClose`, `backRequested`) ship as an optional standard service from `@mrowr/desktop-common-ipc` / `desktop-common-ipc` that apps compose into their contract rather than re-inventing per app.
+- **Framework-owned optional `hostService` / `hostContract`:** Common host interactions (`openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested`, `beforeClose`, `backRequested`) ship from `@mrowr/desktop-common-ipc` / `desktop-common-ipc` both as composable `hostService` (to embed inside your `appContract`) and as standalone `hostContract` (for two-peer hybrid desktop+cloud apps).
 - **Hybrid desktop + cloud SaaS:** A desktop app connecting to local OS services AND a remote SaaS cloud creates two typed clients: `hostIpc = createIpc(hostContract)` (fail-closed native webview transport, zero local TCP) + `cloudIpc = createIpc(cloudContract, { transport: wsTransport({ url: 'wss://api.example.com/_ipc' }) })` (outbound remote cloud connection).
 
 ---
@@ -86,17 +86,17 @@ interface EndpointId {
 ### Routing, Multi-Tenant Safety & Iframes
 - **Strict user vs. tenant scoping:** `ctx.emit(...)` scopes signals to `ctx.auth.tenantId` and delivers only to subscribers authorized by `onSubscribe` for that topic. All view-level `Target` constructors require a `userId` (`Target.active(userId)`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` [top-level `frameId === 'main'` by default], `Target.frame(userId, frameId)`).
 - **`ClusterBroker`:** In multi-replica SaaS, handles **both** cross-replica signal fanout and cross-replica reverse-call request/reply.
-- **Iframes:** Child plugins declare `createIpc(pluginContract, { mode: 'iframe', parentOrigin })` with retryable `frame-ready` handshake. Parent validates distinct origin **during render** and opens a server-enforced `SubSession` (every frame tagged with `subSession` for strict ID/quota isolation and monotonic grant intersection).
+- **Iframes:** Child plugins declare `createIpc(pluginContract, { mode: 'iframe', parentOrigins })` with retryable `frame-ready` handshake. Parent validates distinct origin **during render**, stamps every child frame's `subSession` slot at the `MessagePort` relay, and opens a server-enforced `SubSession` with strict ID/quota isolation and monotonic grant intersection.
 
 ---
 
 ## Reserved System Bridges (`lifecycle`, `capabilities`, `session`, `endpoint`)
 
-All local/reserved `.on.*` hooks consistently return `() => void` (directly compatible with React `useEffect` and `useSyncExternalStore`); all parameterized server signals consistently return a `Subscription` (`{ ready, onGap, unsubscribe }`):
+All local/reserved `.on.*` hooks consistently return `() => void` (directly compatible with React `useEffect` and `useSyncExternalStore`); all parameterized server signals consistently return a `Subscription` (`{ ready, onGap, onError, unsubscribe }`). Normative TypeScript interfaces live in [Protocol Spec §5](./protocol-and-ir-spec.md#reserved-client-bridges-normative-typescript-interfaces):
 
 1. **`lifecycle`:** `ready()` (idempotent per `docId`), `reportBootFatal(err)` vs `reportError(err)`, unified at-least-once acknowledged deep links (`lifecycle.on.deepLink` + `ackDeepLink`), `on.appStateChange`, `on.stateChange`, and `on.reconnected` (guaranteed to fire **after** auto-resubscribe `SubscribeAck`s complete).
-2. **`capabilities`:** Reactive `capabilities.ready`, `capabilities.has(service, member?)`, and `capabilities.on.change(cb)` — enforced identically at dispatch time by both Bun and Rust servers (`CAPABILITY_UNAVAILABLE`).
-3. **`session`:** Protocol-level auth in `Hello`/`Welcome` supporting anonymous sessions (`userId: null`), `session.ready`, `session.current`, in-place `session.reauthenticate({ token })` or cookie `session.reauthenticate({ reconnect: true })`, and `authEpoch`-fenced `session.on.revoked`.
+2. **`capabilities`:** Reactive `capabilities.ready` (boolean), `capabilities.whenReady()`, `capabilities.has(service, member?)`, and `capabilities.on.change(cb)` — enforced identically at dispatch time by both Bun and Rust servers (`CAPABILITY_UNAVAILABLE`).
+3. **`session`:** Protocol-level auth in `Hello`/`Welcome` supporting anonymous sessions (`userId: null`), `session.ready` (boolean), `session.current`, in-place `session.reauthenticate({ token })` or cookie `session.reauthenticate({ reconnect: true })`, and `authEpoch`-fenced `session.on.revoked`.
 4. **`endpoint`:** Reactive `endpoint.current` and `endpoint.on.change(cb)`.
 
 ---

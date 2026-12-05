@@ -39,7 +39,7 @@ bun add @mrowr/desktop-common-ipc-ws @mrowr/desktop-common-ipc-redis
 
 ## 2. Defining Portable Contracts (`packages/contract`)
 
-Contracts use the **portable schema subset** (Zod 4 / Standard Schema primitives plus `t.bytes()`, `t.int53()`, `t.int64()`, `t.uint64()`, `t.dynamic()`, `t.trimmedString({ minChars, maxChars })`). `defineService` compiles all request objects as **strict/closed** in the Contract IR and **throws at contract-definition time** if non-portable Zod constructs (`.refine()`, `.transform()`, `z.date()`) are used, guaranteeing 100% validation parity with Rust, Python, and C++:
+Contracts use the **portable schema subset** (Zod 4 / Standard Schema primitives plus `t.bytes()`, `t.int53()`, `t.int64()`, `t.uint64()`, `t.dynamic()`, `t.trimmedString({ minChars, maxChars })`). `defineService` compiles all request objects as **strict/closed** in the Contract IR, enforces string `.min()`/`.max()` as **Unicode scalar counts** (matching Rust `min_chars`/`max_chars`), and **throws at contract-definition time** if non-portable Zod constructs (`.refine()`, `.transform()`, `z.date()`) are used, guaranteeing 100% validation parity with Rust, Python, and C++:
 
 ```ts
 // packages/contract/src/todos.ts
@@ -186,7 +186,7 @@ export const authService = defineService({
 });
 ```
 
-Compose your services with the **framework-owned optional `hostService`** exported from `@mrowr/desktop-common-ipc` (which declares `optionalCapability: true` at service level and includes `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`mode: 'stack'`], `beforeClose` [`mode: 'all'` → `BeforeCloseRes[]`], `backRequested` [`mode: 'stack'`], and `nativeCloseGuard`):
+Compose your services with the **framework-owned optional `hostService`** exported from `@mrowr/desktop-common-ipc` (which declares `optionalCapability: true` at service level and includes `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`mode: 'stack'`], `beforeClose` [`mode: 'all'` → `BeforeCloseRes[]`], and `backRequested` [`mode: 'stack'`]; `@mrowr/desktop-common-ipc` also exports standalone `hostContract` for hybrid two-peer apps):
 
 ```ts
 // packages/contract/src/index.ts
@@ -221,13 +221,14 @@ Required methods are compile-time exhaustive; only methods marked `optionalCapab
 
 ```ts
 // packages/core/src/services/todos.ts
-import { createService, RpcError } from '@mrowr/desktop-common-ipc';
+import { createService, RpcError, Target } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/contract';
 import type { TodoRepo } from '../repos/todo-repo';
 
 export function makeTodosService(repo: TodoRepo, logger: Logger) {
   return createService(todosService, {
-    // Server-side per-topic authorization (re-checked automatically on authEpoch changes!)
+    // Server-side per-topic authorization (re-checked on authEpoch changes; revoke mid-session
+    // on entity ACL changes via `router.revokeSubscriptions({ service: 'todos', signal: 'listChanged', topic, userId })`)
     onSubscribe: {
       async listAdded(_topic, ctx) {
         return ctx.auth.userId !== null;
@@ -260,33 +261,29 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
           });
         }
 
-        // Emit ONLY after DB commit. Treat transient broker failure as logged best-effort
-        // (or use a transactional outbox) so a committed write never returns INTERNAL!
+        // Emit ONLY after DB commit, scoped to authorized user(s) so private lists never leak
+        // to unauthorized same-tenant members. Log broker errors best-effort (or use an outbox).
         if (result.created) {
           await ctx
-            .emit('listAdded', {}, { rev: result.rev, list: result.list })
+            .emitTo(Target.user(ctx.auth.userId!), 'listAdded', {}, { rev: result.rev, list: result.list })
             .catch((err) => logger.warn({ err, listId: result.list.id }, 'Signal publish failed'));
         }
         return result.list;
       },
 
       async renameList({ listId, name }, ctx) {
-        // Same entity ACL as onSubscribe: checks tenantId AND userId
-        if (!(await repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId))) {
-          throw new RpcError('FORBIDDEN', 'No access to this list.');
-        }
-        const res = await repo.renameListAtomic(ctx.auth.tenantId!, listId, name);
-        if (res.kind === 'conflict') {
-          throw new RpcError('CONFLICT', `List "${name}" already exists.`);
-        }
+        // Atomic ACL + mutation inside one transaction (no check-then-act race)
+        const res = await repo.renameListAtomic(ctx.auth.tenantId!, ctx.auth.userId!, listId, name);
+        if (res.kind === 'forbidden') throw new RpcError('FORBIDDEN', 'No access to this list.');
+        if (res.kind === 'conflict') throw new RpcError('CONFLICT', `List "${name}" already exists.`);
         return res.list;
       },
 
       async listItems({ listId }, ctx) {
-        if (!(await repo.canAccessList(ctx.auth.tenantId!, ctx.auth.userId!, listId))) {
-          throw new RpcError('FORBIDDEN', 'No access to this list.');
-        }
-        return repo.listItemsWithRev(ctx.auth.tenantId!, listId, { signal: ctx.signal });
+        // Atomic ACL + snapshot read inside one transaction
+        const res = await repo.listItemsWithRev(ctx.auth.tenantId!, ctx.auth.userId!, listId, { signal: ctx.signal });
+        if (!res) throw new RpcError('FORBIDDEN', 'No access to this list.');
+        return res;
       },
 
       async search({ query, limit }, ctx) {
@@ -354,7 +351,8 @@ export function makeFilesService(storage: StorageDriver) {
             await writer.write(chunk);
             bytesWritten += chunk.byteLength;
           }
-          // Streaming digest computed incrementally inside storage driver (O(chunk) RAM, zero Bun-only core APIs)
+          // Re-check cancellation & authEpoch right before durable commit
+          if (ctx.signal.aborted) throw new RpcError('CANCELLED', 'Upload cancelled before commit.');
           const { sha256 } = await writer.commit();
           return { bytesWritten, sha256 };
         } catch (err) {
@@ -400,13 +398,14 @@ export async function onMenuSave(router: AppRouter, userId: string): Promise<boo
   }
 }
 
-// Closing an OS window with an authoritative cohort of top-level tabs (`expectedViewIds`).
+// Closing an OS window with an authoritative cohort of top-level `(viewId, docId)` pairs.
+// Matching `docId` prevents a freshly navigated replacement document from masking an outgoing dirty doc.
 // `Target.window` excludes nested untrusted iframes by default so hung plugins cannot veto close.
 export async function canCloseWindow(
   router: AppRouter,
   userId: string,
   windowId: string,
-  expectedViewIds: readonly string[],
+  expectedDocs: ReadonlyArray<{ viewId: string; docId: string }>,
 ): Promise<{ allow: boolean; reasons: string[] }> {
   const results = await router.callClients(
     Target.window(userId, windowId),
@@ -417,10 +416,10 @@ export async function canCloseWindow(
   );
 
   const reasons: string[] = [];
-  const responded = new Set<string>();
+  const respondedDocs = new Set<string>();
 
   for (const entry of results) {
-    responded.add(entry.endpoint.viewId);
+    respondedDocs.add(`${entry.endpoint.viewId}:${entry.endpoint.docId}`);
     if (entry.ok) {
       // mode: 'all' returns BeforeCloseRes[] — every dirty pane's reason is preserved
       for (const guard of entry.value) {
@@ -432,9 +431,10 @@ export async function canCloseWindow(
     }
   }
 
-  // If a tab in the shell's cohort crashed or vanished before responding -> fail CLOSED
-  for (const viewId of expectedViewIds) {
-    if (!responded.has(viewId)) reasons.push(`Tab ${viewId} is unresponsive or crashed`);
+  for (const { viewId, docId } of expectedDocs) {
+    if (!respondedDocs.has(`${viewId}:${docId}`)) {
+      reasons.push(`Tab ${viewId} (${docId}) is unresponsive, crashed, or navigated mid-close`);
+    }
   }
 
   return { allow: reasons.length === 0, reasons };
@@ -632,7 +632,17 @@ test('isolation: Alice Window 2 receives signal; unauthorized same-tenant Charli
   const cCharlie = createIpc(appContract, { transport: charlie.clientTransport });
   const cBob = createIpc(appContract, { transport: bob.clientTransport });
 
+  const alice2Lists: string[] = [];
+  const charlieLists: string[] = [];
+  const subA2Lists = cA2.todos.on.listAdded({}, ({ list }) => alice2Lists.push(list.name));
+  const subChLists = cCharlie.todos.on.listAdded({}, ({ list }) => charlieLists.push(list.name));
+  await Promise.all([subA2Lists.ready, subChLists.ready]);
+
   const privateList = await cA1.todos.createList({ name: 'Private' });
+  await router.flushSignals();
+  expect(alice2Lists).toEqual(['Private']); // Alice Window 2 receives her new list
+  expect(charlieLists).toEqual([]);         // Same-tenant Charlie never sees Alice's private list
+
   const alice2Seen: string[] = [];
   const subA2 = cA2.todos.on.listChanged({ listId: privateList.id }, (ev) => alice2Seen.push(ev.item.text));
   await subA2.ready;
