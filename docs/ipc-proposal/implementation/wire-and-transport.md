@@ -1,169 +1,161 @@
 # Wire Protocol, Flow Control & Transports
 
-Every transport — WebSockets, native in-process webviews, sandboxed iframe `MessagePort`, and in-memory test pairs — carries the **exact same binary frames**. Neither the client multiplexer nor the backend router knows which transport sits underneath.
+Every transport — WebSockets, shell-integrated native webview bindings, sandboxed iframe `MessagePort`, and `MemoryPair` — carries the exact same two message kinds: **UTF-8 JSON text** for control/RPC/signals and **raw binary** for stream chunks (and rare binary-field DTOs).
 
 ---
 
-## 1. Binary Frame Envelope (8-Byte Fixed Header)
+## 1. Transport SPI
 
-All transports are message-framed (binary WebSocket messages, native webview buffers, `MessagePort` `Uint8Array` transfers, or in-memory channel items), so no outer length prefix is required inside the frame itself.
-
-```text
- 0               1               2               3
- 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|   opcode (u8) |   flags (u8)  |          reserved (u16 = 0)   |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                         id (u32 LE)                           |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                    payload (0..N bytes, 8-byte aligned)       |
-...
+```ts
+// TypeScript (@mrowr/desktop-common-ipc)
+export interface Transport {
+  send(msg: string | Uint8Array): void; // adapters enforce bounded egress (overflow closes connection)
+  onMessage(cb: (msg: string | Uint8Array) => void): () => void;
+  onClose(cb: (reason?: string) => void): () => void;
+  close(reason?: string): void;
+}
 ```
 
-- **`id` allocation prevents collisions without coordination:**
-  - `id = 0`: connection-level frames (`HELLO`, `WELCOME`, `CONTROL`).
-  - **Odd `id`s** (`1, 3, 5, ...`): allocated by the **client** (`CALL`, `STREAM_OPEN`, `SUB_OPEN`).
-  - **Even `id`s** (`2, 4, 6, ...`): allocated by the **server** (reverse `CALL`s).
-  - Wrap-around skips `0` and any currently active `id`.
-- **Hard frame size cap:** Default `MAX_FRAME_BYTES = 1 MiB` (configurable per router/transport). Frames larger than the cap close the connection with `PAYLOAD_TOO_LARGE` before allocating CBOR decode structures. `STREAM_CHUNK` uses 64 KiB chunks by default.
+```rust
+// Optional Rust (desktop-common-ipc) — zero dyn async overhead per frame
+pub enum WireMessage {
+    Text(String),
+    Binary(bytes::Bytes),
+}
+
+pub struct RawConnection {
+    pub tx: tokio::sync::mpsc::Sender<WireMessage>,   // bounded (default 128); try_send overflow closes conn
+    pub rx: tokio::sync::mpsc::Receiver<WireMessage>,
+}
+```
+
+### Limits & ID Ownership
+- **`MAX_FRAME_BYTES = 1 MiB`** (configurable per router/adapter). WS servers configure `maxPayloadLength` / `max_message_size = MAX_FRAME_BYTES`. An oversized **outbound** `reply` (e.g., `readText` > 1 MiB) catches before send and returns a per-call `RpcError('PAYLOAD_TOO_LARGE')` instead of closing the connection.
+- **Per-connection admission caps** (configurable defaults): max `128` concurrent calls, `16` concurrent streams, `256` active subscriptions, `16` attached child iframes. Exceeding returns `RATE_LIMITED`.
+- **Monotonic `u32` IDs (no collision, no unsafe wrap):**
+  - `id = 0` (or omitted): connection-level messages (`hello`, `welcome`, `ctrl`).
+  - **Odd `id`s** (`1, 3, 5, ...`): client-initiated (`call`, `stream_open`, `sub_open`).
+  - **Even `id`s** (`2, 4, 6, ...`): server-initiated (reverse `call`).
+  - Never wrap into recently-cancelled IDs — initiate a clean reconnect well before `u32` exhaustion (~2 billion operations).
+- **Unknown / late frames:** Late frames for already-closed IDs are silently ignored (never error-loop). Unknown message types (`t`), invalid binary kind bytes, or malformed JSON close the connection as a protocol error.
 
 ---
 
-## 2. Opcode Table (14 Opcodes Total)
+## 2. Wire Messages (Plain JSON Text + 2 Binary Kinds)
 
-| Opcode | Name | Dir | `id` | `flags` | Payload |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `0x01` | `HELLO` | C → S | `0` | `0` | CBOR `{ proto: 1, auth?: map }` |
-| `0x02` | `WELCOME` | S → C | `0` | `0` = ok, `1` = reject | Ok: CBOR `{ proto: 1, endpoint, session, services }` · Reject: CBOR `RpcError` |
-| `0x03` | `CONTROL` | Both | `0` | `0` | CBOR `{ op, ... }` (lifecycle, reauth, deep links, child iframe attach/detach, ping/pong) |
-| `0x10` | `CALL` | Both | odd (C→S) / even (S→C) | `0` | CBOR `{ s, v, m, i?, cid? }` |
-| `0x11` | `REPLY` | Both | matches `CALL`/`STREAM_OPEN` | `0` = ok, `1` = err | Ok: CBOR output · Err: CBOR `RpcError` |
-| `0x12` | `CANCEL` | Both | matches active `id` | `0` | Empty (best-effort cancellation signal) |
-| `0x20` | `STREAM_OPEN` | C → S | odd | bit 0 = `c2s` (`0` = `s2c`) | CBOR `{ s, v, m, i?, credit, cid? }` |
-| `0x21` | `STREAM_CHUNK` | Sender → Receiver | matches `STREAM_OPEN` | `0` | **Raw binary bytes** (`frame[8..]`, zero CBOR overhead) |
-| `0x22` | `STREAM_CREDIT` | Receiver → Sender | matches `STREAM_OPEN` | `0` | **4-byte `u32 LE`** additional byte credit |
-| `0x23` | `STREAM_END` | Sender → Receiver | matches `STREAM_OPEN` | `0` = clean EOF, `1` = error | `flags=0`: empty · `flags=1`: CBOR `RpcError` |
-| `0x30` | `SUB_OPEN` | C → S | odd | `0` | CBOR `{ s, v, n, t, cid? }` |
-| `0x31` | `SUB_ACK` | S → C | matches `SUB_OPEN` | `0` = ok, `1` = err | `flags=0`: empty · `flags=1`: CBOR `RpcError` |
-| `0x32` | `SUB_EVENT` | S → C | matches `SUB_OPEN` | `0` | CBOR event payload |
-| `0x33` | `SUB_CLOSE` | Both | matches `SUB_OPEN` | `0` = clean, `1` = revoked/err | `flags=0`: empty · `flags=1`: CBOR `RpcError` |
+### JSON Text Messages (`string`)
 
-### `CONTROL` (`0x03`) Operations (`id = 0`)
-Kept inside one opcode so the frame switch stays tiny:
-- **Client → Server:** `ready`, `bootFatal { message, stack? }`, `reauth { auth? }`, `deepLinkAck { seq }`, `attachChild { cid, allow }`, `detachChild { cid }`, `ping { ts }`.
-- **Server → Client:** `readyAck`, `sessionState { session, services, endpoint? }`, `sessionRevoked { reason }`, `deepLink { seq, route }`, `appState { state }`, `reauthReply { ok, session?, services?, error? }`, `childAttached { cid, ok, error? }`, `pong { ts }`.
-
-*(Wire protocol version check: if `HELLO.proto !== 1`, server replies `WELCOME (flags=1)` with `RpcError('VERSION_MISMATCH')` and closes; client sets `lifecycle.state = 'version_mismatch'` and does **not** reconnect-loop.)*
-
----
-
-## 3. Deterministic RFC 8949 CBOR Subset
-
-Both TS and Rust speak the exact same strict subset of CBOR (no indefinite-length items, no NaN/Infinity floats unless explicitly allowed, max nesting depth 32, duplicate map keys rejected):
-
-| Logical Type | CBOR Wire Type | TypeScript Value | Rust Type |
+| `t` | Dir | Fields | Semantics |
 | :--- | :--- | :--- | :--- |
-| `bool` | Simple `0xf4`/`0xf5` | `boolean` | `bool` |
-| `int53` | Major 0 / 1 within `±(2^53-1)` | `number` (`Number.isSafeInteger`) | `Int53` (newtype over `i64` range-checked) |
-| `int64` | Major 0 / 1 within `i64` | `bigint` (schema coerces decoded safe `number` → `BigInt`) | `i64` / `Int64` |
-| `u32` | Major 0 within `0..=2^32-1` | `number` | `u32` |
-| `f64` | Major 7 IEEE-754 float64 | `number` (finite) | `f64` |
-| `string` | Major 3 UTF-8 text | `string` | `String` |
-| `bytes` | Major 2 byte string | `Uint8Array` (subarray slice, zero copy) | `bytes::Bytes` (`serde_bytes`) |
-| `Option<T>` | Field **absent** from map | `undefined` (explicit `null` rejected!) | `Option<T>` |
-| `Nullable<T>` | CBOR `null` (`0xf6`) or `T` | `T \| null` | `Nullable<T>` |
-| `struct` / object | Major 5 map (UTF-8 keys) | Plain object (no `__proto__`/`constructor` keys) | `#[ipc::dto] struct` |
-| `enum` (tagged) | Major 5 map with `kind` key | Discriminated union | `#[ipc::dto] #[serde(tag = "kind")] enum` |
+| `hello` | C → S | `{ t: 'hello', proto: 1, auth?: Record<string, string> }` | Opens session (`auth` omits `null`/`undefined` entries) |
+| `welcome` | S → C | `{ t: 'welcome', proto: 1, ok: true, endpoint, session, services }` or `{ t: 'welcome', proto: 1, ok: false, error }` | Negotiates protocol version (`VERSION_MISMATCH` sets `lifecycle.state = 'version_mismatch'`, no reconnect loop) and advertises mounted `{ [service]: { version, members } }` |
+| `ctrl` | Both | `{ t: 'ctrl', op, ... }` | `ready`, `readyAck`, `deepLink { seq, route }`, `deepLinkAck { seq }`, `appState { state }`, `sessionState { session, services, endpoint? }`, `sessionRevoked { reason }`, `attachChild { cid, allow }`, `childAttached { cid, ok, error? }`, `detachChild { cid }` |
+| `call` | Both | `{ t: 'call', id, s, v, m, i?, cid? }` | Request/response RPC (`i` omitted when zero-input) |
+| `reply` | Both | `{ t: 'reply', id, ok: true, o? }` or `{ t: 'reply', id, ok: false, e }` | Terminal response for `call`, `c2s` upload commit, or rejected `stream_open` (`o` omitted/`null` for unit output) |
+| `cancel` | Both | `{ t: 'cancel', id }` | Best-effort cancellation for active `call`, `stream`, or reverse `call` |
+| `stream_open` | C → S | `{ t: 'stream_open', id, dir: 's2c' \| 'c2s', s, v, m, i?, credit, cid? }` | Opens binary stream (`credit` = initial chunk count for `s2c`, `0` for `c2s`) |
+| `stream_credit` | Both | `{ t: 'stream_credit', id, chunks: number }` | Grants `chunks` additional chunk credits (each chunk ≤ 64 KiB) |
+| `stream_end` | Both | `{ t: 'stream_end', id, e? }` | Clean EOF (`e` omitted) or server `s2c` stream error (`e: RpcError`). Clients only send clean EOF (`e` omitted); client abort always uses `cancel` |
+| `sub_open` | C → S | `{ t: 'sub_open', id, s, v, n, topic, cid? }` | Parameterized signal subscription |
+| `sub_ack` | S → C | `{ t: 'sub_ack', id, ok: true }` or `{ t: 'sub_ack', id, ok: false, e }` | Settles `sub.ready` |
+| `sub_event` | S → C | `{ t: 'sub_event', id, p }` | Signal payload (always arrives strictly after `sub_ack(ok)`) |
+| `sub_close` | Both | `{ t: 'sub_close', id, e? }` | Client clean unsubscribe (`e` omitted) or server revocation (`e: RpcError` → resolves `sub.closed` with `e`) |
 
-- **Rust crate:** `ciborium` (pure Rust, `serde` integration, `serde_bytes` for `Bytes`).
-- **TS codec (`packages/ipc/src/codec/cbor.ts`):** ~220-line zero-dependency encoder/decoder using `DataView` + `TextEncoder`/`TextDecoder`, returning zero-copy `Uint8Array.subarray(...)` views for byte strings and rejecting prototype-pollution keys (`__proto__`, `constructor`, `prototype`).
-- **Canonical Topic Key:** Topic objects for `SUB_OPEN` are encoded with **sorted UTF-8 map keys** (RFC 8949 §4.2.1 canonical ordering) so identical `{ a: 1, b: 2 }` and `{ b: 2, a: 1 }` hash to the exact same `TopicKey` bytes on both Bun and Rust.
+### Binary Frames (`Uint8Array` / `bytes::Bytes`) — 8-Byte Aligned Header
+
+Only **2 binary frame kinds** exist:
+
+```text
+Kind 0x01 — STREAM_CHUNK (hot path: zero JSON, zero base64, zero copy on receive):
+  Bytes 0..4:  [0x01, 0x00, 0x00, 0x00]
+  Bytes 4..8:  stream_id (u32 LE)
+  Bytes 8..:   raw chunk bytes (1..=65536 bytes; 0-byte chunks rejected as protocol error)
+
+Kind 0x02 — JSON_WITH_BIN (only when a call/reply/event DTO contains `t.bytes()` fields):
+  Bytes 0..4:  [0x02, 0x00, 0x00, 0x00]
+  Bytes 4..8:  json_len (u32 LE)
+  Bytes 8..8+json_len: UTF-8 JSON where each `t.bytes()` value is `{ "$b": offset, "n": byteLen }`
+  Bytes 8+json_len..:  concatenated raw byte slices (zero base64!)
+```
+
+### JSON Value Rules (Exact TS ↔ Optional Rust Parity)
+- **`int53`:** JSON number validated with `Number.isSafeInteger(v)` (`±9007199254740991`).
+- **`int64`:** Validated base-10 decimal string (`"-9223372036854775808"`..`"9223372036854775807"`), parsed to `bigint` in TS and `i64` in Rust.
+- **`f64`:** Finite JSON number (both `1` and `1.5` deserialize cleanly to `f64` in `serde_json` and `number` in JS; `NaN`/`Infinity` rejected).
+- **`Option<T>` vs `Nullable<T>`:** `Option<T>` = key absent (`undefined` omitted natively by `JSON.stringify`; explicit `null` rejected). `Nullable<T>` = explicit JSON `null` or `T`.
+- **Unit & empty topic:** Zero-input calls omit `i`; unit call outputs omit `o`; `EmptyTopic` is `{}`.
+- **Canonical `TopicKey`:** Deterministic JSON serialization of the **validated** topic object with object keys sorted lexicographically by UTF-8 code points (identical 15-line function in TS and Rust).
 
 ---
 
-## 4. Stream State Machine & Credit Backpressure
+## 3. Stream Terminal Rules, Chunk Credit & Overflow Policy
 
 ```mermaid
 sequenceDiagram
     participant C as Client
     participant S as Server
     Note over C,S: Client-to-Server Upload (EOF-Only Commit)
-    C->>S: STREAM_OPEN (flags=c2s, credit=0, input={handle})
-    S->>C: STREAM_CREDIT (262144 bytes)
+    C->>S: JSON stream_open (dir=c2s, credit=0, i={handle})
+    S->>C: JSON stream_credit (chunks=4)
     loop While chunks remain and credit > 0
-        C->>S: STREAM_CHUNK (raw 64 KiB, zero CBOR)
-        Note over S: Checks maxBytes & int53 BEFORE write_chunk
-        S->>C: STREAM_CREDIT (131072 bytes once drained)
+        C->>S: BIN 0x01 (streamId, raw <= 64 KiB)
+        Note over S: Enforces credit > 0, len in 1..=64KiB, maxBytes BEFORE enqueue
+        S->>C: JSON stream_credit (chunks=2 once 2 chunks drained)
     end
     alt Clean EOF
-        C->>S: STREAM_END (flags=0, clean EOF)
-        Note over S: chunks yields None -> writer.commit()
-        S->>C: REPLY (flags=0, { bytesWritten, sha256 })
-    else Abort / Disconnect / Error
-        C->>S: CANCEL (or transport closes)
-        Note over S: chunks yields Err(CANCELLED/DISCONNECTED) -> writer.abort()
+        C->>S: JSON stream_end (id)
+        Note over S: IncomingStream drains buffered data -> yields clean EOF -> writer.commit()
+        S->>C: JSON reply (ok=true, { bytesWritten, sha256 })
+    else Cancel / Drop / Credit Violation / maxBytes
+        C->>S: JSON cancel (or transport closes)
+        Note over S: Separate terminal error flag -> IncomingStream throws/Err -> writer.abort()
     end
 ```
 
-### Flow-Control Invariants
-1. **Initial window:** `256 KiB` (`4 × 64 KiB` chunk size). For `s2c`, client passes `credit: 262144` in `STREAM_OPEN`. For `c2s`, server sends `STREAM_CREDIT(262144)` once the handler opens `IncomingStream`.
-2. **Sender backpressure:** Sender deducts `chunk.byteLength` from `remainingCredit` on send. If `remainingCredit === 0`, the producer suspends until `STREAM_CREDIT` arrives or cancellation/close triggers. (A single chunk up to `min(remainingCredit, 64 KiB)` is sent; chunks larger than `64 KiB` are sliced by the library automatically so a user passing a 10 MiB `Uint8Array` never exceeds `MAX_FRAME_BYTES`!)
-3. **Receiver replenishment:** Receiver enqueues chunks into a bounded queue. Whenever `consumedSinceLastGrant >= 128 KiB`, it emits `STREAM_CREDIT(consumedSinceLastGrant)`.
-4. **EOF-only upload guarantee:** For `c2s` uploads, `IncomingStream` terminates cleanly (`return` / `None`) **strictly** upon receiving `STREAM_END (flags=0)`. Any `CANCEL`, `STREAM_END (flags=1)`, malformed frame, or transport disconnect injects `RpcError('CANCELLED' | 'DISCONNECTED')` into `IncomingStream` so `writeStream` jumps straight to `writer.abort()`.
-5. **Cancellation preemption:** `CANCEL` is processed on the connection control loop immediately (independent of blocked stream credit!) and trips the handler's `AbortSignal` / `CancellationToken`.
+### Non-Negotiable Concurrency & Safety Invariants
+1. **Unambiguous open/terminal rules:**
+   - `s2c` open **never** sends `reply(ok)` — server streams `0x01` chunks immediately and ends with `stream_end` (clean EOF or `e: RpcError`).
+   - Rejected `stream_open` (both `s2c` and `c2s` — auth, capability, validation, or handler error before streaming starts) **always** replies with `reply(ok=false, e)`.
+   - `c2s` clean EOF (`stream_end` with no `e`) ends `IncomingStream` cleanly, handler runs `writer.commit()`, and server finishes with `reply(ok=true, output)` or `reply(ok=false, e)`.
+2. **Reader loop NEVER blocks (zero deadlocks):**
+   - Connection reader never `.await`s on a per-stream data queue or on the connection's outbound send queue.
+   - **Chunk-count credit (`WINDOW = 4` chunks × `64 KiB` = `256 KiB` max per stream):** Receiver tracks `remainingRxChunks` (initialized to `4`, checked with saturating arithmetic against a `MAX_WINDOW = 16` ceiling). Receiving a `0`-byte chunk, a `> 64 KiB` chunk, or a chunk when `remainingRxChunks === 0` is a protocol error → fails the stream and closes the connection. Because each chunk consumes 1 credit and `MAX_WINDOW` is small, the per-stream queue can **never** fill unexpectedly, so enqueue is strictly non-blocking (`try_send` / bounded ring)!
+   - **Sender auto-slicing:** Passing a 5 MiB `Uint8Array` to `writeStream` or yielding one from `readStream` slices it into `<= 64 KiB` chunks automatically before sending.
+   - **One pump per active outbound stream:** Each `s2c` stream runs its own async pump so one slow/blocked reader never stalls other streams or calls.
+3. **Separate terminal state from data queue (EOF-only upload safety):**
+   - `IncomingStream` stores `{ queue: VecDeque<Bytes>, terminal: Option<CleanEof | RpcError> }` behind a lightweight notify/waker (TS async queue or Rust `Mutex + Notify`) — **NOT** raw `mpsc::Receiver` drop-equals-EOF!
+   - Dropping the connection/sender without an explicit `stream_end` sets `terminal = Some(DISCONNECTED)`. Clean EOF (`None` / loop exit) is yielded **strictly** after `queue` drains AND `terminal == CleanEof`. `cancel` sets `terminal = Some(CANCELLED)` immediately (waking any blocked pull even if `queue` was full!).
+4. **Slow-consumer outbound overflow policy:**
+   - If a connection's bounded outbound queue (`128` messages) cannot accept a frame without blocking (`try_send` full / WS `bufferedAmount > HIGH_WATER_MARK`), **close that slow connection** immediately. Control/revocation frames (`sub_close`, `sessionRevoked`) are never silently dropped, and one stalled subscriber can never head-of-line block other tenants or views.
 
 ---
 
-## 5. Reconnect, Session Refresh & Resubscribe
+## 4. Reconnect, `session.reauthenticate()` & `sessionRevoked`
 
-Applies automatically on network transports (browser WS) and cleanly handles view reloads:
-
-1. **Lazy initial connect:** `createIpc(...)` starts in `state = 'idle'`. First call, `on.*` signal subscription, `lifecycle.ready()`, or `session.on.change` triggers `connecting` → `HELLO` → `WELCOME` → `open`. Early calls/subscriptions queue until `WELCOME` (bounded by each call's `timeoutMs` / `signal`).
-2. **Transient disconnect (`open` → `reconnecting`):**
-   - All in-flight `CALL`s and active `STREAM`s immediately reject with `RpcError('DISCONNECTED', ..., { retryable: true })` (never silently retried to prevent duplicate mutations).
-   - Active signal `Subscription`s stay alive in client memory (`reconnecting` state) — **not** torn down!
-   - Exponential backoff with full jitter (`250ms` → `500ms` → `1s` → `2s` → `5s` cap; immediate retry on browser `online` event).
-   - On reconnect: re-runs `authProvider()`, sends `HELLO`, receives `WELCOME` (updates `session` & `capabilities`), re-issues `SUB_OPEN` for every still-subscribed signal, awaits all `SUB_ACK`s (if any returns `FORBIDDEN`, settles that subscription's `closed` promise with `RpcError('FORBIDDEN')` and removes it), then fires `lifecycle.on.reconnected()`.
-3. **Permanent close (`closed`):** Triggered by explicit `ipc.close()`, `WELCOME` rejection (`UNAUTHENTICATED` on invalid credentials, `FORBIDDEN` origin), or `sessionRevoked` (when no anonymous mode applies).
-4. **Explicit `session.reauthenticate()`:** Re-runs `authProvider()`.
-   - **Token auth** (non-empty map returned): sends `CONTROL{ op: 'reauth', auth }` in-place over the open connection, awaits `reauthReply`, updates `session` + `capabilities`, and re-authorizes active subscriptions without dropping the socket.
-   - **Cookie auth** (`{}` / `undefined` returned on a browser WebSocket): performs a clean WS reconnect so the HTTP upgrade carries the newly set `HttpOnly` cookie, automatically re-subscribes active signals, and resolves once `WELCOME` completes.
+1. **Lazy connect & `reconnecting`:** Starts `'idle'`. First call, signal sub, `lifecycle.ready()`, or `session.on.change` initiates `connecting` → `hello` → `welcome` → `open`. Calls invoked during `connecting` queue until `welcome` (bounded by `timeoutMs`/`signal`); calls invoked during `reconnecting` fail fast with `DISCONNECTED` (`retryable: true`) unless queued on initial boot.
+2. **Browser WebSocket pre-upgrade 403 (`1006`):** Browsers hide HTTP 403 status codes on rejected WS upgrades and emit opaque close `1006`. Policy: on initial connect (never reached `open`), retry up to 3 times with short jittered backoff (`250ms`, `500ms`, `1s`), then transition to `lifecycle.state = 'closed'` so `AuthGate` renders `<ConnectionErrorScreen />`. After an established `open` session drops, stay in `reconnecting` with capped exponential backoff (`250ms`..`5s`, immediate retry on browser `online`).
+3. **`session.reauthenticate()` (serialized clean reconnect):**
+   - Concurrent `reauthenticate()` calls coalesce/serialize cleanly.
+   - Re-runs `authProvider()`, strips `null`/`undefined` entries (so `{ token: null }` becomes `{}`), and performs a clean transport reconnect (sending fresh `HttpOnly` cookies on the WS upgrade and fresh `auth` in `hello`).
+   - Atomically replaces `session` + `capabilities` on `welcome`, re-issues `sub_open` for active subscriptions (resolving any denied sub's `closed` with `FORBIDDEN`), and fires `lifecycle.on.reconnected()`.
+4. **`sessionRevoked` (no `AuthGate` trap):**
+   - Server cancels in-flight calls, drops active subs, sends `ctrl{ op: 'sessionRevoked', reason }`, and closes the old session.
+   - Client runs `session.on.revoked(reason)` listeners **first** (so the app clears its in-memory token), clears `session.current`, and immediately reconnects cleanly (connecting as `Principal.anonymous()` in SaaS so `AuthGate` shows `<LoginScreen />`, transitioning to `'closed'` only if the subsequent `welcome` rejects).
+5. **Deep-link replay:** Unacked links stay in server `deepLinkQueues` + client buffer. If the user's `lifecycle.on.deepLink` callback throws/rejects, the link is **not** acked and replays on the next `lifecycle.on.deepLink` registration or reconnect/`ready` — never in an immediate spin loop.
 
 ---
 
-## 6. Transport SPI & Concrete Implementations
+## 5. Shell-Integrated Native Webview Binding (Zero TCP)
 
-### Core SPI
-```ts
-// TypeScript (@mrowr/desktop-common-ipc)
-export interface FrameTransport {
-  send(frame: Uint8Array): void;
-  onFrame(cb: (frame: Uint8Array) => void): () => void;
-  onClose(cb: (reason?: string) => void): () => void;
-  close(reason?: string): void;
-}
-```
-```rust
-// Rust (desktop-common-ipc) — zero trait-object overhead per frame!
-pub struct RawConnection {
-    pub tx: tokio::sync::mpsc::Sender<bytes::Bytes>,   // bounded (e.g. 64 frames)
-    pub rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
-}
-```
+Desktop and mobile shells (e.g., `@n1h/sweetview-webview-bun` on Bun, or `wry` / native shell runtimes on optional Rust) integrate IPC directly into their native webview binding. `desktop-common-ipc` does **not** reimplement OS webviews — it defines a minimal integration contract:
 
-### Transport Matrix
-
-| Environment | Client Side | Server / Shell Side | Zero TCP? | Zero Base64? |
-| :--- | :--- | :--- | :---: | :---: |
-| **Localhost / SaaS / Hybrid Cloud** | Built-in `WebSocket` (`binaryType = 'arraybuffer'`) inside `@mrowr/desktop-common-ipc` | `@mrowr/desktop-common-ipc-ws` (Bun/Node) or `desktop-common-ipc-ws` (Axum 0.8), binary WS messages | N/A (network) | Yes |
-| **Windows Desktop (WebView2)** | Preload `Symbol.for('mrowr.ipc.nativeTransport')` over WebView2 `SharedBuffer` / `postMessageWithAdditionalObjects` (or native C ring buffer) | `desktop-common-ipc-webview` / `@mrowr/desktop-common-ipc-webview` in-process bridge | **Yes** | **Yes** |
-| **macOS / iOS (WKWebView)** | Preload `Symbol.for('mrowr.ipc.nativeTransport')` over private in-process `WKURLSchemeHandler` binary bridge (`ipc-bridge://`) | `desktop-common-ipc-webview` in-process `WKURLSchemeHandler` (`NSData` → `Bytes`, zero socket!) | **Yes** | **Yes** |
-| **Android (WebView)** | Preload over `WebViewCompat.addWebMessageListener` (`TYPE_ARRAY_BUFFER`) | `desktop-common-ipc-webview` JNI/Kotlin bridge | **Yes** | **Yes** |
-| **Sandboxed Iframe** | `MessagePort` transferred from parent via one-time mount handshake | Routed through parent connection with `cid` + server-side `childAllowlist` | **Yes** (desktop) | **Yes** |
-| **Unit / Conformance Tests** | `MemoryPair` direct async queue | `MemoryPair` direct async queue | **Yes** | **Yes** |
-
-### Zero-TCP Embedded Media (`shell.mediaOrigin`)
-Desktop/mobile shells expose `shell.mediaOrigin` (strictly distinct from `shell.appOrigin` so user-controlled HTML/SVG can never run in app origin) backed by an **in-process custom protocol handler**:
-- **WebView2:** `AddWebResourceRequestedFilter` on `https://media.app.localhost/*` returning an `IStream` with `206 Partial Content`, `Accept-Ranges: bytes`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox`.
-- **WKWebView:** Separate `WKURLSchemeHandler` (`app-media://local/...`) streaming `Range` slices directly from `StorageDriver` with `nosniff`.
-- **Localhost Dev (Stage 1 only):** `startDevMediaServer` / `spawn_dev_media_server` binds `127.0.0.1:3001` with an ephemeral per-process HMAC-SHA256 signing key and returns a `DevMediaServer` signer handle so localhost dev exercises the exact same isolated-origin `<video src={url}>` flow without a shell.
+1. **Preload connection factory (main frame of `shell.appOrigin` only):**
+   - Shell injects a frozen factory onto `globalThis[Symbol.for('mrowr.ipc.connect')]: () => Transport` before page JS executes.
+   - Using a **factory** (instead of a singleton transport object) ensures Vite HMR reloads or hybrid dual-client setups never double-send `hello` or collide IDs on a shared transport.
+2. **Host-side origin & main-frame enforcement:**
+   - Preload injection alone is never the security boundary: the native host verifies on every incoming message/channel open that it originates from the top-level main frame at `shell.appOrigin` before routing it to `router.attachConnection(...)`.
+3. **Shell-private pre-ready `bootFatal` hook:**
+   - Pre-mount page crashes happen *before* lazy `hello` runs, so they do **not** travel as unauthenticated protocol frames. The shell preload registers a one-shot `window.onerror` / `unhandledrejection` listener that calls a shell-private native callback until `lifecycle.ready()` succeeds, then unregisters itself.
+4. **In-process transport & isolated media (`shell.mediaOrigin`):**
+   - Whatever native channel the shell already owns (shared-memory ring buffer, native `postMessage` + binary custom protocol, `WebMessageCompat` `ArrayBuffer`) adapts directly to `Transport` (`send(string | Uint8Array)`) with **zero TCP listeners**.
+   - Media URLs from `getResourceUrl` are served by the shell's separate custom-protocol origin (`shell.mediaOrigin`, strictly distinct from `shell.appOrigin`) with `206 Partial Content`, `Accept-Ranges: bytes`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox`.

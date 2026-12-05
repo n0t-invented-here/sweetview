@@ -1,57 +1,32 @@
-# Contracts, Portable Schema IR & Rust → TS Codegen
+# Contracts, Portable Schema Rules & Optional Rust → TS Export
 
-Independent, composable per-service contracts work **zero-codegen** in TS↔TS monorepos and via **single-command deterministic export** in Rust→TS workspaces — with zero intermediate `.proto`/`.idl` files.
+Independent, composable per-service contracts work **zero-codegen** in Bun/TS monorepos (frontend and backend import the exact same `.ts` file) and via **single-command deterministic export** in the optional Rust track.
 
 ---
 
-## 1. Canonical Portable Schema IR
+## 1. Normalized Portable Schema IR
 
-Both TypeScript (`defineService`) and Rust (`#[ipc::service]` + `#[ipc::dto]`) produce the exact same structural IR (`ServiceDescriptor`), enabling 1:1 validation parity, Rust → TS export, and cross-language conformance checks.
+Rather than demanding impossible nominal metadata from erased TypeScript types (like `.brand<'ResourceHandle'>()` or variable names on `const TodoList = z.object(...)`), cross-language conformance compares a **normalized structural IR** representing exact wire semantics (single representation for `optional` and `defaultValue`, refs inlined, nominal brand/newtype names stripped):
 
 ```ts
 export type SchemaNode =
   | { kind: 'unit' }
   | { kind: 'bool' }
   | { kind: 'string'; trim?: boolean; minChars?: number; maxChars?: number }
-  | { kind: 'int53'; min?: number; max?: number; default?: number }
-  | { kind: 'int64'; min?: string; max?: string; default?: string } // decimal string in JSON IR
+  | { kind: 'int53'; min?: number; max?: number }
+  | { kind: 'int64'; min?: string; max?: string } // decimal string bounds
   | { kind: 'f64' }
   | { kind: 'bytes' }
-  | { kind: 'option'; inner: SchemaNode }     // absent key vs present (never explicit null)
-  | { kind: 'nullable'; inner: SchemaNode }   // explicit null vs value
+  | { kind: 'nullable'; inner: SchemaNode }       // explicit JSON null allowed
   | { kind: 'array'; item: SchemaNode }
-  | { kind: 'newtype'; name: string; inner: SchemaNode }
-  | { kind: 'object'; name?: string; fields: FieldDesc[] } // always strict (unknown fields rejected)
-  | { kind: 'taggedUnion'; name?: string; tag: string; variants: VariantDesc[] }
-  | { kind: 'ref'; name: string };
+  | { kind: 'object'; fields: FieldDesc[] }       // always strict (recursively rejects unknown keys)
+  | { kind: 'taggedUnion'; tag: string; variants: VariantDesc[] };
 
 export interface FieldDesc {
-  name: string;        // camelCase wire key
+  name: string;         // camelCase wire key
   schema: SchemaNode;
-  optional: boolean;
+  optional: boolean;    // key may be absent (explicit null rejected unless schema.kind === 'nullable')
   defaultValue?: unknown;
-}
-
-export interface ServiceDescriptor {
-  name: string;
-  version: number;     // positive integer major version
-  optionalService?: boolean;
-  types: Record<string, SchemaNode>;
-  errors: Record<string, SchemaNode>;
-  calls: Record<string, { input: SchemaNode; output: SchemaNode; optional?: boolean }>;
-  streams: Record<string, {
-    direction: 'server-to-client' | 'client-to-server';
-    input: SchemaNode;
-    chunk: SchemaNode;
-    output?: SchemaNode;
-    maxBytes?: number;
-  }>;
-  signals: Record<string, { topic: SchemaNode; payload: SchemaNode }>;
-  clientCalls?: Record<string, {
-    mode: 'single' | 'stack' | 'all';
-    input: SchemaNode;
-    output: SchemaNode;
-  }>;
 }
 ```
 
@@ -60,118 +35,75 @@ export interface ServiceDescriptor {
 ## 2. TypeScript Contract Engine (`defineService` + Zod 4)
 
 ### Portable Helpers (`t.*`)
-Standard Zod 4 schemas cover `z.object`, `z.array`, `z.string`, `z.boolean`, `z.discriminatedUnion`, `z.literal`, `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()`. The `t.*` helpers fill the exact gaps where JS/Zod differs from Rust:
+Standard Zod 4 covers `z.object`, `z.array`, `z.string`, `z.boolean`, `z.number`, `z.discriminatedUnion`, `z.literal`, `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()`. The `t.*` helpers ensure exact wire semantics and Unicode-scalar parity with optional Rust:
 
-| Helper | Runtime Behavior | IR Node |
+| Helper | Wire Encoding | Runtime Validation |
 | :--- | :--- | :--- |
-| `t.bytes()` | `z.instanceof(Uint8Array)` | `{ kind: 'bytes' }` |
-| `t.int53(opts?)` | `Number.isSafeInteger(v)` + `min`/`max` + optional `default` | `{ kind: 'int53', ... }` |
-| `t.int64(opts?)` | Accepts `bigint` (or safe-int `number` coerced to `BigInt` on CBOR decode); enforces signed 64-bit bounds `[-2^63, 2^63-1]` | `{ kind: 'int64', ... }` |
-| `t.string({ minChars?, maxChars? })` | Counts **Unicode scalar values** (`countScalars(s)` iterating code points, matching Rust `str::chars().count()`, NOT UTF-16 `.length`) | `{ kind: 'string', minChars, maxChars }` |
-| `t.trimmedString({ minChars?, maxChars? })` | Trims Unicode whitespace first, then checks scalar `minChars`/`maxChars` (matching Rust `#[ipc(trim, min_chars, max_chars)]`) | `{ kind: 'string', trim: true, ... }` |
+| `t.bytes()` | Binary attachment (`0x02`) or raw `STREAM_CHUNK` (`0x01`) | `v instanceof Uint8Array` |
+| `t.int53(opts?)` | JSON number | `Number.isSafeInteger(v)` + optional `min`/`max`/`default` |
+| `t.int64(opts?)` | JSON decimal string | Strict signed 64-bit integer string `[-2^63, 2^63-1]` → parsed to `bigint` (serialized back to decimal string on send) |
+| `t.string({ minChars?, maxChars? })` | JSON UTF-8 string | Counts Unicode scalar values (rejects lone UTF-16 surrogates, matches Rust `str::chars().count()`) |
+| `t.trimmedString({ minChars?, maxChars? })` | JSON UTF-8 string | Trims Unicode whitespace, then checks scalar `minChars`/`maxChars` |
 
-Each `t.*` helper attaches a non-enumerable `Symbol.for('mrowr.ipc.portable')` metadata tag onto the Zod schema.
+*(Each helper attaches a non-enumerable `Symbol.for('mrowr.ipc.portable')` tag onto the Zod schema.)*
 
-### Startup Validation in `defineService(name, def)`
-Runs once when the contract module is imported (fail-fast at startup, zero per-call AST walking):
+### Allowlist Zod 4 Walker (`defineService(name, def)`)
+Runs once at module import (fail-fast at startup, zero per-call AST walking):
 
 1. Validates `name` (`^[a-z][a-zA-Z0-9_-]*$`) and `version` (positive safe integer).
-2. Walks every Zod node in `calls`, `streams`, `signals`, `errors`, `clientCalls`:
-   - Recognizes symbol-tagged `t.*` helpers first.
-   - Maps standard Zod 4 primitives/objects/arrays/unions/optionals/nullables/defaults/brands into `SchemaNode`.
-   - **Immediately throws `ContractError` with field path** if it encounters non-portable nodes: custom `.refine()`/`.superRefine()`/`.transform()`, `z.date()`, `z.map()`, `z.set()`, `z.symbol()`, `z.any()`, `z.unknown()`, or non-object top-level call inputs.
-3. Wraps every request `z.object(...)` with `.strict()` so unknown wire fields fail with `RpcError('INVALID_INPUT')`.
-4. Rejects `null` passed to `.optional()` (absent-only) fields unless `.nullable()` is also declared — matching Rust's `Option<T>` vs `Nullable<T>`.
-5. Returns an immutable `ServiceContract` carrying `{ name, version, descriptor, schemas, __types }` (phantom type carriers for `ipc.use(service)`, `createService(service, impl)`, `capabilities.has(service, member)`, `allowService(service, grant)`, and `isRpcError(err, service)`).
+2. Walks every schema node using an **explicit allowlist** (rejecting anything unknown with a clear `ContractError` including the exact field path):
+   - **Allowed:** `t.*` tagged helpers, `z.string()` *(without `.min()`/`.max()` UTF-16 checks — use `t.string({ minChars })` instead)*, `z.boolean()`, `z.number()` *(finite `f64`)*, `z.literal(string)`, `z.array(T)`, `z.object(...)`, `z.discriminatedUnion(tag, [...])`, `.optional()`, `.nullable()`, `.default(jsonLiteral)`, `.brand<T>()`.
+   - **Rejected immediately:** `.refine()`, `.superRefine()`, `.transform()`, `z.date()`, `z.map()`, `z.set()`, `z.union()`, `z.record()`, `z.any()`, `z.unknown()`, non-object call/topic inputs.
+3. **Recursive strict decode:** Recursively wraps every `z.object(...)` inside request/topic schemas (including nested objects and discriminated-union variants) with `.strict()` so unknown wire fields fail with `INVALID_INPUT`.
+4. **Binary field detection:** Records a boolean `hasBytes` per call/reply/event schema so non-binary messages skip binary-attachment scanning completely (fast path: plain `JSON.stringify` / `JSON.parse`).
 
-### Type-Level Guarantees in TS
-- `createService(todosService, impl)` uses mapped types over `todosService`:
-  - All required `calls` and `streams` are **compile-time required**; only `optionalCapability: true` members may be `undefined`.
-  - If `todosService` declares any `signals`, `onSubscribe` is **compile-time required** with an entry for every signal (default-deny safety!).
-  - `ctx.emit` / `ctx.emitTo` / `ctx.revokeSubscriptions` infer exact signal names, topic shapes, and payload shapes from `todosService`.
-- `ipc.use(todosService)` returns a `Proxy` typed identically from the same phantom types — zero codegen, instant Go-to-Definition.
+### Exact TS Inference (`z.input` vs `z.output`)
+- **Client (`ipc.use(service)`):** Call input args are typed with `z.input<InputSchema>` (so defaulted fields like `limit` or `multiple` are optional for callers!); outputs and signal payloads are typed with `z.output<OutputSchema>` (with `t.int64()` decoded to `bigint`).
+- **Backend (`createService(service, impl)`):**
+  - Handlers receive `z.output<InputSchema>` (defaults applied, strings trimmed!).
+  - All required `calls` and `streams` are compile-time required; only `optionalCapability: true` members may be `undefined`.
+  - If `service` declares any `signals`, `onSubscribe` is **compile-time required** for every signal (default-deny safety).
+  - `ctx.emit`, `ctx.emitTo`, and `ctx.revokeSubscriptions` infer exact signal names, topic shapes, and payload shapes directly from `service`.
 
 ---
 
-## 3. Rust Proc Macros (`desktop-common-ipc-macros`)
+## 3. Optional Rust Proc Macros (`desktop-common-ipc-macros`)
 
-All macros stay strictly local and predictable so `rust-analyzer` and AI agents see every type and method clearly:
+*(Part of Optional Track R1 — zero dependency from the Bun/TS packages.)*
+
+All macros stay strictly local and visible to `rust-analyzer`:
 
 ### `#[ipc::dto]` & `#[ipc::newtype]`
 - Derives `Debug, Clone, serde::Serialize, serde::Deserialize`.
-- Injects `#[serde(rename_all = "camelCase", deny_unknown_fields)]` — inspects existing `#[serde(...)]` attributes first so user `#[serde(tag = "kind")]` merges cleanly without duplicate `rename_all` compile errors.
-- Rewrites `Option<T>` fields with `#[serde(default, skip_serializing_if = "Option::is_none", with = "desktop_common_ipc::serde_ext::strict_option")]` so explicit CBOR `null` returns `INVALID_INPUT` (while `Nullable<T>` allows `null`).
-- Parses `#[ipc(trim, min_chars = N, max_chars = M, min = A, max = B, range = A..=B, default = V)]`:
-  - Generates `impl IpcValidate for Foo` running trimming & scalar/bounds checks (`s.trim()`, `s.chars().count()`, range bounds) **before** handlers execute.
-  - Generates `impl IpcType for Foo` returning its `SchemaNode` + registering named dependencies into a `TypeRegistry` for `export-ts`.
-- `#[ipc::newtype]` wraps a single-field tuple struct (`pub struct ResourceHandle(pub String)`) with `#[serde(transparent)]` + `IpcType` emitting `{ kind: 'newtype', name: "ResourceHandle", inner }`.
+- Injects `#[serde(rename_all = "camelCase", deny_unknown_fields)]` on structs, and **both** `#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]` on enums (merging cleanly with user `#[serde(tag = "kind")]` without duplicating attributes).
+- Strips `#[ipc(...)]` helper attributes after parsing so `rustc` sees valid standard Rust.
+- Synthesizes `#[serde(default = "__ipc_default_<field>")]` functions for `#[ipc(default = ...)]` literals.
+- Rewrites `Option<T>` fields with `#[serde(default, skip_serializing_if = "Option::is_none", with = "desktop_common_ipc::__private::strict_option")]` (rejects explicit JSON `null`; `Nullable<T>` permits `null`).
+- Rewrites `Int64` fields to serialize/deserialize as validated base-10 decimal strings (matching TS `t.int64()`).
+- Generates `impl IpcValidate` recursing through `Option<T>`, `Nullable<T>`, `Vec<T>`, nested structs, and enum variants (`trim`, `chars().count()`, `min`/`max`/`range`) plus `impl IpcType` for `export-ts`.
+- `#[ipc::newtype]` derives `#[serde(transparent)]` and emits TS `z.string().brand<'ResourceHandle'>()`.
 
-### `#[ipc::error_enum]` & `#[ipc::signal]`
-- `#[ipc::error_enum]` converts each PascalCase variant (`ListLimitReached { max: Int53 }`) to `SCREAMING_SNAKE_CASE` wire code (`"LIST_LIMIT_REACHED"`) and implements `IpcErrorEnum` + `IpcType` for its structured `details` map.
-- `#[ipc::signal(name = "listChanged")]` implements `IpcSignalDef` (`const NAME`, `type Topic`, `type Payload`). Then `#[ipc::service(name = "todos", signals = [ListAddedSignal, ListChangedSignal])]` generates `impl IpcSignal for ListChangedSignal { const SERVICE: &'static str = "todos"; }` in the same crate (100% orphan-rule legal!). That binds the service name once with zero repetition while letting both `ctx.emit::<ListChangedSignal>(...)` and `SubscriptionFilter::topic::<ListChangedSignal>(...)` know `(SERVICE, NAME)` at compile time:
-  ```rust
-  pub trait IpcSignalDef: 'static {
-      const NAME: &'static str;
-      type Topic: IpcType + Serialize + DeserializeOwned + Send + Sync;
-      type Payload: IpcType + Serialize + DeserializeOwned + Send + Sync;
-  }
-  pub trait IpcSignal: IpcSignalDef {
-      const SERVICE: &'static str;
-  }
-  ```
+### `#[ipc::error_enum]`, `#[ipc::signal]`, `#[ipc::client_call]`
+- `#[ipc::error_enum]` maps PascalCase variants to `SCREAMING_SNAKE_CASE` wire codes + structured `details`.
+- `#[ipc::signal(name = "listChanged")]` implements `IpcSignalDef` (`const NAME`, `type Topic`, `type Payload`). Binding the signal in `#[ipc::service(name = "todos", signals = [ListAddedSignal, ListChangedSignal])]` in the **same crate** generates `impl IpcSignal for ListChangedSignal { const SERVICE = "todos"; }` (orphan-rule sound; derives `TodosSubscribeTopic::ListAdded` / `subscribe_list_added` by stripping any trailing `Signal` suffix from the struct ident).
+- `#[ipc::client_call(name = "beforeClose", mode = "all")]` mirrors `#[ipc::signal]` with `IpcClientCallDef` / `IpcClientCall`, keeping full parity with the frozen Rust guide and built-in `HostService`.
 
-### `#[ipc::service(name = "...", version = 1, error = ..., signals = [...])]`
-Expands in the same module to 5 explicit, visible items (never deletes user trait methods, never invents hidden `supports_*` methods):
-
-1. **The trait (`pub trait TodosService: Send + Sync + 'static`):**
-   - Desugars each `async fn` to `fn ...(&self, ...) -> impl Future<Output = RpcResult<...>> + Send` (or `Pin<Box<dyn Future + Send + '_>>` for clean dyn-dispatch inside `serve`).
-   - Any method tagged `#[ipc::optional]` gets a default body returning `Err(RpcError::capability_unavailable("<service>.<camelMethod>"))`.
-   - Recognizes two optional reserved server-side hooks by name (never exported as RPC methods):
-     - `authorize_subscribe(&self, topic: TodosSubscribeTopic, ctx: &Ctx) -> RpcResult<bool>` — **compile error** if `signals = [...]` is non-empty and this method is omitted!
-     - `is_capability_enabled(&self, op: FilesOp, session: &SessionInfo) -> bool` — defaults to returning `true` for all implemented ops if omitted.
-2. **`pub enum TodosOp`** — one PascalCase variant per RPC/stream/signal member (used by `is_capability_enabled` for exhaustive compile-time matching).
-3. **`pub enum TodosSubscribeTopic`** *(only when `signals` is non-empty)* — one variant per declared signal wrapping its `Topic` struct.
-4. **`pub struct TodosContract;`** — zero-sized marker implementing `ServiceSpec`:
-   - `pub fn serve<T: TodosService>(service: T) -> BoxedService` — wraps `Arc<T>` into a type-erased `BoxedService` dispatch table. Because `TodosContract` is local to the contract crate, `serve` is a plain inherent method with **zero Rust orphan-rule conflicts**, even if one backend struct implements multiple service traits!
-   - `fn descriptor() -> ServiceDescriptor` — drives `cli::Exporter` and router capability introspection.
-5. **`pub struct TodosClient`** — cloneable thin `Arc<ClientInner>` handle implementing `ServiceClient` with typed async methods (`create_list`, `write_stream`, `subscribe_list_changed`, etc.) returning call futures supporting `.with_cancel(&token)` / `.with_timeout(dur)`.
+### `#[ipc::service(name = "...", version = 1, ...)]`
+Expands in the same module to 5 visible items:
+1. **Trait (`pub trait TodosService: Send + Sync + 'static`):**
+   - Desugars `async fn` via native **RPITIT only** (`-> impl Future<Output = RpcResult<...>> + Send`) so bare `async fn` impl blocks compile cleanly with zero attribute macros on `impl` blocks.
+   - `#[ipc::optional]` methods get an automatic default body returning `Err(RpcError::capability_unavailable("<service>.<camelMethod>"))`.
+   - Reserved server hooks (`authorize_subscribe`, `is_capability_enabled`) are never exported as RPCs. Omitting `authorize_subscribe` when `signals` is non-empty, or omitting `is_capability_enabled` when `#[ipc::optional]` methods exist, is a **compile-time error** (fail-closed!).
+2. **`pub enum TodosOp`** — exhaustive enum of operations for `is_capability_enabled`.
+3. **`pub enum TodosSubscribeTopic`** *(when `signals` non-empty)* — enum of signal topics.
+4. **`pub struct TodosContract;`** — inherent `pub fn serve<T: TodosService>(svc: T) -> BoxedService` calling `desktop_common_ipc::__private::BoxedService::new(...)` (boxes futures *inside* the generated `ErasedService` adapter, 100% orphan-rule & cross-crate sound!) + `impl ServiceSpec` for `export-ts`.
+5. **`pub struct TodosClient`** — cloneable `Arc`-backed typed client; generated `write_stream` accepts `impl IntoByteStream` (implemented for `tokio::sync::mpsc::Receiver<Bytes>` and `RpcStream<Bytes>`) and returns a `CallFuture` supporting `.with_cancel(&token)` / `.with_timeout(dur)`.
 
 ---
 
 ## 4. Deterministic Rust → TS Export (`export-ts`)
 
-`desktop_common_ipc::cli::Exporter` takes any set of `ServiceSpec` types (one crate or an entire workspace):
-
-```rust
-// crates/todos-contract/src/bin/export-ts.rs
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    desktop_common_ipc::cli::Exporter::new()
-        .service::<todos_contract::TodosContract>()
-        .run()
-}
-```
-
-### Generation Pipeline
-1. Collects `ServiceDescriptor` for each registered `ServiceSpec` and topologically sorts all named `types` (alphabetical tie-breaking so output is 100% deterministic across OSes and Rust versions).
-2. Emits a self-contained, formatted TypeScript module:
-   ```ts
-   // AUTO-GENERATED by desktop-common-ipc export-ts. DO NOT EDIT.
-   import { defineService, t } from '@mrowr/desktop-common-ipc';
-   import { z } from 'zod';
-
-   export const TodoList = z.object({
-     id: z.string(),
-     name: z.string(),
-     itemCount: t.int53({ min: 0, max: 4294967295 }),
-   });
-   export type TodoList = z.infer<typeof TodoList>;
-   // ...
-   export const todosService = defineService('todos', {
-     version: 1,
-     // ...
-   });
-   ```
-3. CLI modes:
-   - `--ts <path>`: writes output atomically (temp file + rename), normalizing to `\n`.
-   - `--check <path>`: compares normalized in-memory output against `<path>`; prints a concise diff and exits with code `1` on drift (for CI).
-   - `--ir <path>` *(optional, for conformance tests)*: writes canonical JSON `ServiceDescriptor` so TS↔Rust conformance tests can diff the IR directly!
+`desktop_common_ipc::cli::Exporter::new().service::<TodosContract>().run()` emits a clean, deterministic TS module directly to the package entry point (`--ts web/packages/todos-contract/src/index.ts`, with `--check` exiting non-zero on drift in CI):
+- Topologically sorts named DTOs (alphabetical tie-break, `\n` line endings).
+- Emits `defineService('todos', { version: 1, ... })` + `export type ... = z.infer<typeof ...>` matching hand-authored Bun contracts 1:1.
+- Verified in CI by compiling generated `.ts` directly against the frozen frontend examples and comparing normalized structural wire IR against hand-authored TS contracts.

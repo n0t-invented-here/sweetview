@@ -1,78 +1,55 @@
-# Rust Runtime Implementation
+# Optional Rust Runtime Implementation (Track R1–R2)
 
-Implementation design for `desktop-common-ipc`, `desktop-common-ipc-ws`, and `desktop-common-ipc-webview`.
-
-All core types (`Router`, `BoxedService`, `Ctx`, `RpcStream`, `IncomingStream`, `TestClient`) live in `desktop-common-ipc` with **zero Axum, WebSocket, or GUI-shell dependencies**.
+**Status: Optional track.** Bun/TypeScript ships v0.1 completely independently. This document ensures the wire format and schema rules stay 100% compatible with Rust (`desktop-common-ipc`, `desktop-common-ipc-ws`, `desktop-common-ipc-webview`) whenever the Rust backend track is built.
 
 ---
 
-## 1. Crate Dependency Graph
+## 1. Crate Dependency Graph (4 Crates — Zero Separate `-ir` Crate)
 
 ```text
-desktop-common-ipc-ir        (no async, serde only — SchemaNode, ServiceDescriptor)
-        ▲
-        ├── desktop-common-ipc-macros   (proc-macro2, syn, quote)
+desktop-common-ipc-macros       (proc-macro2, syn, quote — emits tokens only, no IR dep)
         │
-        └── desktop-common-ipc          (tokio, bytes, ciborium, futures, tracing, tokio-util)
-                ▲
-                ├── desktop-common-ipc-ws       (axum 0.8, hmac, sha2, dev media server)
-                └── desktop-common-ipc-webview  (shell mount SPI, zero TCP, zero Axum)
+        ▼
+desktop-common-ipc              (serde, serde_json, bytes, tokio, futures, async-trait, tokio-util, tracing; includes `ir` + `cli::Exporter` + `testing`)
+        ▲
+        ├── desktop-common-ipc-ws       (::axum 0.8, hmac, sha2, dev::spawn_dev_media_server)
+        └── desktop-common-ipc-webview  (thin shell mount wiring over RawConnection channels — zero TCP, zero Axum)
 ```
+
+- `desktop-common-ipc` re-exports `async_trait::async_trait` for `#[ipc::middleware]` and dyn-compatible app repo traits (zero custom middleware proc macro needed).
 
 ---
 
-## 2. Non-Generic `Router` & `BoxedService`
+## 2. Non-Generic `Router` & Cross-Crate `BoxedService` Erasure
 
-### Type-Erased Service Registration (Orphan-Rule Sound)
-Every `#[ipc::service]` macro generates `<Service>Contract::serve(impl_: T) -> BoxedService`:
+To keep `TodosContract::serve(TodosImpl::new(...))` compiling across crate boundaries without orphan-rule violations, `desktop-common-ipc` exposes one hidden macro support module `#[doc(hidden)] pub mod __private`:
 
 ```rust
-pub struct BoxedService {
-    pub(crate) name: &'static str,
-    pub(crate) version: u32,
-    pub(crate) optional_service: bool,
-    pub(crate) ops: &'static [OpDescriptor],
-    pub(crate) handler: Arc<dyn ErasedService>,
-}
-
-pub(crate) trait ErasedService: Send + Sync + 'static {
+// Inside desktop-common-ipc::__private (public for macro expansion, hidden from user docs)
+pub trait ErasedService: Send + Sync + 'static {
     fn is_capability_enabled(&self, op: &str, session: &SessionInfo) -> bool;
-    fn call<'a>(&'a self, method: &'a str, input: Bytes, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<Bytes>>;
-    fn open_s2c_stream<'a>(&'a self, method: &'a str, input: Bytes, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<RpcStream<Bytes>>>;
-    fn handle_c2s_stream<'a>(&'a self, method: &'a str, input: Bytes, chunks: IncomingStream<Bytes>, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<Bytes>>;
-    fn authorize_subscribe<'a>(&'a self, signal: &'a str, topic: Bytes, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<bool>>;
+    fn call<'a>(&'a self, method: &'a str, input: JsonOrBin, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<JsonOrBin>>;
+    fn open_s2c_stream<'a>(&'a self, method: &'a str, input: JsonOrBin, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<RpcStream<Bytes>>>;
+    fn handle_c2s_stream<'a>(&'a self, method: &'a str, input: JsonOrBin, chunks: IncomingStream<Bytes>, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<JsonOrBin>>;
+    fn authorize_subscribe<'a>(&'a self, signal: &'a str, topic: serde_json::Value, ctx: &'a Ctx) -> BoxFuture<'a, RpcResult<bool>>;
+}
+
+impl BoxedService {
+    #[doc(hidden)]
+    pub fn __new(
+        name: &'static str,
+        version: u32,
+        ops: &'static [OpDescriptor],
+        handler: Arc<dyn ErasedService>,
+    ) -> Self { /* ... */ }
 }
 ```
 
-- `Router::builder().register(service: BoxedService)` checks duplicate service names immediately and panics/fails fast at `build()` on collision.
-- `Router` itself is a cheap `Clone` wrapper around `Arc<RouterInner>` (non-generic, zero `AppContract` parameter!).
-- `RouterInner` holds:
-  - `services: HashMap<String, BoxedService>`
-  - `authenticator: Authenticator`
-  - `middleware: Vec<Arc<dyn ServiceMiddleware>>`
-  - `on_internal_error: Arc<dyn Fn(&RpcError, &OperationMeta, &Ctx) -> RpcError + Send + Sync>`
-  - `connections: RwLock<HashMap<ConnId, ConnHandle>>`
-  - `topics: TopicRegistry`
-  - `view_tracker: RwLock<Option<Arc<dyn ShellViewTracker>>>` (installed by `shell.mount_ipc`)
-  - `broker: Option<BoxedBroker>` (optional multi-replica hook)
+- Generated `<Service>Contract::serve<T: TodosService>(svc: T) -> BoxedService` implements `__private::ErasedService` on a local wrapper struct `struct Adapter<T>(Arc<T>)` (boxing RPITIT futures cleanly inside the adapter) and calls `BoxedService::__new(...)`.
+- `Router` is a cheap `Clone` over `Arc<RouterInner>` (non-generic, zero `AppContract`). Duplicate service names fail immediately at `RouterBuilder::build()`.
+- Handler panics inside spawned tasks are caught (`AssertUnwindSafe` / `JoinError::is_panic`) and converted via `on_internal_error` into sanitized `RpcError::internal(...)`.
 
-### Dispatch Pipeline & `ServiceMiddleware`
-```rust
-#[async_trait] // or #[ipc::middleware] desugaring
-pub trait ServiceMiddleware: Send + Sync + 'static {
-    async fn handle(&self, meta: &OperationMeta, ctx: &Ctx, next: Next<'_>) -> RpcResult<Response>;
-}
-```
-- `Response` is an opaque library type (never exposes raw `WireValue` internals to app middleware!).
-- Dispatch order matches Bun 1:1:
-  1. Attached iframe `child_allowlist` check (`FORBIDDEN`)
-  2. Service lookup & `version` match (`NOT_FOUND` / `VERSION_MISMATCH`)
-  3. `ServiceMiddleware` chain (runs for calls, streams, and subscriptions → `UNAUTHENTICATED`)
-  4. Capability check (`is_capability_enabled` → `CAPABILITY_UNAVAILABLE`)
-  5. CBOR strict decode + `IpcValidate::validate_and_normalize` (`INVALID_INPUT`)
-  6. Handler execution with `CancellationToken` wired to `CANCEL` + disconnect
-
-### `Ctx`, `AuthContext` & Auth Ergonomics
+### `AuthContext`, `Principal`, `Ctx` & `ServiceMiddleware`
 ```rust
 pub struct AuthContext {
     origin: String,
@@ -93,20 +70,25 @@ impl Principal {
         }
     }
 }
+
+#[async_trait]
+pub trait ServiceMiddleware: Send + Sync + 'static {
+    async fn handle(&self, meta: &OperationMeta, ctx: &Ctx, next: Next<'_>) -> RpcResult<Response>;
+}
 ```
-- `ctx.emit::<S>(&topic, &payload)` scopes automatically to `ctx.auth().tenant_id`.
-- `ctx.emit_to::<S>(target, &topic, &payload)` intersects `target` with `ctx.auth().tenant_id`.
-- `ctx.revoke_subscriptions::<S>(&topic, user_id)` delegates to `TopicRegistry::revoke` using `ctx.auth().tenant_id`.
+- Dispatch order matches TS 1:1: iframe allowlist → service/version → `ServiceMiddleware` (calls, streams, subscriptions) → `is_capability_enabled` → strict `serde_json` decode + `IpcValidate::validate_and_normalize` → handler.
 
 ---
 
-## 3. Zero-Copy Streaming (`RpcStream` & `IncomingStream`)
+## 3. Zero-Copy Streaming (`RpcStream` & Separate-Terminal `IncomingStream`)
 
 ### Server → Client (`RpcStream::from_reader`)
+Uses `.take(64 * 1024)` explicitly so `read_buf` never exceeds the `64 KiB` chunk cap even if `BytesMut` over-allocates capacity:
+
 ```rust
 impl RpcStream<Bytes> {
     pub fn from_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-        mut reader: R,
+        reader: R,
         ctx: &Ctx,
     ) -> Self {
         let cancel = ctx.cancel_token().clone();
@@ -118,7 +100,7 @@ impl RpcStream<Bytes> {
                 let item = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(RpcError::cancelled()),
-                    res = tokio::io::AsyncReadExt::read_buf(&mut reader, &mut buf) => match res {
+                    res = tokio::io::AsyncReadExt::read_buf(&mut (&mut reader).take(64 * 1024), &mut buf) => match res {
                         Ok(0) => return None,
                         Ok(_) => Ok(buf.split().freeze()),
                         Err(e) => Err(RpcError::from_internal(e)),
@@ -132,95 +114,71 @@ impl RpcStream<Bytes> {
     }
 }
 ```
-- Zero proc-macro `yield`-inside-`select!` issues; uses `futures::stream::unfold` with `BytesMut::split().freeze()` (zero-copy `Bytes` refcounted chunks).
-- Connection writer task pulls chunks from `RpcStream` strictly within `remaining_credit`, slices any oversized chunk to `<= 64 KiB`, and sends `STREAM_END (flags=0)` only when the stream yields `None`.
+- Each active `s2c` stream spawns its own writer pump awaiting chunk credits and sending `0x01` binary frames (`try_send` overflow closes the slow connection).
 
 ### Client → Server (`IncomingStream<Bytes>`)
-- Backed by a bounded `tokio::sync::mpsc::Receiver<RpcResult<Bytes>>` paired with an atomic byte-credit replenisher (`128 KiB` watermark → sends `STREAM_CREDIT`).
-- Connection reader task feeds `Ok(frame.slice(8..))` on `STREAM_CHUNK` (zero copy!), enforcing optional contract `maxBytes` BEFORE pushing to the channel.
-- **EOF-only termination:** Channel closes cleanly (`None`) **only** when `STREAM_END (flags=0)` arrives. On `CANCEL`, `STREAM_END (flags=1)`, `maxBytes` overflow, or connection drop, the reader pushes `Err(RpcError::cancelled() | disconnected() | payload_too_large())` and closes — guaranteeing `write_stream` aborts staged storage and never commits truncated uploads.
+Never relies on `mpsc::Receiver` drop-as-EOF and never blocks the connection reader:
 
----
-
-## 4. Topic Registry & Race-Free Subscription Revocation
-
-Identical algorithm to the TS router using `std::sync::Mutex<TopicState>` (never held across `.await` points; O(in-flight) memory, zero unbounded maps):
-
-1. Canonical CBOR bytes of `(service, signal, canonical_topic)` form `TopicKey(Vec<u8>)`, partitioned in `active` by `(tenant_id, TopicKey)`.
-2. On `SUB_OPEN`:
-   - Lock briefly → insert `PendingSub { id, tenant_id, user_id, topic_key, revoked: false }` into `state.pending` → unlock.
-   - Await `authorize_subscribe(topic, ctx)`.
-   - Lock briefly → remove `PendingSub` from `state.pending`; if `pending.revoked` or connection closed → unlock & reply `SUB_ACK(FORBIDDEN)`. Otherwise insert `SubEntry` into `state.active` → unlock & reply `SUB_ACK(ok)`.
-3. On `revoke_subscriptions(filter)`:
-   - Lock briefly → mark `p.revoked = true` on matching `state.pending` entries + drain all matching `SubEntry` items from `state.active` into a local `Vec` → unlock.
-   - Send `SUB_CLOSE(FORBIDDEN)` to each drained subscriber's `mpsc::Sender<Bytes>` (non-blocking / bounded timeout).
-   - Broadcast revocation to `broker` if configured.
-4. **Dialog terminal-result retention:** `pending_dialogs` retains each dialog's `close_view` result strictly for its authorized `opener_view_id` until `await_view_closed` reads it or the opener disconnects (preventing lost-wakeup races and unbounded retention).
-
----
-
-## 5. WebSocket Adapter & Dev Media (`desktop-common-ipc-ws`)
-
-### Axum 0.8 Integration (`desktop_common_ipc_ws::axum`)
 ```rust
-pub struct WsRouteBuilder {
-    router: Router,
+struct IncomingState {
+    queue: VecDeque<Bytes>,                 // bounded by chunk-count credit (<= 16 chunks)
+    terminal: Option<Result<(), RpcError>>, // Some(Ok(())) ONLY on explicit `stream_end`!
 }
+```
+- Connection reader pushes `frame.slice(8..)` into `queue` under brief `std::sync::Mutex` (never `.await`ing!), checking `remaining_rx_chunks > 0`, `1..=65536` byte length, and optional contract `max_bytes`.
+- On explicit `stream_end`: sets `terminal = Some(Ok(()))` and notifies consumer; `IncomingStream::next()` drains `queue` first, then yields `None` (clean EOF → `writer.commit()`).
+- On `cancel`, `max_bytes` overflow, credit violation, or connection drop: sets `terminal = Some(Err(rpc_err))` and notifies immediately (even if `queue` is non-empty, `next()` returns `Some(Err(rpc_err))` so `write_stream` runs `writer.abort().await`!).
+- Every 2 drained chunks, consumer enqueues `stream_credit { id, chunks: 2 }` via non-blocking `try_send`.
 
-pub fn ws_route(router: Router) -> WsRouteBuilder {
-    WsRouteBuilder { router }
-}
+---
+
+## 4. Race-Free `TopicRegistry` & Atomic `SUB_ACK` Ordering
+
+Uses `std::sync::Mutex<TopicState>` (never held across `.await`):
+
+1. On `sub_open`:
+   - Lock → insert `PendingSub { conn_id, sub_id, tenant_id, user_id, topic_key, revoked: false, cancelled: false }` into `state.pending` → unlock.
+   - Await `authorize_subscribe(topic, ctx)` (must return `Ok(true)`!).
+   - Lock → remove `PendingSub` from `state.pending`:
+     - If `auth_res != Ok(true)` or `pending.revoked` or `pending.cancelled` or connection closed → unlock & send `sub_ack(ok=false, FORBIDDEN)` (unless `cancelled`).
+     - Otherwise: **enqueue `sub_ack(ok=true)` onto `conn.tx` (`try_send`; overflow closes conn) BEFORE inserting `ActiveSub` into `state.active`** → unlock! That guarantees no concurrent `ctx.emit` or `revoke_subscriptions` can ever enqueue ahead of `sub_ack`.
+2. On `sub_close` from client: lock → mark any matching `pending.cancelled = true` and remove from `active` → unlock.
+3. On `revoke_subscriptions(filter)`: lock → mark matching `pending.revoked = true`, drain matching `ActiveSub`s → unlock → enqueue `sub_close(FORBIDDEN)` to each drained connection (`try_send` overflow closes that slow connection so revocations are never dropped!).
+
+*(Dialog result retention lives in `desktop_common_ipc::host::DialogResultStore`, separate from core `Router`, with pre-open slot allocation, per-opener cap of 32, and synthetic terminal results on OS close/crash.)*
+
+---
+
+## 5. Axum 0.8 WebSocket Adapter & Dev Media (`desktop-common-ipc-ws`)
+
+```rust
+// Inside crate `desktop_common_ipc_ws` (use `::axum::` to avoid shadowing `pub mod axum`)
+pub fn ws_route(router: Router) -> WsRouteBuilder { WsRouteBuilder { router } }
 
 impl WsRouteBuilder {
-    /// Enforces default-deny origins at compile time and finalizes into an Axum `MethodRouter`.
-    pub fn allowed_origins<I, S>(self, origins: I) -> axum::routing::MethodRouter
+    /// Enforces non-empty explicit allowlist at compile time; generic over Axum router state `S`.
+    pub fn allowed_origins<S, I, O>(self, origins: I) -> ::axum::routing::MethodRouter<S>
     where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Clone + Send + Sync + 'static,
+        I: IntoIterator<Item = O>,
+        O: Into<String>,
     {
         let allowlist: Arc<HashSet<String>> = Arc::new(origins.into_iter().map(Into::into).collect());
         assert!(!allowlist.is_empty() && !allowlist.contains("*"), "allowed_origins must be explicit and non-empty");
-        axum::routing::get(move |headers: HeaderMap, ws: WebSocketUpgrade| {
-            handle_ws_upgrade(self.router.clone(), allowlist.clone(), headers, ws)
+        ::axum::routing::get(move |headers: ::axum::http::HeaderMap, ws: ::axum::extract::ws::WebSocketUpgrade| {
+            handle_ws_upgrade(self.router.clone(), allowlist.clone(), headers, ws.max_message_size(MAX_FRAME_BYTES))
         })
     }
 }
 ```
-- Because `allowed_origins(...)` returns a concrete `axum::routing::MethodRouter`, `.route("/_ipc", ws_route(ipc_router).allowed_origins([...]))` compiles directly on Axum 0.8 AND makes omitting `allowed_origins` a compile error!
-- Rejects non-allowlisted `Origin` with `StatusCode::FORBIDDEN` before upgrade.
-- Bridges `axum::extract::ws::Message::Binary(bytes)` directly into `router.attach_connection(auth_ctx, conn)` (closes with `1003` on text frames).
-
-### Dev Media Server (`desktop_common_ipc_ws::dev`)
-- `spawn_dev_media_server(root_dir, bind_addr)` binds loopback (`127.0.0.1:3001`), generates a random 32-byte HMAC-SHA256 key, spawns an Axum task serving verified `Range` (`206 Partial Content`) responses with `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`, and returns a `DevMediaServer` handle (`impl MediaUrlSigner`, exposing `.origin()` and `.sign_url(...)`).
+- Maps `Message::Text` → `WireMessage::Text` and `Message::Binary` → `WireMessage::Binary` directly into `router.attach_connection(auth_ctx, raw_conn)`.
+- `desktop_common_ipc_ws::dev::spawn_dev_media_server(root_dir, bind_addr)` binds `127.0.0.1:3001`, generates an ephemeral 32-byte HMAC-SHA256 key, serves verified `Range` (`206`) responses with `nosniff`, and returns a `DevMediaServer` handle (`origin()` + `sign_url(...)`).
 
 ---
 
-## 6. Native Shell Binding (`desktop-common-ipc-webview`)
+## 6. Shell Mount (`desktop-common-ipc-webview`) & Testing (`desktop-common-ipc::testing`)
 
-Zero TCP ports, zero Axum dependency, strict GUI-thread hygiene:
-
-```rust
-pub trait NativeWebviewBridge: Send + Sync + 'static {
-    fn view_id(&self) -> &str;
-    fn endpoint_id(&self) -> EndpointId;
-    fn send_frame(&self, frame: Bytes) -> Result<(), TransportError>;
-    fn set_frame_handler(&self, cb: Box<dyn Fn(Bytes) + Send + Sync>);
-    fn set_close_handler(&self, cb: Box<dyn Fn() + Send + Sync>);
-}
-```
-
-- **`mount_ipc(shell, router)`:**
-  - Registers the shell's `ShellViewTracker` on `router` so `Target::window` knows every tracked top-level view (loading, disconnected, crashed, or live).
-  - Whenever the shell creates a top-level webview for `shell.app_origin()`, `mount_ipc` creates a bounded `(tx, rx)` channel pair, wires `NativeWebviewBridge` into `router.attach_connection(...)` (running on the Tokio runtime, **never blocking the OS GUI thread!**), and automatically forwards:
-    - `CONTROL{ op: 'ready' }` → `shell.mark_view_ready(ep.view_id, ep.doc_id)`
-    - `CONTROL{ op: 'bootFatal' }` → `shell.show_boot_fatal(ep.view_id, err)`
-    - `shell.on_deep_link(raw)` → `router.enqueue_deep_link(Target::view("local", primary_view), shell.normalize_deep_link(raw))`
-- **GUI-thread non-blocking rule:** Native dialogs (`shell.dialogs().pick_file(...)`) dispatch onto the OS GUI thread via `shell.run_on_main_thread(...)` and return a `tokio::sync::oneshot::Receiver` so Tokio worker threads never block!
-
----
-
-## 7. Rust Testing Utilities (`desktop_common_ipc::testing`)
-
-- **`MemoryPair::new(principal)`:** Creates two cross-wired bounded `mpsc::channel::<Bytes>(64)` pairs so `TestClient` ↔ `Router` executes the full binary frame + CBOR + validation + cancellation + credit-backpressure pipeline in memory (<1 ms per test, zero sockets).
-- **`TestClient::new(transport)`:** Non-generic; `client.service::<TodosClient>()` returns an `Arc`-backed `TodosClient` (`Clone + Send + Sync + 'static`), and every call/stream returns a `CallFuture` supporting `.with_cancel(&token)` and `.with_timeout(dur)` uniformly.
-- **`router.flush_signals().await`:** Yields until all currently enqueued signal frames have been pushed into connected `MemoryPair` receivers.
+- **Shell mount (zero duplicate SPI):** Existing Rust shells (e.g. `wry`-based shells) hand `mount_ipc` a `RawConnection` `(tx, rx)` channel pair per verified top-level main-frame webview at `shell.app_origin()` plus a `ShellViewTracker` closure/trait. All IPC dispatch runs on Tokio; OS dialogs dispatch onto the GUI thread and resolve via `tokio::sync::oneshot` so Tokio workers never block.
+- **`MemoryPair` & `TestClient` (`desktop_common_ipc::testing`):**
+  - `MemoryPair::new(principal)` stores `Mutex<Option<RawConnection>>` so `p.mount(&router)` and `p.client_transport()` both take `&self` (matching the frozen Rust test!).
+  - `MemoryPair` tracks an atomic `in_flight_frames` counter incremented on server enqueue and decremented only after `TestClient`'s reader dispatches the frame into the subscription channel — so `router.flush_signals().await` guarantees `sub.try_recv().unwrap()` succeeds deterministically!
