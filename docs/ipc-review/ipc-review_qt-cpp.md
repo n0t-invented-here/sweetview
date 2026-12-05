@@ -1,6 +1,6 @@
 # IPC Review: C++ Qt Variant (`delightful-qt-web-shell`)
 
-Audit of the C++ / Qt / WebSocket / WASM IPC stack in `mrowrpurr/delightful-qt-web-shell` (`app/`), covering architecture, doc-vs-code discrepancies, three-host parity bugs, runtime/memory bugs, and comparison against Sweetview.
+Audit of the C++ / Qt / WebSocket / WASM IPC stack in `delightful-qt-web-shell` (`app/`), covering architecture, doc-vs-code discrepancies, three-host parity bugs, runtime/memory bugs, and comparison against Sweetview.
 
 ---
 

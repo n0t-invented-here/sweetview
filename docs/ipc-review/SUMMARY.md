@@ -1,12 +1,12 @@
 # IPC Review Summary
 
-Cross-branch and cross-repo comparison of IPC across Sweetview (`main`, `v1-drafting`, `v1-rust-rewrite` including Electron and Tauri 2 adapters) and `mrowrpurr/delightful-qt-web-shell` (`app/`).
+Cross-branch and cross-repo comparison of IPC across Sweetview (`main`, `v1-drafting`, `v1-rust-rewrite` including Electron and Tauri 2 adapters) and `delightful-qt-web-shell` (`app/`).
 
 Reports in this folder:
 - `docs/ipc-review/ipc-review_main.md`: Sweetview `main` (`1246944a`)
 - `docs/ipc-review/ipc-review_v1-drafting.md`: Sweetview `v1-drafting` (`b6213ce6`) vs `main`
 - `docs/ipc-review/ipc-review_v1-rust-rewrite.md`: Sweetview `v1-rust-rewrite` (`14be5cda`) + Electron & Tauri 2 adapters
-- `docs/ipc-review/ipc-review_qt-cpp.md`: `mrowrpurr/delightful-qt-web-shell` (`app/`)
+- `docs/ipc-review/ipc-review_qt-cpp.md`: `delightful-qt-web-shell` (`app/`)
 
 ---
 
