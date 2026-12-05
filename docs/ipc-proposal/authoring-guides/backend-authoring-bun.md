@@ -31,7 +31,7 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY (+ opt
 
 ## 2. Defining Independent Service Contracts
 
-Each service contract is self-contained with its own namespace and major version (`defineService(name, { version, ... })`), using the portable Zod 4 / Standard Schema subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.trimmedString(...)`). `defineService` makes request objects strict/closed, measures string lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
+Each service contract is self-contained with its own namespace and integer major version (`defineService(name, { version, ... })`), using the portable Zod 4 subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.string(...)`, `t.trimmedString(...)`). `defineService` makes request objects strict/closed, measures `t.string` / `t.trimmedString` lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
 
 ```ts
 // packages/todos-contract/src/index.ts
@@ -61,7 +61,7 @@ export const ListChangeEvent = z.discriminatedUnion('kind', [
 export type ListChangeEvent = z.infer<typeof ListChangeEvent>;
 
 export const todosService = defineService('todos', {
-  version: '1',
+  version: 1,
   errors: {
     LIST_LIMIT_REACHED: z.object({ max: t.int53({ min: 1 }) }),
   },
@@ -90,7 +90,7 @@ export const ResourceHandle = z.string().brand<'ResourceHandle'>();
 export type ResourceHandle = z.infer<typeof ResourceHandle>;
 
 export const filesService = defineService('files', {
-  version: '1',
+  version: 1,
   calls: {
     pickFile: {
       optionalCapability: true, // required methods remain compile-time exhaustive
@@ -98,7 +98,7 @@ export const filesService = defineService('files', {
       output: z.object({ cancelled: z.boolean(), handles: z.array(ResourceHandle) }),
     },
     createUploadHandle: {
-      input: z.object({ filename: z.string().min(1), contentType: z.string().optional() }),
+      input: z.object({ filename: t.string({ minChars: 1 }), contentType: z.string().optional() }),
       output: z.object({ handle: ResourceHandle }),
     },
     readText:       { input: z.object({ handle: ResourceHandle }), output: z.object({ text: z.string() }) },
@@ -106,18 +106,18 @@ export const filesService = defineService('files', {
   },
   streams: {
     readStream:  { direction: 'server-to-client', input: z.object({ handle: ResourceHandle }), chunk: t.bytes() },
-    writeStream: { direction: 'client-to-server', input: z.object({ handle: ResourceHandle, contentType: z.string().optional() }), chunk: t.bytes(), output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }) },
+    writeStream: { direction: 'client-to-server', input: z.object({ handle: ResourceHandle }), chunk: t.bytes(), output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }) },
   },
 });
 
 // packages/auth-contract/src/index.ts
-import { defineService } from '@mrowr/desktop-common-ipc';
+import { defineService, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
 export const authService = defineService('auth', {
-  version: '1',
+  version: 1,
   calls: {
-    signIn:  { input: z.object({ email: z.string().min(3), password: z.string().min(8) }), output: z.object({ token: z.string() }) },
+    signIn:  { input: z.object({ email: t.string({ minChars: 3 }), password: t.string({ minChars: 8 }) }), output: z.object({ token: z.string() }) },
     signOut: {},
   },
 });
@@ -135,6 +135,7 @@ Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enf
 // packages/core/src/services/todos.ts
 import { createService, RpcError, Target } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/todos-contract';
+import type { Logger } from '../logger';
 import type { TodoRepo } from '../repos/todo-repo';
 
 export function makeTodosService(repo: TodoRepo, logger: Logger) {
@@ -201,6 +202,8 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
 ```
 
 ### Streams, Handles & Capability Filtering
+Omitted optional handlers (`pickFile: undefined`) automatically report unavailable — `canAccess` expresses runtime capability policy only, while `serviceMiddleware` owns `UNAUTHENTICATED`:
+
 ```ts
 // packages/core/src/services/files.ts
 import { createService, abortable, RpcError } from '@mrowr/desktop-common-ipc';
@@ -209,10 +212,9 @@ import type { StorageDriver } from '../storage';
 
 export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
-    // Advertised in capabilities AND enforced at dispatch (returns CAPABILITY_UNAVAILABLE)
+    // Capability policy only (advertised & enforced with CAPABILITY_UNAVAILABLE); auth stays in middleware
     canAccess(member, session) {
-      if (member === 'pickFile') return Boolean(storage.pickFile) && session.endpoint.frameId === 'main';
-      return session.auth.userId !== null;
+      return member === 'pickFile' ? session.endpoint.frameId === 'main' : true;
     },
 
     calls: {
@@ -234,9 +236,9 @@ export function makeFilesService(storage: StorageDriver) {
         }
       },
 
-      async writeStream({ handle, contentType }, chunks, ctx) {
+      async writeStream({ handle }, chunks, ctx) {
         // Library guarantees: `chunks` ends cleanly ONLY on explicit EOF; disconnect/cancel throws!
-        const writer = await storage.openStagedWrite(ctx.auth, handle, contentType);
+        const writer = await storage.openStagedWrite(ctx.auth, handle);
         let bytesWritten = 0;
         try {
           for await (const chunk of chunks) {
@@ -244,7 +246,7 @@ export function makeFilesService(storage: StorageDriver) {
             bytesWritten += chunk.byteLength;
             if (!Number.isSafeInteger(bytesWritten)) throw new RpcError('PAYLOAD_TOO_LARGE', 'Upload exceeds int53 limit.');
           }
-          // Publication becomes final only inside `writer.commit({ signal })` after clean EOF
+          // `commit` atomically re-verifies the handle's `(tenantId, userId)` write grant before publishing
           const { sha256 } = await writer.commit({ signal: ctx.signal });
           return { bytesWritten, sha256 };
         } catch (err) {
@@ -261,14 +263,14 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass the service contract (`hostService`) directly, so they stay reusable across apps and packages. `Target.window` targets all live top-level views (excluding untrusted iframes) and surfaces crashed/unresponsive tabs as fail-closed errors — `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
 import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
 
 export async function onMenuSave(router: Router, userId: string): Promise<boolean> {
   try {
-    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', undefined, { timeoutMs: 2_000 })).handled;
+    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', {}, { timeoutMs: 2_000 })).handled;
   } catch (err) {
     if (isRpcError(err, 'NO_HANDLER')) return false;
     throw err;
@@ -276,7 +278,8 @@ export async function onMenuSave(router: Router, userId: string): Promise<boolea
 }
 
 export async function canCloseWindow(router: Router, userId: string, windowId: string) {
-  const results = await router.callClients(Target.window(userId, windowId), hostService, 'beforeClose', undefined, { timeoutMs: 3_000 });
+  const results = await router.callClients(Target.window(userId, windowId), hostService, 'beforeClose', {}, { timeoutMs: 3_000 });
+  if (results.length === 0) return { allow: false, reasons: ['Window views unavailable'] }; // fail CLOSED
   const reasons: string[] = [];
   for (const entry of results) {
     if (entry.ok) {
@@ -298,11 +301,10 @@ import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
 export function buildAppRouter(deps: AppDeps) {
   const router = createRouter({
     authenticate: deps.authenticate, // returns Principal, Principal.anonymous(), or null (reject)
-    broker: deps.broker,             // optional Redis/NATS broker for multi-replica SaaS
+    broker: deps.broker,             // optional: omit for single-replica, pass Redis broker for multi-replica SaaS
     lifecycle: {
       onReady: (ctx) => deps.onViewReady?.(ctx.endpoint),
       onBootFatal: (err, ctx) => deps.onViewBootFatal?.(ctx.endpoint, err),
-      onError: (err, ctx) => deps.logger.error({ err, endpoint: ctx.endpoint }, 'Client error'),
     },
     onInternalError(err, meta, ctx) {
       const ref = crypto.randomUUID();
@@ -335,12 +337,14 @@ export function buildAppRouter(deps: AppDeps) {
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { buildAppRouter } from '@my-app/core';
 
+// Starts an isolated local media server on 127.0.0.1:3001 (signed URLs + X-Content-Type-Options: nosniff)
+const mediaServer = startDevMediaServer('./dev-workspace', { hostname: '127.0.0.1', port: 3001 });
+
 const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
   authDriver: createDevAuthDriver(),
   todoRepo: createSqliteTodoRepo('./dev.db'),
-  // Isolated local media origin (e.g. second local server on :3001 serving signed media URLs with nosniff)
-  storage: createScopedLocalStorage('./dev-workspace', 'http://127.0.0.1:3001'),
+  storage: createScopedLocalStorage('./dev-workspace', mediaServer.origin),
   logger: console,
 });
 
@@ -356,11 +360,10 @@ Bun.serve({
 
 *(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { wss, allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node`.)*
 
-### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
+### Stage 2: Hosted SaaS (`apps/server/src/prod.ts` — Single-Replica Default)
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
-import { createRedisBroker } from '@mrowr/desktop-common-ipc-redis';
 import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 
@@ -372,7 +375,7 @@ const router = buildAppRouter({
   authDriver: createProdAuthDriver(),
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
   storage: createS3Storage(process.env.S3_BUCKET!, 'https://media.example.com'), // isolated media origin
-  broker: createRedisBroker(process.env.REDIS_URL!),
+  // Multi-replica SaaS: add `broker: createRedisBroker(process.env.REDIS_URL!)` from `@mrowr/desktop-common-ipc-redis`
   logger: prodLogger,
 });
 
@@ -381,6 +384,7 @@ const wsHandler = createBunWsHandler(router, {
   allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
 });
 onSessionRevoked((userId, reason) => router.revokeSessions({ userId }, reason));
+// Synchronously drops active subscriptions & cancels in-flight subscribe grants so no further private events deliver
 onListAccessRevoked((tenantId, userId, listId) =>
   router.revokeSubscriptions({ tenantId, userId, service: todosService, signal: 'listChanged', topic: { listId } }),
 );
@@ -431,6 +435,8 @@ shell.start();
 
 ## 6. Testing (`bun test` — Zero Sockets)
 
+`createMemoryPair({ auth })` injects the test principal directly (bypassing `authenticate`, matching Rust's `MemoryPair::new(Principal)`):
+
 ```ts
 import { test, expect } from 'bun:test';
 import { createIpc } from '@mrowr/desktop-common-ipc';
@@ -439,11 +445,10 @@ import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 
 test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-tenant Bob do not', async () => {
-  const repo = createInMemoryTodoRepo();
   const router = buildAppRouter({
-    authenticate: async (ctx) => ctx.testPrincipal!,
+    authenticate: async () => null,
     authDriver: fakeAuthDriver,
-    todoRepo: repo,
+    todoRepo: createInMemoryTodoRepo(),
     storage: fakeStorage,
     logger: silentLogger,
   });
@@ -454,9 +459,10 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
   const bob     = createMemoryPair({ auth: { userId: 'bob',     tenantId: 't2', roles: ['owner'] } });
   for (const p of [alice1, alice2, charlie, bob]) p.mountServer(router);
 
-  const [tA1, tA2, tCh, tBob] = [alice1, alice2, charlie, bob].map((p) =>
-    createIpc({ transport: p.clientTransport }).use(todosService),
-  );
+  const tA1  = createIpc({ transport: alice1.clientTransport }).use(todosService);
+  const tA2  = createIpc({ transport: alice2.clientTransport }).use(todosService);
+  const tCh  = createIpc({ transport: charlie.clientTransport }).use(todosService);
+  const tBob = createIpc({ transport: bob.clientTransport }).use(todosService);
 
   const a2Lists: string[] = [];
   const chLists: string[] = [];
@@ -485,10 +491,10 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 
 ## 7. Rules & Anti-Patterns
 
-- **DO** keep service contracts independent (`defineService(name, { version, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
+- **DO** keep service contracts independent (`defineService(name, { version: 1, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`).
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
-- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, and fail closed on `beforeClose` (only `NO_HANDLER` means unguarded).
+- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER` from a reachable view means unguarded).
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
 - **DO NOT** leak raw internal errors across the wire — sanitize in `onInternalError`.

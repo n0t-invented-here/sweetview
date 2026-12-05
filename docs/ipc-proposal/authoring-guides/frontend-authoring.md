@@ -28,7 +28,7 @@ export const ipc = createIpc({
   fallbackUrl: '/_ipc',
 });
 
-export const host = ipc.use(hostService); // framework-owned optional host bridge (no app-contract coupling)
+export const host = ipc.use(hostService); // framework-owned optional host bridge (zero app-contract coupling)
 export const { lifecycle, capabilities, session, endpoint } = ipc;
 ```
 
@@ -80,7 +80,7 @@ const allLists = await todos.listLists();
 const results = await todos.search({ query: 'milk', limit: 50 }, { signal: ac.signal, timeoutMs: 5_000 });
 ```
 
-Aborting `ac` cancels in-flight work on the backend immediately (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust).
+Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly.
 
 ---
 
@@ -104,18 +104,27 @@ async function uploadBrowserFile(file: File, signal: AbortSignal) {
     filename: file.name,
     contentType: file.type || undefined,
   });
-  return files.writeStream({ handle, contentType: file.type || undefined }, fromReadableStream(file.stream()), { signal });
+  return files.writeStream({ handle }, fromReadableStream(file.stream()), { signal });
 }
 ```
 
-*(Services needing full-duplex I/O like a PTY or interactive session declare `direction: 'duplex'`, exposing both `send(chunk)`/`close()` and `for await`.)*
-
 ### Large Media (`<video>`, `<audio>`, `<img>`, PDFs)
-Never buffer large media into RAM via `new Blob(chunks)`. Ask for an authorized, Range-seekable URL (served from an isolated media origin):
+Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin):
 
 ```tsx
-const { url } = await files.getResourceUrl({ handle });
-return <video src={url} controls />;
+import { useEffect, useState } from 'react';
+import type { ResourceHandle } from '@my-app/files-contract';
+import { files } from '@/features/files/ipc';
+
+export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const ac = new AbortController();
+    files.getResourceUrl({ handle }, { signal: ac.signal }).then((r) => setUrl(r.url)).catch(() => {});
+    return () => ac.abort();
+  }, [handle]);
+  return url ? <video src={url} controls /> : null;
+}
 ```
 
 ---
@@ -209,29 +218,27 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 
 ## 6. Lifecycle, Deep Links & Auth Session
 
-### Boot Ready & Fatal Boot Errors
+### Boot Ready & Pre-Mount Crashes
 ```tsx
 // src/App.tsx — idempotent per document load; reveals hidden desktop window / dismisses splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-Pre-mount crashes are captured by the shell (or a tiny inline boot script) calling `lifecycle.reportBootFatal(...)` only before `lifecycle.ready()` completes; post-ready errors use `lifecycle.reportError(...)` telemetry so benign warnings never kill a running window.
+Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (no manual error wiring required in app code).
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Cold-start and warm-start links arrive through one acknowledged per-view queue, already normalized into `{ path, query, hash }`:
+Cold-start links buffer until the first `lifecycle.on.deepLink` subscriber attaches, arrive normalized as `{ path, query, hash }`, and auto-ack once your callback completes cleanly (throw/reject to keep unacked for replay):
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
 
 useEffect(() => {
-  return lifecycle.on.deepLink(({ deliveryId, route }) => {
-    if (ALLOWED_ROUTES.some((re) => re.test(route.path))) {
-      // Note: `/auth/callback` route handler validates OAuth PKCE `state` before exchanging codes
-      navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
-    } else {
+  return lifecycle.on.deepLink(async (route) => {
+    if (!ALLOWED_ROUTES.some((re) => re.test(route.path))) {
       console.warn('Ignored disallowed deep link:', route.path);
+      return; // intentionally rejected -> auto-acked
     }
-    // Ack both handled and ignored deliveries so unknown links never wedge the queue
-    lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
+    // Note: `/auth/callback` route handler validates OAuth PKCE `state` before exchanging codes
+    await navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
   });
 }, [navigate]);
 ```
@@ -245,18 +252,19 @@ host.handle.backRequested(async () => (drawerOpen ? (setDrawerOpen(false), { han
 ```
 
 ### Auth & Anonymous Pre-Login Sessions (Zero 401 Reconnect Loops)
-Unauthenticated SaaS users connect cleanly as anonymous (`session.current.userId === null`). Wait for `session.ready` before rendering login UI so desktop and signed-in users never flash a login screen:
+Unauthenticated SaaS users connect cleanly as anonymous (`principal.userId === null`). Use the SDK's React hooks (`useSession`, `useLifecycleState`, `useCapability`, `useEndpoint`) and wait for `session.ready` before rendering login UI so desktop and signed-in users never flash a login screen:
 
 ```tsx
-import { useEffect, useSyncExternalStore } from 'react';
+import { type ReactNode, useEffect } from 'react';
 import { useNavigate } from 'react-router';
-import { lifecycle, session } from '@/ipc';
+import { useLifecycleState, useSession } from '@mrowr/desktop-common-ipc/react';
+import { ipc, session } from '@/ipc';
 import { auth } from '@/features/auth/ipc';
 
-export function AuthGate({ children }: { children: React.ReactNode }) {
+export function AuthGate({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
-  const principal = useSyncExternalStore(session.on.change, () => session.current);
-  const connState = useSyncExternalStore(lifecycle.on.stateChange, () => lifecycle.state);
+  const { ready, current: principal } = useSession(ipc);
+  const connState = useLifecycleState(ipc);
 
   useEffect(
     () =>
@@ -268,8 +276,8 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   );
 
   if (connState === 'version_mismatch') return <ReloadBanner />;
-  if (connState === 'closed' && !session.ready) return <ConnectionErrorScreen />;
-  if (!session.ready || connState === 'connecting') return <Splash />;
+  if (connState === 'closed') return <ConnectionErrorScreen />;
+  if (!ready || connState === 'connecting') return <Splash />;
 
   if (!principal?.userId) {
     return (
@@ -297,7 +305,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
 ## 7. Reactive Capabilities & Browser User Activation
 
-Pass the service contract directly to `useCapability` and `capabilities.has` for full member autocomplete without a central app contract. Check `capabilities.has(...)` synchronously **before any `await`** in click handlers so browser `<input type="file">`, `window.open`, and `navigator.clipboard` keep transient user activation:
+Pass the service contract directly to `useCapability` and `capabilities.has` for full member autocomplete without a central app contract. In click handlers, read `capabilities.has(...)` synchronously **before any `await`** so browser `<input type="file">`, `window.open`, and `navigator.clipboard` preserve transient user activation:
 
 ```tsx
 import { useCapability } from '@mrowr/desktop-common-ipc/react';
@@ -309,7 +317,7 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
   const canUseNativePicker = useCapability(ipc, filesService, 'pickFile');
 
   const handleOpen = async () => {
-    // Check live capability synchronously BEFORE any `await` to preserve browser user activation
+    // Synchronous live check BEFORE any `await` preserves browser user activation
     if (capabilities.has(filesService, 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
       if (!picked.cancelled && picked.handles[0]) {
@@ -333,10 +341,10 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 
 ---
 
-## 8. Windows, Tabs, Dialogs, Iframes & Hybrid Mode
+## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
-Read `endpoint.current` reactively (`useSyncExternalStore(endpoint.on.change, () => endpoint.current)`). To open a dialog and await its result without lost-wakeup races:
+Read the current view identity via `useEndpoint(ipc)`. To open a dialog and await its result without lost-wakeup races:
 
 ```ts
 import { hostService } from '@mrowr/desktop-common-ipc';
@@ -353,7 +361,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default (`allowOpaqueOrigin: true` matches `sandbox="allow-scripts"`'s `'null'` origin) so plugins cannot touch `window.parent` or parent cookies. `ipc.attachIframe` verifies `event.source === el.contentWindow`, binds the grant to the initial loaded document, permanently revokes it on any iframe navigation/redirect (never silently re-granting an unverified opaque-origin document — remount/re-verify to grant again), and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` verifies the initial loaded document and `event.source === el.contentWindow` before granting a `MessagePort`, permanently revokes the grant on any navigation/redirect, and enforces the allowlist server-side:
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -371,13 +379,11 @@ export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: 
   useEffect(() => {
     if (!iframeRef.current) return;
     return ipc.attachIframe(iframeRef.current, {
-      allowOpaqueOrigin: true,
-      frameLabel: 'plugin-preview',
       allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
     });
-  }, [src, pluginOrigin]);
+  }, [resolved.href]);
 
-  return <iframe ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
+  return <iframe key={resolved.href} ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
 }
 ```
 
@@ -389,7 +395,10 @@ import { todosService } from '@my-app/todos-contract';
 
 export const pluginIpc = createIpc({
   mode: 'iframe',
-  parentOrigins: [import.meta.env.VITE_HOST_ORIGIN, 'https://app.example.com'].filter(Boolean),
+  parentOrigins: [
+    ...(import.meta.env.VITE_HOST_ORIGIN ? [import.meta.env.VITE_HOST_ORIGIN] : []),
+    'https://app.example.com',
+  ],
 });
 export const todos = pluginIpc.use(todosService);
 ```
@@ -472,8 +481,8 @@ test('creates a list and receives signal', async () => {
 ## 10. Rules & Anti-Patterns
 
 - **DO** keep `createIpc(...)` in `src/ipc.ts` and bind services per feature/package via `ipc.use(serviceContract)`.
-- **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability(ipc, serviceContract, member)` for reactive capabilities, and `host.awaitViewClosed` for modal dialog results.
+- **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO NOT** combine `sandbox="allow-scripts allow-same-origin"` with same-origin plugins.
-- **DO NOT** redirect `FORBIDDEN` to `/login`, or register `beforeunload` unconditionally when `capabilities.has(hostService, 'beforeClose')` is `true`.
+- **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.
