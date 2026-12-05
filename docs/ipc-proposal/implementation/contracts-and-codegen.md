@@ -1,6 +1,6 @@
-# Contracts, Portable Schema Rules & Optional Rust → TS Export
+# Contracts, Portable Schema Rules & Rust → TS Export
 
-Independent, composable per-service contracts work **zero-codegen** in Bun/TS monorepos (frontend and backend import the exact same `.ts` file) and via **single-command deterministic export** in the optional Rust track.
+Independent, composable per-service contracts work **zero-codegen** in Bun/TS monorepos (frontend and backend import the exact same `.ts` file) and via **single-command deterministic export** in Rust workspaces.
 
 ---
 
@@ -35,7 +35,7 @@ export interface FieldDesc {
 ## 2. TypeScript Contract Engine (`defineService` + Zod 4)
 
 ### Portable Helpers (`t.*`)
-Standard Zod 4 covers `z.object`, `z.array`, `z.string`, `z.boolean`, `z.number`, `z.discriminatedUnion`, `z.literal`, `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()`. The `t.*` helpers ensure exact wire semantics and Unicode-scalar parity with optional Rust:
+Standard Zod 4 covers `z.object`, `z.array`, `z.string`, `z.boolean`, `z.number`, `z.discriminatedUnion`, `z.literal`, `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()`. The `t.*` helpers ensure exact wire semantics and Unicode-scalar parity with Rust:
 
 | Helper | Wire Encoding | Runtime Validation |
 | :--- | :--- | :--- |
@@ -67,9 +67,9 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 
 ---
 
-## 3. Optional Rust Proc Macros (`desktop-common-ipc-macros`)
+## 3. Rust Proc Macros (`desktop-common-ipc-macros`)
 
-*(Part of Optional Track R1 — zero dependency from the Bun/TS packages.)*
+*(Delivered in M5 — zero dependency from the Bun/TS packages.)*
 
 All macros stay strictly local and visible to `rust-analyzer`:
 

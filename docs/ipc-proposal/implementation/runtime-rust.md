@@ -1,6 +1,8 @@
-# Optional Rust Runtime Implementation (Track R1–R2)
+# Rust Runtime Implementation (`desktop-common-ipc`)
 
-**Status: Optional track.** Bun/TypeScript ships v0.1 completely independently. This document ensures the wire format and schema rules stay 100% compatible with Rust (`desktop-common-ipc`, `desktop-common-ipc-ws`, `desktop-common-ipc-webview`) whenever the Rust backend track is built.
+First-class Rust backend & shell implementation (`desktop-common-ipc`, `desktop-common-ipc-ws`, `desktop-common-ipc-webview`), delivered immediately after the Bun/TS v0.1 stack using the exact same wire format and golden test vectors.
+
+All core types (`Router`, `BoxedService`, `Ctx`, `RpcStream`, `IncomingStream`, `TestClient`) live in `desktop-common-ipc` with **zero Axum, WebSocket, or GUI-shell dependencies**.
 
 ---
 
@@ -13,7 +15,7 @@ desktop-common-ipc-macros       (proc-macro2, syn, quote — emits tokens only, 
 desktop-common-ipc              (serde, serde_json, bytes, tokio, futures, async-trait, tokio-util, tracing; includes `ir` + `cli::Exporter` + `testing`)
         ▲
         ├── desktop-common-ipc-ws       (::axum 0.8, hmac, sha2, dev::spawn_dev_media_server)
-        └── desktop-common-ipc-webview  (thin shell mount wiring over RawConnection channels — zero TCP, zero Axum)
+        └── desktop-common-ipc-webview  (wry / OS native webview binary adapters + mount_ipc — zero TCP, zero Axum)
 ```
 
 - `desktop-common-ipc` re-exports `async_trait::async_trait` for `#[ipc::middleware]` and dyn-compatible app repo traits (zero custom middleware proc macro needed).
@@ -178,7 +180,7 @@ impl WsRouteBuilder {
 
 ## 6. Shell Mount (`desktop-common-ipc-webview`) & Testing (`desktop-common-ipc::testing`)
 
-- **Shell mount (zero duplicate SPI):** Existing Rust shells (e.g. `wry`-based shells) hand `mount_ipc` a `RawConnection` `(tx, rx)` channel pair per verified top-level main-frame webview at `shell.app_origin()` plus a `ShellViewTracker` closure/trait. All IPC dispatch runs on Tokio; OS dialogs dispatch onto the GUI thread and resolve via `tokio::sync::oneshot` so Tokio workers never block.
+- **Shell mount (zero duplicate SPI):** Native Rust shells (`wry` or direct OS WebView2/WKWebView/Android bindings implementing the per-platform zero-TCP channels in [`wire-and-transport.md`](./wire-and-transport.md#5-native-webview-transports--isolated-media-zero-tcp-zero-base64)) hand `mount_ipc` a `RawConnection` `(tx, rx)` pair per verified top-level main-frame webview at `shell.app_origin()` plus a `ShellViewTracker`. All IPC dispatch runs on Tokio; OS dialogs dispatch onto the GUI thread and resolve via `tokio::sync::oneshot` so Tokio workers never block.
 - **`MemoryPair` & `TestClient` (`desktop_common_ipc::testing`):**
   - `MemoryPair::new(principal)` stores `Mutex<Option<RawConnection>>` so `p.mount(&router)` and `p.client_transport()` both take `&self` (matching the frozen Rust test!).
   - `MemoryPair` tracks an atomic `in_flight_frames` counter incremented on server enqueue and decremented only after `TestClient`'s reader dispatches the frame into the subscription channel — so `router.flush_signals().await` guarantees `sub.try_recv().unwrap()` succeeds deterministically!

@@ -1,6 +1,6 @@
 # Wire Protocol, Flow Control & Transports
 
-Every transport — WebSockets, shell-integrated native webview bindings, sandboxed iframe `MessagePort`, and `MemoryPair` — carries the exact same two message kinds: **UTF-8 JSON text** for control/RPC/signals and **raw binary** for stream chunks (and rare binary-field DTOs).
+Every transport — WebSockets, native in-process webview bindings, sandboxed iframe `MessagePort`, and `MemoryPair` — carries the exact same two message kinds: **UTF-8 JSON text** for control/RPC/signals and **raw binary** for stream chunks (and rare binary-field DTOs).
 
 ---
 
@@ -17,7 +17,7 @@ export interface Transport {
 ```
 
 ```rust
-// Optional Rust (desktop-common-ipc) — zero dyn async overhead per frame
+// Rust (desktop-common-ipc) — zero dyn async overhead per frame
 pub enum WireMessage {
     Text(String),
     Binary(bytes::Bytes),
@@ -78,7 +78,7 @@ Kind 0x02 — JSON_WITH_BIN (only when a call/reply/event DTO contains `t.bytes(
   Bytes 8+json_len..:  concatenated raw byte slices (zero base64!)
 ```
 
-### JSON Value Rules (Exact TS ↔ Optional Rust Parity)
+### JSON Value Rules (Exact TS ↔ Rust Parity)
 - **`int53`:** JSON number validated with `Number.isSafeInteger(v)` (`±9007199254740991`).
 - **`int64`:** Validated base-10 decimal string (`"-9223372036854775808"`..`"9223372036854775807"`), parsed to `bigint` in TS and `i64` in Rust.
 - **`f64`:** Finite JSON number (both `1` and `1.5` deserialize cleanly to `f64` in `serde_json` and `number` in JS; `NaN`/`Infinity` rejected).
@@ -145,17 +145,19 @@ sequenceDiagram
 
 ---
 
-## 5. Shell-Integrated Native Webview Binding (Zero TCP)
+## 5. Native Webview Transports & Isolated Media (Zero TCP, Zero Base64)
 
-Desktop and mobile shells (e.g., `@n1h/sweetview-webview-bun` on Bun, or `wry` / native shell runtimes on optional Rust) integrate IPC directly into their native webview binding. `desktop-common-ipc` does **not** reimplement OS webviews — it defines a minimal integration contract:
+Built via a small C++ webview layer (customized `webview` C/C++ API for Bun FFI shells) or Rust `wry`/OS bindings — **zero TCP listeners** on every platform:
 
-1. **Preload connection factory (main frame of `shell.appOrigin` only):**
-   - Shell injects a frozen factory onto `globalThis[Symbol.for('mrowr.ipc.connect')]: () => Transport` before page JS executes.
-   - Using a **factory** (instead of a singleton transport object) ensures Vite HMR reloads or hybrid dual-client setups never double-send `hello` or collide IDs on a shared transport.
-2. **Host-side origin & main-frame enforcement:**
-   - Preload injection alone is never the security boundary: the native host verifies on every incoming message/channel open that it originates from the top-level main frame at `shell.appOrigin` before routing it to `router.attachConnection(...)`.
-3. **Shell-private pre-ready `bootFatal` hook:**
-   - Pre-mount page crashes happen *before* lazy `hello` runs, so they do **not** travel as unauthenticated protocol frames. The shell preload registers a one-shot `window.onerror` / `unhandledrejection` listener that calls a shell-private native callback until `lifecycle.ready()` succeeds, then unregisters itself.
-4. **In-process transport & isolated media (`shell.mediaOrigin`):**
-   - Whatever native channel the shell already owns (shared-memory ring buffer, native `postMessage` + binary custom protocol, `WebMessageCompat` `ArrayBuffer`) adapts directly to `Transport` (`send(string | Uint8Array)`) with **zero TCP listeners**.
-   - Media URLs from `getResourceUrl` are served by the shell's separate custom-protocol origin (`shell.mediaOrigin`, strictly distinct from `shell.appOrigin`) with `206 Partial Content`, `Accept-Ranges: bytes`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox`.
+### Common Preload & Host Security Contract
+1. **Connection factory (no singleton double-bind):** Preload registers a frozen factory `globalThis[Symbol.for('mrowr.ipc.connect')]: () => Transport` strictly on the top-level main frame of `shell.appOrigin` before page JS executes. Calling `connect()` creates a fresh `Transport` instance so Vite HMR reloads or hybrid dual clients never share or collide IDs.
+2. **Host-side main-frame & origin verification:** Preload alone is never a security boundary. The native host verifies on every incoming message / channel open that the sender is the top-level main frame at `shell.appOrigin`.
+3. **Shell-private pre-ready `bootFatal`:** Pre-mount JS crashes occur *before* lazy `hello`, so the preload registers a one-shot `window.onerror` / `unhandledrejection` hook that calls a shell-private native callback until `lifecycle.ready()` succeeds, then unregisters itself.
+
+### Concrete Per-Platform Channels (Text JSON + Raw Binary)
+
+| Platform | Text (`string` JSON) | Binary (`Uint8Array` / `Bytes`, Zero Base64) | Isolated `shell.mediaOrigin` (Zero TCP) |
+| :--- | :--- | :--- | :--- |
+| **Windows (WebView2)** | JS→Host: `chrome.webview.postMessage(str)` (main `ICoreWebView2::add_WebMessageReceived`, verifies `get_Source() == shell.appOrigin`) · Host→JS: `PostWebMessageAsString(str)` | Host allocates **two fixed 512 KiB `CoreWebView2SharedBuffer` slabs** (8 × 64 KiB slots each: JS→Host `READ_WRITE`, Host→JS `READ_ONLY`), posted once via `PostSharedBufferToScript`. Slot ownership transfers explicitly via tiny JSON control notifies (`{"$bin":slot,"n":len}` / `{"$rel":slot}`) — **zero `Atomics` needed**, zero dynamic leaks, released via `chrome.webview.releaseBuffer` on unload | `AddWebResourceRequestedFilter` on `https://media.app.localhost/*` returning `IStream` with `206 Partial Content`, `Accept-Ranges: bytes`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` |
+| **macOS / iOS (WKWebView)** | JS→Host: `webkit.messageHandlers.__mrowr_ipc.postMessage(str)` (host enforces `frameInfo.isMainFrame && origin == shell.appOrigin`) · Host→JS: private main-frame `WKUserScript` closure dispatch | Per-document random `X-IPC-Token` injected only into main-frame `WKUserScript`. JS→Host: in-process `WKURLSchemeHandler` `POST` (`ipc-bin://up`, raw `NSData`, verified in early M0b spike). Host→JS: single long-lived streaming `fetch('ipc-bin://down')` returning `[u32 len LE][raw binary frame]` chunks via `didReceiveData:` (guarded by mutex on `stopURLSchemeTask:` so WebKit never receives data after task stop) | Separate `WKURLSchemeHandler` (`app-media://local/*`) serving `Range` (`206`) slices with `nosniff` + `sandbox` CSP |
+| **Android (WebView)** | `WebViewCompat.addWebMessageListener` restricted to `Set.of(shell.appOrigin)` + host `isMainFrame` check (`TYPE_STRING`) | Same `WebViewCompat.addWebMessageListener` using `WebMessageCompat(byteArray)` (`TYPE_ARRAY_BUFFER`, gated at startup by `WebViewFeature.isFeatureSupported(WEB_MESSAGE_ARRAY_BUFFER)`) | `shouldInterceptRequest` on strictly distinct origin (`https://media.app.localhost/*`) serving verified `206 Partial Content` + `Accept-Ranges: bytes` + `nosniff` + `sandbox` CSP |
