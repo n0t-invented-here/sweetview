@@ -147,35 +147,42 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
     },
 
     calls: {
-      listLists: (_input, ctx) => repo.listLists(ctx.auth.tenantId!, ctx.auth.userId!, { signal: ctx.signal }),
+      listLists(_input, ctx) {
+        const { tenantId, userId } = ctx.auth.require();
+        return repo.listLists(tenantId, userId, { signal: ctx.signal });
+      },
 
       async createList({ name }, ctx) {
-        const res = await repo.createListAtomic(ctx.auth.tenantId!, ctx.auth.userId!, name, 100);
+        const { tenantId, userId } = ctx.auth.require();
+        const res = await repo.createListAtomic(tenantId, userId, name, 100);
         if (res.kind === 'limit_reached') {
           throw new RpcError('LIST_LIMIT_REACHED', 'Maximum of 100 lists.', { details: { max: 100 } });
         }
         // Scoped to authorized user so private lists never leak to other tenant members
         await ctx
-          .emitTo(Target.user(ctx.auth.userId!), 'listAdded', {}, { rev: res.rev, list: res.list })
+          .emitTo(Target.user(userId), 'listAdded', {}, { rev: res.rev, list: res.list })
           .catch((err) => logger.warn({ err }, 'Signal publish failed'));
         return res.list;
       },
 
       async renameList({ listId, name }, ctx) {
-        const res = await repo.renameListAtomic(ctx.auth.tenantId!, ctx.auth.userId!, listId, name);
+        const { tenantId, userId } = ctx.auth.require();
+        const res = await repo.renameListAtomic(tenantId, userId, listId, name);
         if (res.kind === 'forbidden') throw new RpcError('FORBIDDEN', 'No access to this list.');
         if (res.kind === 'conflict') throw new RpcError('CONFLICT', `List "${name}" already exists.`);
         return res.list;
       },
 
       async listItems({ listId }, ctx) {
-        const snap = await repo.listItemsWithRev(ctx.auth.tenantId!, ctx.auth.userId!, listId, { signal: ctx.signal });
+        const { tenantId, userId } = ctx.auth.require();
+        const snap = await repo.listItemsWithRev(tenantId, userId, listId, { signal: ctx.signal });
         if (!snap) throw new RpcError('FORBIDDEN', 'No access to this list.');
         return snap;
       },
 
       async addItem({ listId, text }, ctx) {
-        const res = await repo.addItemAtomic(ctx.auth.tenantId!, ctx.auth.userId!, listId, text);
+        const { tenantId, userId } = ctx.auth.require();
+        const res = await repo.addItemAtomic(tenantId, userId, listId, text);
         if (res.kind === 'forbidden') throw new RpcError('FORBIDDEN', 'No access to this list.');
         // Scoped to ctx.auth.tenantId and delivered ONLY to subscribers authorized by `onSubscribe.listChanged`
         await ctx
@@ -184,8 +191,10 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
         return res.item;
       },
 
-      search: ({ query, limit }, ctx) =>
-        repo.search(ctx.auth.tenantId!, ctx.auth.userId!, query, limit, { signal: ctx.signal }),
+      search({ query, limit }, ctx) {
+        const { tenantId, userId } = ctx.auth.require();
+        return repo.search(tenantId, userId, query, limit, { signal: ctx.signal });
+      },
     },
   });
 }
@@ -194,7 +203,7 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
 ### Streams, Handles & Capability Filtering
 ```ts
 // packages/core/src/services/files.ts
-import { createService, abortable } from '@mrowr/desktop-common-ipc';
+import { createService, abortable, RpcError } from '@mrowr/desktop-common-ipc';
 import { filesService } from '@my-app/files-contract';
 import type { StorageDriver } from '../storage';
 
@@ -233,6 +242,7 @@ export function makeFilesService(storage: StorageDriver) {
           for await (const chunk of chunks) {
             await writer.write(chunk, { signal: ctx.signal });
             bytesWritten += chunk.byteLength;
+            if (!Number.isSafeInteger(bytesWritten)) throw new RpcError('PAYLOAD_TOO_LARGE', 'Upload exceeds int53 limit.');
           }
           // Publication becomes final only inside `writer.commit({ signal })` after clean EOF
           const { sha256 } = await writer.commit({ signal: ctx.signal });
@@ -251,7 +261,7 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass the service contract (`hostService`) directly, so they stay reusable across apps and packages. `Target.window` targets top-level views only (excluding untrusted iframes), and the library tracks active window tabs so unresponsive/crashed tabs surface as fail-closed errors:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass the service contract (`hostService`) directly, so they stay reusable across apps and packages. `Target.window` targets all live top-level views (excluding untrusted iframes) and surfaces crashed/unresponsive tabs as fail-closed errors — `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
 import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
@@ -351,6 +361,7 @@ Bun.serve({
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { createRedisBroker } from '@mrowr/desktop-common-ipc-redis';
+import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 
 const router = buildAppRouter({
@@ -370,6 +381,9 @@ const wsHandler = createBunWsHandler(router, {
   allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
 });
 onSessionRevoked((userId, reason) => router.revokeSessions({ userId }, reason));
+onListAccessRevoked((tenantId, userId, listId) =>
+  router.revokeSubscriptions({ tenantId, userId, service: todosService, signal: 'listChanged', topic: { listId } }),
+);
 
 Bun.serve({
   port: Number(process.env.PORT ?? 8080),

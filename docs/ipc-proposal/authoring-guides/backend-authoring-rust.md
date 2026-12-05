@@ -50,7 +50,7 @@ anyhow = "1"
 
 Contracts stay 100% visible to `rust-analyzer` and AI agents:
 - `#[ipc::dto]` derives `Debug, Clone, Serialize, Deserialize, IpcType`, sets `camelCase`, enforces non-null `Option<T>` (absent vs. `Nullable<T>`), rejects unknown request fields, and runs `#[ipc(...)]` validation before handlers enter.
-- `#[ipc::service(name = "...", version = 1, ...)]` desugars `async fn` to `+ Send` futures, generates `<Service>Client` (typed client handle & TS export descriptor, e.g. `TodosClient`) and `<Service>SubscribeTopic` (when `signals = [...]` is set), and **never** strips trait methods or invents hidden `supports_*` methods.
+- `#[ipc::service(name = "...", version = 1, ...)]` desugars `async fn` to `+ Send` futures, generates `<Service>Client` (typed client handle, `::serve(impl_) -> BoxedService` adapter, and TS export descriptor, e.g. `TodosClient`) and `<Service>SubscribeTopic` (when `signals = [...]` is set), and **never** strips trait methods or invents hidden `supports_*` methods.
 - Signals (`#[ipc::signal]`) and reverse calls (`#[ipc::client_call]`) are ordinary visible structs.
 
 ```rust
@@ -155,8 +155,8 @@ pub trait AuthService: Send + Sync + 'static {
 Export each service contract (`export const todosService = ...`) per crate or from one workspace exporter binary and verify zero drift in CI — no monolithic `AppContract` required:
 
 ```rust
-// crates/todos-contract/src/bin/export_ts.rs (or a workspace CLI exporting multiple services)
-fn main() -> anyhow::Result<()> {
+// crates/todos-contract/src/bin/export-ts.rs (or a workspace CLI exporting multiple services)
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     desktop_common_ipc::cli::Exporter::new()
         .service::<todos_contract::TodosClient>()
         .run()
@@ -279,14 +279,17 @@ impl FilesService for FilesImpl {
             let mut buf = BytesMut::with_capacity(64 * 1024);
             loop {
                 if buf.capacity() < 64 * 1024 { buf.reserve(64 * 1024); }
-                tokio::select! {
-                    _ = cancel.cancelled() => { yield Err(RpcError::cancelled()); break; }
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => Err(RpcError::cancelled()),
                     res = reader.read_buf(&mut buf) => match res {
                         Ok(0) => break,
-                        Ok(_) => yield Ok(buf.split().freeze()),
-                        Err(e) => { yield Err(RpcError::from_internal(e)); break; }
-                    }
-                }
+                        Ok(_) => Ok(buf.split().freeze()),
+                        Err(e) => Err(RpcError::from_internal(e)),
+                    },
+                };
+                let is_err = next.is_err();
+                yield next;
+                if is_err { break; }
             }
         })
     }
@@ -299,13 +302,14 @@ impl FilesService for FilesImpl {
         let res: RpcResult<WriteStreamRes> = async {
             while let Some(chunk) = chunks.next().await {
                 let chunk = chunk?;
-                writer.write_chunk(&chunk, ctx.cancel_token()).await.map_err(RpcError::from_internal)?;
+                // Staged writer returns `RpcResult` so cancellation propagates as `CANCELLED` (never masked as `INTERNAL`)
+                writer.write_chunk(&chunk, ctx.cancel_token()).await?;
                 hasher.update(&chunk);
                 bytes_written += chunk.len() as u64;
             }
             let bytes_written = Int53::try_from(bytes_written).map_err(|_| RpcError::payload_too_large("Too large"))?;
             // Publication becomes final only inside `writer.commit(cancel_token)` after clean EOF
-            writer.commit(ctx.cancel_token()).await.map_err(RpcError::from_internal)?;
+            writer.commit(ctx.cancel_token()).await?;
             Ok(WriteStreamRes { bytes_written, sha256: hex::encode(hasher.finalize()) })
         }.await;
 
@@ -323,7 +327,7 @@ impl FilesService for FilesImpl {
 
 ## 4. Reverse Calls & Non-Generic Composable `Router`
 
-Because `Router` is non-generic, reverse-call helpers like `can_close_window` and `on_menu_save` work with **any** app or reusable crate without knowing about other mounted services:
+Because `Router` is non-generic, reverse-call helpers like `can_close_window` and `on_menu_save` work with **any** app or reusable crate without knowing about other mounted services. `Target::window` targets all live top-level views (excluding untrusted iframes) and surfaces crashed/unresponsive tabs as fail-closed errors — `ErrorCode::NoHandler` applies only to a reachable view with no close guard:
 
 ```rust
 use std::time::Duration;
@@ -354,11 +358,14 @@ pub async fn on_menu_save(router: &Router, user_id: &str) -> RpcResult<bool> {
 }
 ```
 
-Compose any set of services, host adapters, or plugin `BoxedService`s via `Router::builder()` (duplicate service names fail immediately at `build()`):
+Compose any set of services, host adapters, or plugin `BoxedService`s via `Router::builder().register(...)` — `<Service>Client::serve(impl_)` returns a `BoxedService` cleanly without orphan-rule conflicts (duplicate service names fail immediately at `build()`):
 
 ```rust
 // crates/app-core/src/lib.rs
+use auth_contract::AuthClient;
 use desktop_common_ipc::prelude::*;
+use files_contract::FilesClient;
+use todos_contract::TodosClient;
 
 pub struct RequireAuthMiddleware;
 
@@ -375,15 +382,15 @@ impl ServiceMiddleware for RequireAuthMiddleware {
 pub fn build_app_router(deps: AppDeps) -> Router {
     let mut b = Router::builder()
         .authenticator(deps.authenticator)
-        .register(AuthImpl::new(deps.auth_driver))
-        .register(TodosImpl::new(deps.todo_repo))
-        .register(FilesImpl::new(deps.storage, deps.file_picker))
+        .register(AuthClient::serve(AuthImpl::new(deps.auth_driver)))
+        .register(TodosClient::serve(TodosImpl::new(deps.todo_repo)))
+        .register(FilesClient::serve(FilesImpl::new(deps.storage, deps.file_picker)))
         .lifecycle(deps.lifecycle_hooks)
         .on_internal_error(sanitize_and_log_internal_error)
         .service_middleware(RequireAuthMiddleware);
 
-    if let Some(host_svc) = deps.host_service { b = b.register_boxed(host_svc); } // Option<BoxedService>
-    for plugin in deps.plugins { b = b.register_boxed(plugin); }
+    if let Some(host_svc) = deps.host_service { b = b.register(host_svc); } // Option<BoxedService>
+    for plugin in deps.plugins { b = b.register(plugin); }
     if let Some(broker) = deps.broker { b = b.broker(broker); }
     b.build()
 }
@@ -424,9 +431,10 @@ async fn main() -> anyhow::Result<()> {
 ```rust
 use app_core::AppDeps;
 use axum::Router as AxumRouter;
-use desktop_common_ipc::{AuthContext, Authenticator, Principal, RpcResult, SessionFilter};
+use desktop_common_ipc::{AuthContext, Authenticator, Principal, RpcResult, SessionFilter, SubscriptionFilter};
 use desktop_common_ipc_redis::RedisBroker;
 use desktop_common_ipc_ws::axum::ws_route;
+use todos_contract::{ListChangedSignal, ListTopic};
 
 async fn verify_session(auth_ctx: AuthContext) -> RpcResult<Option<Principal>> {
     match lookup_session(auth_ctx.cookies(), auth_ctx.hello_auth()).await? {
@@ -453,6 +461,13 @@ async fn main() -> anyhow::Result<()> {
     spawn_revocation_listener(move |user_id, reason| {
         let r = router_rev.clone();
         async move { let _ = r.revoke_sessions(SessionFilter::user(&user_id), &reason).await; }
+    });
+    let router_acl = ipc_router.clone();
+    spawn_list_acl_revocation_listener(move |tenant_id, user_id, list_id| {
+        let r = router_acl.clone();
+        async move {
+            let _ = r.revoke_subscriptions(SubscriptionFilter::topic::<ListChangedSignal>(&tenant_id, &user_id, &ListTopic { list_id })).await;
+        }
     });
 
     // For hybrid desktop+cloud apps, also include the packaged desktop origin alongside token auth

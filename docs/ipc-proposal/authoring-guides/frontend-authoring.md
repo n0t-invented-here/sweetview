@@ -91,7 +91,6 @@ Streams deliver raw `Uint8Array` chunks (never base64) with automatic pull backp
 ### Download & Upload Streams
 ```ts
 import { fromReadableStream } from '@mrowr/desktop-common-ipc';
-import type { ResourceHandle } from '@my-app/files-contract';
 import { files } from '@/features/files/ipc';
 
 // Server -> Client download (O(chunk) memory)
@@ -215,7 +214,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 // src/App.tsx — idempotent per document load; reveals hidden desktop window / dismisses splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-Pre-mount crashes are captured by the shell (or a tiny inline boot script) calling `lifecycle.reportBootFatal(...)` only while `!isReady`; post-ready errors use `lifecycle.reportError(...)` telemetry so benign warnings never kill a running window.
+Pre-mount crashes are captured by the shell (or a tiny inline boot script) calling `lifecycle.reportBootFatal(...)` only before `lifecycle.ready()` completes; post-ready errors use `lifecycle.reportError(...)` telemetry so benign warnings never kill a running window.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
 Cold-start and warm-start links arrive through one acknowledged per-view queue, already normalized into `{ path, query, hash }`:
@@ -228,8 +227,11 @@ useEffect(() => {
     if (ALLOWED_ROUTES.some((re) => re.test(route.path))) {
       // Note: `/auth/callback` route handler validates OAuth PKCE `state` before exchanging codes
       navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
-      lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
+    } else {
+      console.warn('Ignored disallowed deep link:', route.path);
     }
+    // Ack both handled and ignored deliveries so unknown links never wedge the queue
+    lifecycle.ackDeepLink({ deliveryId }).catch(console.error);
   });
 }, [navigate]);
 ```
@@ -310,7 +312,9 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
     // Check live capability synchronously BEFORE any `await` to preserve browser user activation
     if (capabilities.has(filesService, 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
-      if (!picked.cancelled) onLoaded((await files.readText({ handle: picked.handles[0] })).text);
+      if (!picked.cancelled && picked.handles[0]) {
+        onLoaded((await files.readText({ handle: picked.handles[0] })).text);
+      }
       return;
     }
     const file = await pickViaHtmlInput('.md,.txt');
@@ -349,7 +353,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default (`allowOpaqueOrigin: true` matches `sandbox="allow-scripts"`'s `'null'` origin) so plugins cannot touch `window.parent` or parent cookies. `ipc.attachIframe` verifies `event.source === el.contentWindow`, binds the grant to the loaded document, immediately revokes and re-handshakes on any iframe navigation/redirect, and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`) and omit `allow-same-origin` by default (`allowOpaqueOrigin: true` matches `sandbox="allow-scripts"`'s `'null'` origin) so plugins cannot touch `window.parent` or parent cookies. `ipc.attachIframe` verifies `event.source === el.contentWindow`, binds the grant to the initial loaded document, permanently revokes it on any iframe navigation/redirect (never silently re-granting an unverified opaque-origin document — remount/re-verify to grant again), and enforces the allowlist server-side:
 
 ```tsx
 import { useEffect, useRef } from 'react';
@@ -413,12 +417,13 @@ export const cloudTodos = cloudIpc.use(todosService);
 
 ```ts
 import { isRpcError } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
 
 try {
   await todos.createList({ name });
 } catch (err) {
-  if (!isRpcError(err)) throw err;
-  if (err.code === 'LIST_LIMIT_REACHED') showInline(`Limit: ${err.details?.max}`);
+  if (!isRpcError(err, todosService)) throw err; // narrows standard + todosService domain error codes & details
+  if (err.code === 'LIST_LIMIT_REACHED') showInline(`Limit: ${err.details.max}`);
   else if (err.code === 'UNAUTHENTICATED') navigate('/login');
   else if (err.code === 'FORBIDDEN') showPermissionDenied(err.message); // never redirect to /login
   else if (err.code !== 'CANCELLED') showToast(err.message);
@@ -426,7 +431,7 @@ try {
 ```
 
 ```ts
-// Parallel unit tests — mock only the service under test (< 10ms, zero sockets)
+// Parallel unit tests — `createMockRouter().register(contract, partialStubs)` is a test-only shorthand (< 10ms, zero sockets)
 import { test, expect } from 'bun:test';
 import { createIpc } from '@mrowr/desktop-common-ipc';
 import { createMemoryPair, createMockRouter } from '@mrowr/desktop-common-ipc/testing';
