@@ -257,7 +257,7 @@ impl TodosService for TodosImpl {
 }
 ```
 
-### Zero-Copy Downloads & Staged EOF-Only Uploads
+### Bounded-Memory Downloads & Staged EOF-Only Uploads
 `RpcStream::from_reader` handles 64 KiB `BytesMut` chunking and cancellation automatically; the staged storage writer computes SHA-256 and atomically re-verifies the handle's `(tenant_id, user_id)` write grant inside `commit(&mut self)`:
 
 ```rust
