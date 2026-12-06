@@ -2,7 +2,7 @@
 
 Primary implementation of `@mrowr/desktop-common-ipc`, `@mrowr/desktop-common-ipc-ws`, and `@mrowr/desktop-common-ipc-webview`.
 
-Core `@mrowr/desktop-common-ipc` uses standard Web APIs only (`WebSocket`, `Uint8Array`, `AbortController`, `ReadableStream`) — runs unchanged in browsers, embedded webviews, Bun, and Node.js.
+Core `@mrowr/desktop-common-ipc` uses standard Web APIs only (`WebSocket`, `Uint8Array`, `AbortController`, `MessageChannel`, `ReadableStream`) — runs unchanged in browsers, embedded webviews (WebView2, WKWebView, Android WebView, Electron), Bun, and Node.js.
 
 ---
 
@@ -12,10 +12,11 @@ Core `@mrowr/desktop-common-ipc` uses standard Web APIs only (`WebSocket`, `Uint
 Evaluated lazily on the first operation (`call`, `stream`, signal `.on.*`, `lifecycle.ready()`, or `session.on.change`):
 
 1. **`options.transport`** provided (tests / custom: `Transport | (() => Transport)`) → use directly (factory form enables clean reconnect/`reauthenticate()` in tests; a single-shot `Transport` rejects `reauthenticate()` cleanly with `DISCONNECTED` rather than re-sending `hello`).
-2. **`options.url`** provided (hybrid remote cloud peer) → connect via built-in browser `WebSocket(resolveWsUrl(url))` (overrides any host-injected native factory).
-3. **Native shell factory present** (`globalThis[Symbol.for('mrowr.ipc.connect')]`) → call `connect()` to obtain a fresh per-client `Transport` (`fallbackUrl` ignored, zero TCP; supersedes prior native transport on the same document with terminal `'superseded'`).
-4. **`options.fallbackUrl`** provided (standalone browser dev/SaaS) → connect via built-in browser `WebSocket(resolveWsUrl(fallbackUrl))` (`ws://` on `http:`, `wss://` on `https:`).
-5. **None of the above** → fail closed (`lifecycle.state = 'closed'`, operations reject with `RpcError('DISCONNECTED')`).
+2. **`options.mode === 'iframe'`** → wait for parent `MessagePort` handshake (`parentOrigins` verified unconditionally against `event.origin`); never falls back to WS or native factory.
+3. **`options.url`** provided (hybrid remote cloud peer) → connect via built-in browser `WebSocket(resolveWsUrl(url))` (overrides any host-injected native factory).
+4. **Native shell factory present** (`globalThis[Symbol.for('mrowr.ipc.connect')]`) → call `connect()` to obtain a fresh per-client `Transport` (`fallbackUrl` ignored, zero TCP; supersedes prior native transport on the same document with terminal `'superseded'`).
+5. **`options.fallbackUrl`** provided (standalone browser dev/SaaS) → connect via built-in browser `WebSocket(resolveWsUrl(fallbackUrl))` (`ws://` on `http:`, `wss://` on `https:`).
+6. **None of the above** → fail closed (`lifecycle.state = 'closed'`, operations reject with `RpcError('DISCONNECTED')`).
 
 ### Composable `ipc.use(service)` Proxy
 - `client.serviceCache: WeakMap<ServiceContract, ServiceProxy>` makes `ipc.use(todosService)` synchronous, O(1), cached, and idempotent across features, standalone UI packages, and lazy chunks.
@@ -48,6 +49,31 @@ Evaluated lazily on the first operation (`call`, `stream`, signal `.on.*`, `life
     - Hooks `sub.closed` (surfaces revocation error and marks subscription closed) and `sub[subClientSymbol].lifecycle.on.reconnected` (reloads snapshot **only** if `sub.closed` has not settled with a terminal error like `FORBIDDEN`).
     - Catches `sub.ready` rejection directly without calling `load`; exposes `{ data, error, loading, refresh }`.
 
+### Sandboxed Iframe Attenuation (`ipc.attachIframe(el, opts): () => void`)
+Works identically across browsers, Electron, WebView2, WKWebView, and Android WebView using standard `MessageChannel` (`port1`/`port2`). Returns a cleanup `() => void` that detaches the child, removes listeners, sends `port_ctrl { op: 'detached' }`, closes `port1`, and sends `detachChild`. `allowService(svc, { calls?, streams?, signals? })` is default-deny for omitted categories.
+
+1. Asserts `el.sandbox` includes `allow-scripts` and excludes `allow-same-origin` (unless `allowSameOrigin: true` opt-in is explicitly passed).
+2. Triggers parent lazy connect if `'idle'`, allocates `cid`, sends `ctrl{ op: 'attachChild', cid, allow: serializeAllow(allow) }`, and **waits for `childAttached { cid, ok: true, endpoint, services }`** (server-computed child `EndpointId` with `frameId: cid`, `viewKind: 'iframe'`, `origin: 'null'` in default opaque mode, and attenuated `services` so `frameId === 'main'` capabilities like `pickFile` are never advertised to children).
+3. **Race-free initial-load handshake:**
+   - Parent attaches `el`'s `'load'` listener immediately (`initialLoadSeen = false`, `armedForRevocation = false`).
+   - Child (`mode: 'iframe'`) posts `{ type: 'mrowr-ipc:iframe-hello', loaded: document.readyState === 'complete' }` to `window.parent` on a short retry timer (`50 ms`, capped) and once on `window` `'load'` until its `MessagePort` arrives.
+   - On the first `iframe-hello` where `event.source === el.contentWindow` (and `event.origin === 'null'` in default opaque mode, or validated origin when `allowSameOrigin: true`):
+     - If `initialLoadSeen` is already `true` → immediately transfer `port2` with `armedForRevocation = true`.
+     - Else if `msg.loaded === false` → immediately transfer `port2` with `armedForRevocation = false` (the first `el` `'load'` sets `armedForRevocation = true`).
+     - Else (`msg.loaded === true` and `el` `'load'` not yet seen) → wait up to `50 ms` for any in-flight OOP-iframe `el` `'load'` (consuming it if it arrives, otherwise initial `'load'` already fired before `useEffect`), then transfer `port2` with `armedForRevocation = true`.
+   - Transfer uses `targetOrigin = '*'` for opaque sandboxes (`event.origin === 'null'`) or the validated `event.origin` for `allowSameOrigin: true`, and removes the init listener immediately so `port2` is handed out **at most once** (navigating the iframe destroys the first document's JS realm and its `port2`).
+   - **Unconditional `parentOrigins` verification:** Child ALWAYS checks `event.source === window.parent && parentOrigins.includes(event.origin)` before accepting `port2` (even in default opaque sandbox, because `event.origin` is the parent's real origin).
+4. **Strict parent-side firewall, local quotas & `MessagePort`-only lifecycle (`port_ctrl`):**
+   - Child `hello` is answered locally by parent with the server-computed child `welcome` (`endpoint`, `session`, attenuated `services`). Child `lifecycle.ready()` settles locally upon receiving `welcome` without sending `ctrl` to the server. Calling `pluginIpc.session.reauthenticate()` inside `mode: 'iframe'` immediately rejects with `RpcError('CAPABILITY_UNAVAILABLE')`.
+   - **Opcode allowlist & local quotas:** Accepts ONLY `call`, `stream_open`, `stream_credit`, `stream_end`, `cancel`, `sub_open`, `sub_close`, and `0x01` `STREAM_CHUNK` binary frames (verified against the child's active `c2s` stream IDs). Rejects all `ctrl`, `port_ctrl`, and `id = 0` frames from child, enforces `MAX_FRAME_BYTES`, monotonic odd child IDs, and per-child quotas (`32` calls / `4` streams / `64` subs) **locally on `port1`** before forwarding (unconditionally overwriting `cid` on open frames; child violations detach ONLY that `cid` without touching the parent connection).
+   - **Operation-boundary ID-map bijection `(cid, childOpId) <-> parentOpId`:** Installed before forwarding; released unconditionally on **`reply`** (covers `call`, `c2s` streams, AND rejected `s2c` opens), `s2c` `stream_end`, `sub_ack(ok=false)`, `sub_close`, `cancel`, `detachChild`, or parent disconnect. On `0x01` binary chunks, rewrites ONLY the 4-byte `stream_id` header.
+   - **Internal `port_ctrl` parent→child frames (keeps `port1`/`port2` alive across parent reconnects):**
+     - Parent disconnect: parent clears old child ID mappings, suspends forwarding, and posts `{ t: 'port_ctrl', op: 'parentDisconnected' }` → child enters `'reconnecting'` and fails in-flight calls with `DISCONNECTED`.
+     - Parent reconnect + fresh `welcome`: parent re-issues `attachChild` for still-mounted non-revoked iframes; on `childAttached(ok=true)`, posts `{ t: 'port_ctrl', op: 'parentReconnected', endpoint, session, services }` → child swaps snapshots, re-subscribes active signals, and fires `reconnected` (if `childAttached(ok=false)`, sends `detached` and closes `port1`).
+     - Parent `sessionRevoked`: parent posts `{ t: 'port_ctrl', op: 'parentRevoked', reason }` → child fires `session.on.revoked`, clears auto-resubscribe table and `session.current`, and waits for `parentReconnected`.
+     - Inbound S→C `ctrl { op: 'detachChild', cid }`: parent posts `{ t: 'port_ctrl', op: 'detached' }`, closes `port1`, and purges all `(cid, *)` ID mappings.
+5. **Post-load navigation revocation:** On `el`'s first `'load'`, set `initialLoadSeen = true` (completing any `50 ms` grace wait and setting `armedForRevocation = true` if `port2` was already transferred). Any `'load'` arriving once `armedForRevocation === true` — or a second `'load'` while `childAttached` is pending — permanently revokes: sends `port_ctrl { op: 'detached' }`, closes `port1`, clears the ID map, cancels pending attach, and sends `ctrl{ op: 'detachChild', cid }`.
+
 ---
 
 ## 2. TypeScript Backend Router (`@mrowr/desktop-common-ipc` — `src/router/`)
@@ -56,7 +82,7 @@ Evaluated lazily on the first operation (`call`, `stream`, signal `.on.*`, `life
 ```ts
 interface RouterState {
   services: Map<string, RegisteredService>;       // duplicate service name throws immediately at .register()
-  connections: Map<string, ConnectionRecord>;     // connId -> writer, transport, docId, endpoint, principal, activeOps
+  connections: Map<string, ConnectionRecord>;     // connId -> writer, transport, docId, endpoint, principal, children, activeOps
   viewBindings: Map<string, ViewBinding>;         // WS `(origin, tenantId, userId, docId)` -> stable viewId (5 min idle TTL)
   topicIndex: TopicRegistry;                      // canonical wire TopicKey -> active subs + in-flight pending set
   viewTracker?: ShellViewTracker;                 // installed by mountIpc(router, ...) for Target.window
@@ -67,26 +93,28 @@ interface RouterState {
   - **`DeepLinkQueue`:** Buffers up to `64` unacked deep links per `(tenantId, userId, viewId)` with single in-flight delivery and max `3` consecutive throw retries.
 
 ### Unified Dispatch Pipeline (Calls, Streams, Subscriptions)
-- `createRouter` wraps plain `{ userId, tenantId, roles }` objects returned by `authenticate` with `.require()` and passes `SessionInfo = { auth, endpoint }` into `canAccess(member, session)`.
-1. **Service lookup & version match:** `services.get(s)` + `v === svc.version` → else `NOT_FOUND` / `VERSION_MISMATCH`.
-2. **Middleware chain (`serviceMiddleware`):** runs across **calls, streams, and subscriptions** (`meta = { service, member, kind }`). Enforces `UNAUTHENTICATED` before capabilities or handlers. *(For `sub_open`, `PendingSub` is admitted synchronously on reader admission BEFORE awaiting middleware so `sub_close`/disconnect/revocation during middleware is race-free!)*
-3. **Capability check:** omitted optional handler (`undefined`) or `svc.canAccess?.(member, sessionInfo) === false` → `CAPABILITY_UNAVAILABLE`.
-4. **Input / topic validation:** strict recursive Zod parse (with `t.*` linear-time trim/scalar/well-formed/`int64` checks) → `INVALID_INPUT`.
-5. **Handler execution:**
+- `createRouter` wraps plain `{ userId, tenantId, roles }` objects returned by `authenticate` with `.require()` and passes `SessionInfo = { auth, endpoint }` (child endpoint when `cid` is set) into `canAccess(member, session)`.
+1. **Child allowlist & quota check** (if `cid` set): verify `(service, kind, member)` in `child.allowlist` → else `FORBIDDEN`; enforce per-child admission caps (`32` calls / `4` streams / `64` subs) → else `RATE_LIMITED`. Protocol violations on a child-owned op detach **only that `cid`** (sending S→C `detachChild`).
+2. **Service lookup & version match:** `services.get(s)` + `v === svc.version` → else `NOT_FOUND` / `VERSION_MISMATCH`.
+3. **Middleware chain (`serviceMiddleware`):** runs across **calls, streams, and subscriptions** (`meta = { service, member, kind }`). Enforces `UNAUTHENTICATED` before capabilities or handlers. *(For `sub_open`, `PendingSub` is admitted synchronously on reader admission BEFORE awaiting middleware so `sub_close`/`detachChild`/disconnect/revocation during middleware is race-free!)*
+4. **Capability check:** omitted optional handler (`undefined`) or `svc.canAccess?.(member, sessionInfo) === false` → `CAPABILITY_UNAVAILABLE`.
+5. **Input / topic validation:** strict recursive Zod parse (with `t.*` linear-time trim/scalar/well-formed/`int64` checks) → `INVALID_INPUT`.
+6. **Handler execution:**
    - Uncaught non-`RpcError` errors route through `onInternalError(err, meta, ctx)` (default strips internal details, logs with UUID ref, returns `INTERNAL`).
    - `c2s` streams follow the unified `Opening -> Streaming -> Committing` state machine (`stream_credit(4)` post-validation, `maxBytes` + chunk credit on separate-terminal `IncomingStream`, `eofObserved` verified before `Ok` reply).
    - `s2c` streams run one independent async pump per stream honoring `remainingTxChunks`, `maxBytes`, and `DATA_HIGH_WATER` drain, passing stream errors through `onInternalError`.
+   - On `detachChild`, server cancels all pending/active calls, streams, `PendingSub`s, and `ActiveSub`s tagged with `cid`.
 
 ### Unified Subscription Lifecycle & Retirement (`TopicRegistry`)
 ```ts
 class TopicRegistry {
   // topicKey = canonical sorted-key JSON of [service, signal, validatedWireTopic] (-0 -> 0; int64 as decimal string)
   // active key = `${tenantId}\0${topicKey}`
-  private active = new Map<string, Set<ActiveSub>>();
-  private pending = new Set<PendingSub>(); // admitted synchronously before middleware; counted in 256 cap
+  private active = new Map<string, Set<ActiveSub>>();  // tagged with `cid?`
+  private pending = new Set<PendingSub>();             // admitted synchronously before middleware; counted in 256 / 64 caps; tagged with `cid?`
 
-  // Synchronous on reader admission (checks active + pending < 256; nullable for anonymous pre-middleware):
-  admitPending(conn: ConnectionRecord, subId: number, tenantId: string | null, userId: string | null): PendingSub;
+  // Synchronous on reader admission (checks active + pending caps; nullable for anonymous pre-middleware):
+  admitPending(conn: ConnectionRecord, subId: number, cid: string | undefined, tenantId: string | null, userId: string | null): PendingSub;
   attachTopicKey(entry: PendingSub, topicKey: string): void; // binds validated wire topicKey before onSubscribe
 
   // Synchronous commit (called on ANY pipeline failure — middleware/capability/validation/onSubscribe — or success; 5-branch order identical to Rust):
@@ -97,8 +125,8 @@ class TopicRegistry {
   // 5. Ok(true) -> tryEnqueue sub_ack(ok=true) BEFORE inserting ActiveSub (overflow -> mark closing, do not insert)
   commitPending(entry: PendingSub, outcome: { ok: true } | { ok: false; err?: RpcError }): void;
 
-  // Handles client sub_close or connection disconnect at any point (during middleware OR onSubscribe OR active):
-  retire(connId: string, subId?: number): void;
+  // Handles client sub_close, detachChild, or connection disconnect at any point (during middleware OR onSubscribe OR active):
+  retire(connId: string, filter?: { subId?: number; cid?: string }): void;
 
   // Marks matching pending entries `revoked = true` (including matching (tenantId, userId) pending entries whose
   // topicKey is still null during middleware — fail-closed!), drains matching ActiveSubs, and enqueues
@@ -110,7 +138,7 @@ class TopicRegistry {
 
 ### Target Resolution (`Target.*`)
 - `Target` constructors leave `tenantId` **unset (`undefined`)** unless explicitly passed `{ tenantId }`: inside handlers (`ctx.emitTo`), unset `tenantId` resolves to `ctx.auth.tenantId`; on out-of-handler `router.callClient`/`callClients`, unset `tenantId` defaults to `'local'`.
-- `Target.caller()`, `Target.view(userId, viewId, opts?)`, `Target.user(userId, opts?)`, `Target.activePrimary(userId, opts?)`, and `Target.window(userId, windowId, opts?)` (queries `viewTracker` for **every** top-level view in `windowId`; loading/disconnected/crashed views immediately yield `{ ok: false, endpoint, error: RpcError('DISCONNECTED') }`).
+- `Target.caller()`, `Target.view(userId, viewId, opts?)`, `Target.user(userId, opts?)`, `Target.activePrimary(userId, opts?)`, and `Target.window(userId, windowId, opts?)` (queries `viewTracker` for **every** top-level view in `windowId`, excluding child iframes `cid != null`; loading/disconnected/crashed views immediately yield `{ ok: false, endpoint, error: RpcError('DISCONNECTED') }`).
 
 ---
 

@@ -2,7 +2,7 @@
 
 YAGNI, buildable implementation blueprint for the target authoring surface in [`../authoring-guides/`](../authoring-guides/README.md).
 
-**Delivery order:** **Bun / TypeScript ships first as the primary v0.1 implementation** (M0 → M3), followed by the **complete Rust implementation** (M4 → M5) and **Rust-backed Mobile Shells** (M6), sharing the exact same wire protocol, portable schema rules, and golden test vectors. Both languages are first-class in the architecture — neither is coupled to an existing app shell.
+**Delivery order:** **Bun / TypeScript ships first as the primary v0.1 implementation** (M0 → M4), followed by the **complete Rust implementation** (M5 → M6) and **Rust-backed Mobile Shells** (M7), sharing the exact same wire protocol, portable schema rules, and golden test vectors. Both languages are first-class in the architecture — neither is coupled to an existing app shell.
 
 ---
 
@@ -12,9 +12,9 @@ YAGNI, buildable implementation blueprint for the target authoring surface in [`
 | :--- | :--- |
 | **[wire-and-transport.md](./wire-and-transport.md)** | `Transport` SPI with drain backpressure (`send(string \| Uint8Array): boolean`), plain JSON control/RPC/signal messages + single raw binary `0x01` `STREAM_CHUNK` frame, per-op `ctrl` schema, single-FIFO split-threshold outbound queue, unified stream termination & credit state machine, `docId` scoping, session revocation & `reauthenticate()`, native connection replacement (`docGen`/`connGen`/`$openAck`), concrete zero-TCP native webview transports (WebView2, WKWebView, Android), and `MediaRouter` |
 | **[contracts-and-codegen.md](./contracts-and-codegen.md)** | Normalized portable schema & service IR (`json`, `enum`, `literal`), canonical `hostService` contract, TS `defineService` + allowlist Zod 4 walker + `t.*` helpers (linear-time Unicode `White_Space` trim, `bigint` `t.int64()`), Rust primitive table & proc macros (`#[ipc::dto]`, `#[ipc::service]`, `#[ipc::signal]`, `#[ipc::client_call]`, `#[ipc::error_enum]`), and deterministic `export-ts` |
-| **[runtime-ts-bun.md](./runtime-ts-bun.md)** | Bun/TS implementation: `createIpc`, `ipc.use`, lazy connect, reserved bridges, React hooks & `useSyncedResource`, TS `Router`, `TopicRegistry`, `host` (`DialogResultStore`, `DeepLinkQueue`), Bun/Node WS server + `startDevMediaServer`, TS shell host SPI (`mountIpc`), `MemoryPair` + `createMockRouter` |
-| **[runtime-rust.md](./runtime-rust.md)** | Rust implementation (`desktop-common-ipc`, `desktop-common-ipc-ws`, `desktop-common-ipc-webview`): non-generic `Router`, cross-crate `BoxedService::__new` erasure, `ReaderStream`-based `RpcStream::from_reader`, separate-terminal `IncomingStream`, lock-serialized emit/revoke `TopicRegistry`, Axum 0.8 `MethodRouter<S>`, native shell mount (direct WebView2/WKWebView/Android bindings), `MemoryPair` watermark |
-| **[conformance-and-milestones.md](./conformance-and-milestones.md)** | Golden JSON/`0x01`/Unicode test vectors, security & failure-mode test matrix, Bun-first roadmap (M0 → M3), Rust desktop/server roadmap (M4 → M5), and Rust mobile shells (M6) |
+| **[runtime-ts-bun.md](./runtime-ts-bun.md)** | Bun/TS implementation: `createIpc`, `ipc.use`, lazy connect, reserved bridges, React hooks & `useSyncedResource`, sandboxed iframe `MessagePort` attenuation (`ipc.attachIframe` / `port_ctrl`), TS `Router`, `TopicRegistry`, `host` (`DialogResultStore`, `DeepLinkQueue`), Bun/Node WS server + `startDevMediaServer`, TS shell host SPI (`mountIpc`), `MemoryPair` + `createMockRouter` |
+| **[runtime-rust.md](./runtime-rust.md)** | Rust implementation (`desktop-common-ipc`, `desktop-common-ipc-ws`, `desktop-common-ipc-webview`): non-generic `Router` (with iframe child attenuation), cross-crate `BoxedService::__new` erasure, `ReaderStream`-based `RpcStream::from_reader`, separate-terminal `IncomingStream`, lock-serialized emit/revoke `TopicRegistry`, Axum 0.8 `MethodRouter<S>`, native shell mount (direct WebView2/WKWebView/Android bindings), `MemoryPair` watermark |
+| **[conformance-and-milestones.md](./conformance-and-milestones.md)** | Golden JSON/`0x01`/Unicode test vectors, security & failure-mode test matrix, Bun-first roadmap (M0 → M4), Rust desktop/server roadmap (M5 → M6), and Rust mobile shells (M7) |
 
 ---
 
@@ -43,8 +43,8 @@ ts/
     ipc/                            # @mrowr/desktop-common-ipc (zero Bun-only APIs)
       src/
         wire/                       # JSON message types, 0x01 STREAM_CHUNK pack/unpack, canonical TopicKey
-        contract/                   # defineService, allowlist Zod 4 walker, t.*, hostService
-        transport/                  # Transport SPI, browser WS client, native factory lookup
+        contract/                   # defineService, allowlist Zod 4 walker, t.*, hostService, allowService
+        transport/                  # Transport SPI, browser WS client, native factory lookup, iframe MessagePort
         client/                     # createIpc, ipc.use Proxy, call/stream/signal/reverse-call mux, reserved bridges
         router/                     # createRouter, createService, middleware, TopicRegistry, Target.*, Principal
         host/                       # DialogResultStore, DeepLinkQueue, ShellViewTracker, MediaOrigin, MediaRouter types
@@ -68,16 +68,15 @@ rust/
     desktop-common-ipc/             # Core contract types, ir, wire, cli::Exporter, Router, RpcStream, IncomingStream, TopicRegistry, host, testing
     desktop-common-ipc-ws/          # Axum 0.8 ws_route(...).allowed_origins(...) -> MethodRouter<S> + dev::spawn_dev_media_server
     desktop-common-ipc-webview/     # Native webview mount, MediaRouter & direct OS WebView2/WKWebView/Android binary adapters (zero TCP, zero Axum)
-conformance/                        # Cross-language test harness (TS↔Bun, TS↔Rust, Rust↔Rust)
+conformance/                        # Cross-language test harness (TS↔Bun, TS↔Rust, Rust↔Rust, Iframe)
 tests/
-  shell-harness-*/                  # Minimal in-repo desktop/mobile test shell harnesses executing M3, M5 & M6 zero-TCP exit gates
+  shell-harness-*/                  # Minimal in-repo desktop/mobile test shell harnesses executing M3, M6 & M7 zero-TCP exit gates
 ```
 
 ---
 
 ## YAGNI — Explicitly Deferred Past v0.1
 
-- **Cross-origin sandboxed plugin iframe attenuation (`MessagePort` firewall, `cid` multiplexing):** Deferred to v0.2+ so v0.1 ships one clean single-connection protocol, one error disposition (close connection on protocol violation), and zero browser `MessagePort` navigation-revocation machinery.
 - **DTO-embedded binary attachments (`0x02` `JSON_WITH_BIN`):** Binary data in v0.1 flows over streams (`chunk: t.bytes()`, `RpcStream<Bytes>`, `IncomingStream<Bytes>`). `t.bytes()` is allowed strictly on `stream.chunk`.
 - **Configurable frame/window/cap tuning & tiny-chunk coalescing:** Fixed, tested v0.1 constants (`MAX_FRAME_BYTES = 1 MiB`, `CHUNK_SIZE = 64 KiB`, `STREAM_WINDOW = 4`, `DATA_HIGH_WATER = 2 MiB`, `CTRL_HARD_LIMIT = 4 MiB`) eliminate negotiation and edge-case complexity until real benchmarks demand tuning.
 - **Multi-replica pub/sub `Broker`:** Single-replica in-memory routing ships in v0.1; pluggable cross-replica brokers land in v0.2 once needed.

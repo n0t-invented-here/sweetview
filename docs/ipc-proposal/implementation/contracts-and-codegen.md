@@ -115,7 +115,7 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 
 ## 3. Rust Proc Macros (`desktop-common-ipc-macros`, MSRV 1.82)
 
-*(Delivered in M4 — zero dependency from the Bun/TS packages.)*
+*(Delivered in M5 — zero dependency from the Bun/TS packages.)*
 
 All macros stay strictly local and visible to `rust-analyzer`, expanding against `desktop_common_ipc::__private` re-exports (`serde`, `serde_json`, `bytes`, `futures`) so contract crates compile cleanly with `desktop-common-ipc = "0.1"`, `serde`, and `bytes`. Crate-internal `HostService` uses `extern crate self as desktop_common_ipc;`.
 

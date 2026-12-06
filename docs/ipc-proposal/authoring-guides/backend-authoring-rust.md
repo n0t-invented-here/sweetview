@@ -271,7 +271,7 @@ use futures::StreamExt;
 impl FilesService for FilesImpl {
     fn is_capability_enabled(&self, op: FilesOp, session: &SessionInfo) -> bool {
         match op {
-            FilesOp::PickFile => self.picker.is_some() && session.endpoint.view_kind != ViewKind::Dialog,
+            FilesOp::PickFile => self.picker.is_some() && session.endpoint.frame_id == "main",
             _ => true, // auth stays in ServiceMiddleware
         }
     }
@@ -332,7 +332,7 @@ impl FilesService for FilesImpl {
 
 ## 4. Reverse Calls & Non-Generic Composable `Router`
 
-Because `Router` is non-generic, reverse-call helpers like `can_close_window`, `on_menu_save`, and `on_back_requested` work with **any** app or reusable crate. `Target::window` returns an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors), and `ErrorCode::NoHandler` applies only to a reachable view with no close guard:
+Because `Router` is non-generic, reverse-call helpers like `can_close_window`, `on_menu_save`, and `on_back_requested` work with **any** app or reusable crate. `Target::window` returns an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `ErrorCode::NoHandler` applies only to a reachable view with no close guard:
 
 ```rust
 use std::time::Duration;
@@ -517,7 +517,7 @@ fn main() -> anyhow::Result<()> {
     let expected_origin = shell.app_origin().to_owned();
 
     let ipc_router = app_core::router_builder(
-        // Verifies top-level shell app_origin()
+        // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
         Authenticator::from_fn(move |auth_ctx| {
             let expected = expected_origin.clone();
             async move { Ok((auth_ctx.origin() == expected).then(|| Principal::local("local"))) }

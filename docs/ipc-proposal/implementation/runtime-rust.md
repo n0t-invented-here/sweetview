@@ -49,6 +49,7 @@ impl BoxedService {
 
 - Generated `<Service>Contract::serve<T: TodosService>(svc: T) -> BoxedService` implements `__private::ErasedService` on a local wrapper struct `struct Adapter<T>(Arc<T>)` (boxing RPITIT futures cleanly inside the adapter) and calls `desktop_common_ipc::BoxedService::__new(...)`.
 - `Router` is a cheap `Clone` over `Arc<RouterInner>` (non-generic, zero `AppContract`). Duplicate service names fail immediately at `RouterBuilder::build()`.
+- Supports full server-side **iframe child attenuation** (`attachChild` / `childAttached` / `detachChild`, per-child quotas, child-endpoint capability evaluation, `cid`-scoped teardown, and child-isolated protocol errors) identically to TS `Router`.
 - Handler panics inside spawned tasks are caught (`AssertUnwindSafe` / `JoinError::is_panic`) and converted via `on_internal_error` into sanitized `RpcError::internal(...)`.
 
 ### `AuthContext`, `Principal`, `SessionInfo`, `Ctx` & `ServiceMiddleware`
@@ -83,7 +84,7 @@ pub trait ServiceMiddleware: Send + Sync + 'static {
     async fn handle(&self, meta: &OperationMeta, ctx: &Ctx, next: Next<'_>) -> RpcResult<Response>;
 }
 ```
-- Dispatch order matches TS 1:1: service/version → `ServiceMiddleware` (calls, streams, subscriptions; `PendingSub` admitted synchronously on reader admission before middleware!) → `is_capability_enabled(op, &session_info)` → strict `serde_json` decode + `IpcValidate::validate_and_normalize` → handler.
+- Dispatch order matches TS 1:1: iframe allowlist & per-child quota → service/version → `ServiceMiddleware` (calls, streams, subscriptions; `PendingSub` admitted synchronously on reader admission before middleware!) → `is_capability_enabled(op, &session_info)` (using child endpoint when `cid` is set) → strict `serde_json` decode + `IpcValidate::validate_and_normalize` → handler.
 
 ---
 
@@ -147,7 +148,7 @@ struct IncomingState {
 Uses `std::sync::Mutex<TopicState>` (never held across `.await`). All `sub_ack`, `sub_event`, and `sub_close` enqueues execute non-blockingly at the tail of the connection's single FIFO outbound queue (using the `2 MiB` control/signal headroom up to `CTRL_HARD_LIMIT = 4 MiB`) **while holding the `TopicState` lock**; any connection exceeding `CTRL_HARD_LIMIT` is marked `closing = true` under the lock (preventing further admissions), collected into a local `Vec`, and closed (`raw_conn.close.cancel()`) *after* dropping the lock:
 
 1. **Admission (`sub_open` on reader, BEFORE awaiting `ServiceMiddleware` or `authorize_subscribe`):**
-   - Lock → check `(active + pending) < 256` → insert `PendingSub { conn_id, sub_id, tenant_id: Option<String>, user_id: Option<String>, topic_key: None, revoked: false, cancelled: false }` into `state.pending` → unlock.
+   - Lock → check `(active + pending)` against per-connection (`256`) and per-child (`64`) caps → insert `PendingSub { conn_id, sub_id, cid: Option<String>, tenant_id: Option<String>, user_id: Option<String>, topic_key: None, revoked: false, cancelled: false }` into `state.pending` → unlock.
    - Run `ServiceMiddleware`, capability check, and strict topic validation; on early failure pass `Err(rpc_err)` straight to Commit below; otherwise attach validated wire `topic_key` under lock, then await `authorize_subscribe(topic, ctx)`.
 2. **Commit (exact 5-branch order, identical to TS):**
    - Lock → remove `PendingSub` from `state.pending` (if already absent, return):
@@ -160,7 +161,7 @@ Uses `std::sync::Mutex<TopicState>` (never held across `.await`). All `sub_ack`,
 4. **Revocation (`revoke_subscriptions` vs `revoke_sessions`):**
    - `revoke_subscriptions(filter)`: lock → mark matching `pending.revoked = true` (including matching `(tenant_id, user_id)` pending entries whose `topic_key` is still `None` during middleware — fail-closed!), drain matching `ActiveSub`s, retire their `sub_id`s, and `try_enqueue` `sub_close(FORBIDDEN)` **while holding the lock** → unlock → close any newly overflowed connections. **Guarantee:** zero `sub_event` can ever be enqueued after `revoke_subscriptions` returns!
    - `revoke_sessions(filter, reason)`: lock → mark matching connections `closing = true`, mark & drain all their `PendingSub` and `ActiveSub` entries silently (no per-sub `sub_close` flood needed), enqueue the single `ctrl { op: 'sessionRevoked', reason }`, unlock → flush briefly (`<= 250 ms`) and close.
-5. **Retirement (`sub_close` or connection disconnect):** Lock → mark/remove matching `PendingSub`s and `ActiveSub`s and retire `sub_id`s → unlock.
+5. **Retirement (`sub_close`, `detachChild`, or connection disconnect):** Lock → mark/remove matching `PendingSub`s and `ActiveSub`s (by `(conn_id, sub_id)` or `cid`) and retire `sub_id`s → unlock.
 
 *(Host state — `desktop_common_ipc::host::{DialogResultStore, DeepLinkQueue}` — lives decoupled from core `Router`, matching TS semantics 1:1: `(tenant_id, user_id, opener_view_id)` scoping, rollback on open failure, 32-slot cap + 5 min TTL, atomic terminal transition for `closeView`/OS close/crash, `CONFLICT` on duplicate concurrent wait, and `{ closed_by, result }` return shape.)*
 

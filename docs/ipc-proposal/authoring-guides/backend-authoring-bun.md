@@ -217,7 +217,7 @@ export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
     // Capability policy only (advertised & enforced with CAPABILITY_UNAVAILABLE); auth stays in middleware
     canAccess(member, session) {
-      return member === 'pickFile' ? session.endpoint.viewKind !== 'dialog' : true;
+      return member === 'pickFile' ? session.endpoint.frameId === 'main' : true;
     },
 
     calls: {
@@ -268,7 +268,7 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors), and `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
 import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
@@ -408,7 +408,7 @@ import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 const shell = createDesktopShell({ appId: 'com.example.myapp', urlScheme: 'my-app' });
 
 const router = buildAppRouter({
-  // Verifies top-level shell appOrigin
+  // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
   authenticate: async (authCtx) =>
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),

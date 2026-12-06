@@ -1,6 +1,6 @@
 # Frontend Authoring Guide (`@mrowr/desktop-common-ipc`)
 
-Build your web UI once against `@mrowr/desktop-common-ipc`. The exact same components and feature packages run unchanged on `localhost`, hosted SaaS, embedded desktop/mobile shells (native in-process bindings — **zero TCP**), and in-memory unit tests — with **zero transport imports** and **no monolithic app contract**.
+Build your web UI once against `@mrowr/desktop-common-ipc`. The exact same components and feature packages run unchanged on `localhost`, hosted SaaS, embedded desktop/mobile shells (native in-process bindings — **zero TCP**), sandboxed iframes, and in-memory unit tests — with **zero transport imports** and **no monolithic app contract**.
 
 ---
 
@@ -354,7 +354,7 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 
 ---
 
-## 8. Windows, Dialogs & Hybrid Mode
+## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
 Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result for its authorized opener until `awaitViewClosed` reads it:
@@ -371,6 +371,49 @@ async function openQuickAdd(signal: AbortSignal) {
 
 // Inside /quick-add dialog:
 await host.closeView({ result: { createdListId: list.id } });
+```
+
+### Safe Iframe Embedding
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and omit `allow-same-origin` (opaque sandbox is `ipc.attachIframe`'s default). `ipc.attachIframe` binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any post-load navigation (assuming `pluginOrigin` does not open-redirect the requested `src`), and enforces the allowlist server-side:
+
+```tsx
+import { useEffect, useRef } from 'react';
+import { allowService } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+import { ipc } from '@/ipc';
+
+export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const resolved = new URL(src, window.location.href);
+  if (resolved.origin === window.location.origin || resolved.origin !== pluginOrigin) {
+    throw new Error('Plugin iframe must use an approved distinct origin.');
+  }
+
+  useEffect(() => {
+    if (!iframeRef.current) return;
+    return ipc.attachIframe(iframeRef.current, {
+      allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
+    });
+  }, [resolved.href]);
+
+  return <iframe key={resolved.href} ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
+}
+```
+
+Inside the plugin iframe, declare `mode: 'iframe'` so it waits for the parent `MessagePort` and binds only the services it needs:
+
+```ts
+import { createIpc } from '@mrowr/desktop-common-ipc';
+import { todosService } from '@my-app/todos-contract';
+
+export const pluginIpc = createIpc({
+  mode: 'iframe',
+  parentOrigins: [
+    ...(import.meta.env.VITE_HOST_ORIGIN ? [import.meta.env.VITE_HOST_ORIGIN] : []),
+    'https://app.example.com',
+  ],
+});
+export const todos = pluginIpc.use(todosService);
 ```
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
@@ -455,4 +498,5 @@ test('creates a list and receives signal', async () => {
 - **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
+- **DO NOT** combine `sandbox="allow-scripts allow-same-origin"` with same-origin plugins.
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.
