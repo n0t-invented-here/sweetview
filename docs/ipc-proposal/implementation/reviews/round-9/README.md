@@ -1,0 +1,55 @@
+# Implementation Review Round 9 (`6dbd02c`) — Synthesis
+
+Three fresh, unbiased, read-only YAGNI & Buildability reviews ran on `docs/ipc-proposal/implementation/*.md` (`6dbd02c`):
+
+| Reviewer | Model & Effort | Verdict | Full Review |
+| :--- | :--- | :--- | :--- |
+| **Gemini 4 Neon** | `gemini-4-neon` (`thought_level: high`) | Do not sign off (2 blockers) | [gemini-4-neon.md](./gemini-4-neon.md) |
+| **Claude Fable 5.2** | `claude-fable-5-2` (`effort: high`) | Do not sign off (1 blocker) | [claude-fable-5-2.md](./claude-fable-5-2.md) |
+| **GPT-6.2 Sol** | `gpt-6.2-sol` (`reasoningEffort: high`) | Do not sign off (7 blockers) | [gpt-6.2-sol.md](./gpt-6.2-sol.md) |
+
+---
+
+## Converging Root-Cause Fixes for Round 10
+
+1. **Iframe `load` initial-document boundary, stale `resumed` epoch, parent initial-connect failure, token allowlist & attenuation boundary (3/3 — Fable B1 + MG5 + Nit, Neon B1 + B2 + Nit 1, Sol B4 + MG5):**
+   - `iframe-hello` carries `loaded: document.readyState === 'complete'`:
+     - If `loaded === true` at `port1` adoption: initial `load` already fired → detach unconditionally (sending `port_ctrl { op: 'detached' }`!) on the **first** observed `el` `'load'` event.
+     - If `loaded === false` at `port1` adoption: on the **first** observed `el` `'load'` event, mark `initialLoadSeen = true` and send a short `port_ctrl { op: 'ping', seq }` probe (`500 ms` timeout) — a still-live initial document replies `{ op: 'pong', seq }` immediately, whereas a document that lied and navigated away has had its `port2` destroyed and detaches (`detached` + `detachChild`). On any **second** observed `el` `'load'` event, detach unconditionally (sending `detached` + `detachChild` and re-arming for the newly loaded document if mounted).
+   - `resumed` epoch handling: validate safe integer `>= 1`; while `awaitingResumeEpoch != null`, **`epoch < awaitingResumeEpoch` is silently ignored** (stale in-flight `resumed` from a rapid double-disconnect!), `epoch === awaitingResumeEpoch` resumes forwarding, and ONLY `epoch > portEpoch` or `resumed` while `awaitingResumeEpoch == null` detaches `cid`.
+   - When parent fails initial connect / exhausts retries (`'closed'` / `'version_mismatch'`), terminally settle pending child handshakes (`detached`).
+   - Replace sandbox denylist with a **strict token allowlist** (`allow-scripts` required; only optional app-opted tokens `allow-forms`, `allow-downloads`, `allow-popups` allowed — rejecting `allow-same-origin`, `allow-top-navigation`, `allow-top-navigation-by-user-activation`, `allow-popups-to-escape-sandbox`, etc.).
+   - Queue child iframe local calls at `32` (not `128`), validate concrete `parentOrigins`, separate locally handled `hello` from forwarded opcode allowlist, evaluate server capabilities against child endpoint & intersect with `allow`, and exclude child iframes from reverse-call targets (dropping `cid?` on S→C reverse `call`).
+
+2. **Server child Tier-2 budget math & parent Tier-2 guarantee (Sol B1 + MG3):**
+   - Raise `CTRL_HARD_LIMIT` to **`5 MiB`** (or equivalently guarantee `2 MiB` Tier-1 + `1.5 MiB` aggregate child Tier-2 + **`1.5 MiB` strictly reserved parent Tier-2** = `5 MiB` total FIFO cap — guaranteeing a legal max-size `1 MiB + 256` parent frame + mandatory `detachChild` / `stream_credit` / `sub_ack` control frames ALWAYS fit even when Tier-1 is at `2 MiB` AND children are at their `1.5 MiB` aggregate cap!).
+   - Define exact lock-safe deferred cleanup when `emit` discovers child overflow under `TopicState -> outbound`: mark `cid.detaching = true` (atomic / under `outbound` lock so zero further child frames enqueue), enqueue `detachChild { cid }` onto the strictly reserved parent Tier-2 budget, unlock, then acquire `TopicState -> active_ops` to cancel/retire all `cid` ops cleanly (zero lock-order inversion!).
+
+3. **Unified `closing` admission fence & full operation cancellation on `revokeSessions`, plus principal-matched revocation log (Sol B2, Fable MG4 + YAGNI 5):**
+   - Replace blind global `revokeSeq` counter retry with a tiny bounded ring of **`(seq, SessionFilter)`** records (e.g., last 256 revocations; overflow falls back to conservative match): after `await authenticate(authCtx)` returns `principal`, check under `RouterState -> outbound` **both** `!conn.is_closing() && !handshake_expired` AND whether any revocation entry with `entry.seq > seqBefore` matches `principal`! If matched (or closing/expired), close transport cleanly WITHOUT sending `welcome` (zero retry loop, zero unrelated-user disruption under concurrent logouts!).
+   - Define ONE uniform `conn.is_closing()` admission fence checked at connection publication, operation/middleware start, and `c2s` chunk/`Opening -> Streaming` transitions; `revokeSessions` marks matching connections `closing = true`, drains ALL `active_ops` (calls, streams, `PendingSub`s, `ActiveSub`s, AND all attached child iframes!), collects ALL their abort controllers / `CancellationToken`s, enqueues `sessionRevoked` best-effort, unlocks, and cancels EVERY collected token (keeping storage-level commit fencing for already-`Committing` uploads).
+
+4. **Android departing-proxy `navEpoch` fence (Sol B3, Neon MG2):**
+   - On `onPageStarted` (real main-frame navigation, not `pushState`), bump `currentNavEpoch` AND mark the currently active `replyProxy` as **`departing`** (freezing its `docNavEpoch`).
+   - Stamp `docNavEpoch = currentNavEpoch` **strictly when a brand-new unseen `docNonce` arrives on a NEW `JavaScriptReplyProxy` instance** (distinct by JNI `IsSameObject`!); reject any `$open` on a `departing` proxy (never promoting `docNavEpoch`!). On `onPageCommitVisible` / `onPageFinished`, tear down any connection with `docNavEpoch < currentNavEpoch`.
+   - Move minimal `native/android-shim` probe AAR into **M7a** (extended with full `backRequested`/media/lifecycle wiring in M7b).
+
+5. **Bounded native media streaming for full `200 OK` GETs, pinned TS root identity, regular-file check & HTTP precedence (3/3 — Sol B5 + B6 + MG11, Neon MG3, Fable MG8):**
+   - In `native/webview-bridge`, BOTH `206` AND unranged `200 OK` large files stream in bounded chunks (`<= 256 KiB`–`1 MiB` pulls across the C ABI into `WKURLSchemeTask::didReceiveData` / WebView2 `IStream`, OR `native/webview-bridge` streams directly from verified `{ path/fd, offset, len, headers }` returned by TS `MediaRouter` — zero multi-MB full-file buffering, with explicit cancellation on `stopURLSchemeTask`/WebView2 drop, exercised on a `> 4 MiB` unranged `200 OK` in M3a!). Unify `<= 4 MiB` `206` clamping consistently across native webviews.
+   - TS `MediaRouter`: pin **`canonicalRoot = await fs.realpath(dir)`** (and `stat` `dev`/`ino`) ONCE at `registerRoot()` (re-checking root identity on open if changed), enforce `stat.isFile()` regular-file checks on both TS and Rust roots & picked-file grants, specify RFC 9110 precedence (valid Range on 0-byte → `416`; malformed/multi-range → `200`; `Allow: GET, HEAD` on `405`; ignore `If-Range` / serve `200` on mismatch), and use `Cache-Control: no-store` on picked-file grants so eviction takes immediate effect on fresh requests!
+
+6. **Concrete interfaces, Rust `ErasedService` / `IpcValidate` / `IpcClientCallDef` parity, deep-link nack, `s2c` `iterator.return?.()`, and YAGNI trims (3/3 — Fable MG1–MG3, MG6–MG7, MG9–MG10, YAGNI 3–4, 6; Neon MG1, MG4, YAGNI 1–2; Sol B7, MG1–MG2, MG4, MG6–MG10, YAGNI 1–2):**
+   - **YAGNI simplifications that make the design leaner AND cleaner:**
+     - **Delete browser 60 s `bufferedAmount` stall close** (75 s heartbeat watchdog already covers dead sockets — Fable YAGNI 6!).
+     - **Delete Rust's duplicate `to_service_desc()` IR normalizer** — M5 runs M0's single `deriveServiceDesc()` on BOTH generated `export-ts` `.ts` and hand-authored `.ts` in Bun (Fable YAGNI 4!).
+     - **Reuse the cycle-checked `ServiceSpec` schema graph** in Rust to validate `topic` contains no `json` instead of generating separate recursive `contains_json(visited)` impls (Sol YAGNI 2!).
+     - **Confine `-0.0 -> +0.0` canonicalization strictly to `TopicKey` & `f64` codec serialization** (`IpcValidate::validate(&self) -> RpcResult<()>` on immutable `&T` catches `NaN`/`Infinity` before `serde_json::to_value` without forcing payload clones on every `emit`! — Neon MG4 + Fable YAGNI 3!).
+     - **Share ONE desktop native window/delegate test harness in Rust** (exposing the tiny FFI hook for Bun M3b when at least one Bun OS passes M3a; skip the C ABI cdylib altogether on the both-Bun-OSes-fail branch! — Neon YAGNI 1 + Sol YAGNI 1!).
+     - **Drop vague global `detachedTasksInFlight` cap** — instead define clear **per-connection** detached-task accounting (server frees call/op wire slot on `cancel` for honest clients, while tracking a per-connection `detachedExecutions` cap of `32` top-level / `8` child returning `RATE_LIMITED` so one abusive client can NEVER starve other tenants! — Fable MG3 + Neon YAGNI 2!).
+   - **Concrete missing interfaces & correctness fixes:**
+     - Add `deepLinkAck { seq, ok?: boolean }` (default `true`; `ok: false` nacks on callback throw/reject, advancing/retrying with bounded backoff up to the 3-attempt poison limit so a failed link never permanently stalls a native view's queue! — Fable MG1).
+     - Call `Promise.resolve().then(() => iterator.return?.()).catch(() => {})` on server `s2c` cancel/disconnect/detach/`maxBytes` abort (preventing file-handle leaks in TS generators! — Fable MG2).
+     - Run lone-surrogate check on ALL outbound text frames (replies, emits, `t.json()` strings/keys) failing the single operation instead of killing the connection (Fable MG9).
+     - Define concrete TS & Rust interfaces for `ShellViewTracker`, TS `AuthContext`, TS `router.attachConnection(...)` + `router.mountShellHost(...)`, `HostServiceDeps` reserve-and-launch (`reserveViewId` / `launchView` / reply-before-close), `Target` constructors in Rust, `Tokio` runtime ownership for sync desktop `main`, and `reauthenticate()` preserving `explicitReauth` across transient retries + `authProvider()` timeout bound.
+     - Rust `ErasedService` input `Option<serde_json::Value>` (`None` for unit-input, `Some(v)` for object-input); `IpcClientCallDef::UNIT_INPUT: bool` + `Output: IpcValidate`; `EmptyTopic` trait impls, `IpcErrorEnum`/`RpcError::domain`, `on_internal_error` signature; replace contradictory `MemoryPair::with_auth_factory` with explicit `MemoryTransportFactory::new(&router, origin, cookies_fn)` providing `.connect()` returning fresh `TestClient` transports!
+     - Move `emit` pre-check from M0 to M1, move `native/android-shim` probe to M7a, add explicit positive M3b fallback exit gate, note M3a/M7a can execute early in parallel, fix regex `$` -> strict end-of-input `\z` / explicit newline check, validate non-zero binary header reserved bytes, validate received `all` reverse-call replies as non-empty, unify `useSyncedResource` defensive `WeakMap` + `refresh()` on closed sub, and list `react` as an optional `peerDependency`.
