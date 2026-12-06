@@ -138,7 +138,7 @@ All macros stay strictly local and visible to `rust-analyzer`, expanding against
 | `#[ipc::dto]` unit enum / `#[serde(tag = "...")]` enum | `{ kind: 'enum' }` / `{ kind: 'taggedUnion' }` | `camelCase` variant & field names |
 
 ### `#[ipc::dto]` & `#[ipc::newtype]`
-- Derives `Debug, Clone, serde::Serialize, serde::Deserialize`.
+- Derives `Debug, Clone, serde::Serialize, serde::Deserialize` (generic DTO structs/enums are rejected at macro time).
 - Injects `#[serde(rename_all = "camelCase", deny_unknown_fields)]` on structs, and **both** `#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]` on enums (merging cleanly with user `#[serde(tag = "kind")]`).
 - Strips `#[ipc(...)]` helper attributes after parsing so `rustc` sees valid standard Rust.
 - **Concrete-type default helpers:** Synthesizes inherent associated functions on the **concrete type name** — e.g. `#[serde(default = "SearchReq::__ipc_default_limit")]` for structs and `#[serde(default = "MyEnum::__ipc_default_variant_field")]` for enum variants (NEVER `Self::`, which resolves to Serde's generated visitor impl!).
