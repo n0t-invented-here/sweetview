@@ -31,7 +31,7 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 
 ## 2. Defining Independent Service Contracts
 
-Each service contract is self-contained with its own namespace and integer major version (`defineService(name, { version, ... })`), using the portable Zod 4 subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.string(...)`, `t.trimmedString(...)`). `defineService` makes request objects strict/closed, measures `t.string` / `t.trimmedString` lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
+Each service contract is self-contained with its own namespace and integer major version (`defineService(name, { version, ... })`), using the portable Zod 4 subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.string(...)`, `t.trimmedString(...)`, `t.json()`). `defineService` makes request objects strict/closed, measures `t.string` / `t.trimmedString` lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
 
 ```ts
 // packages/todos-contract/src/index.ts
@@ -217,7 +217,7 @@ export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
     // Capability policy only (advertised & enforced with CAPABILITY_UNAVAILABLE); auth stays in middleware
     canAccess(member, session) {
-      return member === 'pickFile' ? session.endpoint.frameId === 'main' : true;
+      return member === 'pickFile' ? session.endpoint.viewKind !== 'dialog' : true;
     },
 
     calls: {
@@ -268,7 +268,7 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors), and `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
 import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
@@ -335,14 +335,14 @@ import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
 
-// Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (signed Range URLs + nosniff)
+// Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle)
 const mediaServer = startDevMediaServer('./dev-workspace', { hostname: '127.0.0.1', port: 3001 });
 
 const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
   authDriver: createDevAuthDriver(),
   todoRepo: createSqliteTodoRepo('./dev.db'),
-  storage: createScopedLocalStorage('./dev-workspace', mediaServer.origin),
+  storage: createScopedLocalStorage('./dev-workspace', mediaServer),
   logger: console,
 });
 
@@ -356,7 +356,7 @@ Bun.serve({
 });
 ```
 
-*(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { wss, allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node`.)*
+*(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { httpServer, path: '/_ipc', allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node` so origin rejection returns HTTP `403` pre-upgrade.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
 ```ts
@@ -408,7 +408,7 @@ import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 const shell = createDesktopShell({ appId: 'com.example.myapp', urlScheme: 'my-app' });
 
 const router = buildAppRouter({
-  // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
+  // Verifies top-level shell appOrigin
   authenticate: async (authCtx) =>
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),

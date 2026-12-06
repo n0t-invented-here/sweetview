@@ -28,8 +28,8 @@ export type SchemaNode =
 export interface FieldDesc {
   name: string;         // camelCase wire key
   schema: SchemaNode;
-  optional: boolean;    // key may be absent (explicit null rejected unless schema.kind === 'nullable')
-  defaultValue?: string | number | boolean | null; // int64 defaults normalized to canonical decimal string!
+  optional: boolean;    // key may be absent (explicit null rejected unless schema.kind === 'nullable' | 'json')
+  defaultValue?: string | number | boolean | null; // int64 defaults normalized to canonical decimal string
 }
 
 export interface VariantDesc {
@@ -98,9 +98,9 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 2. Walks every schema node using an **on-stack `ancestors` Set** (add on enter, delete on exit — accepts shared DAG DTOs like `TodoItem` while rejecting cyclic recursion) and an **explicit allowlist** (throwing `ContractError` with exact field path on anything unknown):
    - **Allowed:** `t.*` tagged helpers, plain `z.string()` *(rejecting attached Zod checks `.min()`/`.max()`/`.regex()`/`.email()`; compiled decoder enforces `isWellFormedString`)*, `z.boolean()`, plain `z.number()` *(finite `f64`, rejecting `.int()`/`.min()`/`.max()`)*, `z.literal(string)`, `z.enum([...])`, `z.array(T)`, `z.object(...)`, `z.discriminatedUnion(tag, [...])`, `.nullable()`, `.brand<T>()`, and **strictly on object field schemas (`FieldDesc`)**: `.optional()` and `.default(primitiveLiteral)` (rejected inside `z.array(...)` or top-level inputs so `undefined` never turns into JSON `null`; default values are validated against the inner schema at contract definition!).
    - **Rejected immediately:** `.refine()`, `.superRefine()`, `.transform()`, `z.date()`, `z.map()`, `z.set()`, `z.union()`, `z.record()`, `z.any()`, `z.unknown()`, non-object call/topic inputs, and `t.bytes()` anywhere outside `stream.chunk`.
-3. **Strict requests vs stripping outputs (aligned with frozen guides):**
-   - **Requests, topics, and error inputs:** Recursively wraps every `z.object(...)` (including nested objects and discriminated-union variants) with `.strict()` so unknown wire fields fail with `INVALID_INPUT` (matching `authoring-guides/README.md:56` and `backend-authoring-bun.md:34`).
-   - **Outputs & signal payloads (TS):** Uses standard stripping `z.object(...)` on server encode so TS handlers returning rich repository rows (`backend-authoring-bun.md:154-157`) emit only declared schema fields without breaking; incoming client decode accepts additive server fields gracefully (keeping minor evolution non-breaking).
+3. **Strict requests vs stripping outputs:**
+   - **Requests, topics, and error inputs:** Recursively wraps every `z.object(...)` (including nested objects and discriminated-union variants) with `.strict()` so unknown wire fields fail with `INVALID_INPUT`.
+   - **Outputs & signal payloads (TS):** Uses standard stripping `z.object(...)` on server encode so TS handlers returning rich repository rows emit only declared schema fields without breaking; incoming client decode accepts additive server fields gracefully.
 4. **Compiled wire codec:** Pre-compiles a tiny schema-directed wire-to-domain and domain-to-wire codec per operation at `defineService` time (handling `bigint <-> decimal string` for `t.int64()`, well-formed UTF-8 string checks, and strict request decode cleanly).
 
 ### Exact TS Inference (`z.input` vs `z.output`)
@@ -115,7 +115,7 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 
 ## 3. Rust Proc Macros (`desktop-common-ipc-macros`, MSRV 1.82)
 
-*(Delivered in M5 — zero dependency from the Bun/TS packages.)*
+*(Delivered in M4 — zero dependency from the Bun/TS packages.)*
 
 All macros stay strictly local and visible to `rust-analyzer`, expanding against `desktop_common_ipc::__private` re-exports (`serde`, `serde_json`, `bytes`, `futures`) so contract crates compile cleanly with `desktop-common-ipc = "0.1"`, `serde`, and `bytes`. Crate-internal `HostService` uses `extern crate self as desktop_common_ipc;`.
 
@@ -142,7 +142,7 @@ All macros stay strictly local and visible to `rust-analyzer`, expanding against
 - Injects `#[serde(rename_all = "camelCase", deny_unknown_fields)]` on structs, and **both** `#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]` on enums (merging cleanly with user `#[serde(tag = "kind")]`).
 - Strips `#[ipc(...)]` helper attributes after parsing so `rustc` sees valid standard Rust.
 - **Concrete-type default helpers:** Synthesizes inherent associated functions on the **concrete type name** — e.g. `#[serde(default = "SearchReq::__ipc_default_limit")]` for structs and `#[serde(default = "MyEnum::__ipc_default_variant_field")]` for enum variants (NEVER `Self::`, which resolves to Serde's generated visitor impl!).
-- **Zero-specialization `strict_option`:** Rewrites `Option<T>` fields with `#[serde(default, skip_serializing_if = "Option::is_none", with = "desktop_common_ipc::__private::strict_option")]` (rejecting `Option<Option<T>>` at macro time). `strict_option::deserialize` simply delegates to **`T::deserialize(d).map(Some)`** — missing keys hit `#[serde(default)]` (`None`), explicit `null` on `Option<String>` fails in `String::deserialize` (`INVALID_INPUT`), and explicit `null` on `Option<Nullable<T>>` or `Option<serde_json::Value>` succeeds cleanly (`Some(Nullable::Null)` / `Some(Value::Null)`) in stable Rust with zero marker traits!
+- **Zero-specialization `strict_option`:** Rewrites `Option<T>` fields with `#[serde(default, skip_serializing_if = "Option::is_none", with = "desktop_common_ipc::__private::strict_option")]` (rejecting `Option<Option<T>>` at macro time). `strict_option::deserialize` delegates directly to **`T::deserialize(d).map(Some)`** — missing keys hit `#[serde(default)]` (`None`), explicit `null` on `Option<String>` fails in `String::deserialize` (`INVALID_INPUT`), and explicit `null` on `Option<Nullable<T>>` or `Option<serde_json::Value>` succeeds cleanly (`Some(Nullable::Null)` / `Some(Value::Null)`) in stable Rust with zero marker traits!
 - Generates `impl IpcValidate` recursing through `Option<T>`, `Nullable<T>`, `Vec<T>`, nested structs, and enum variants (`trim` via `char::is_whitespace()`, `chars().count()`, `min`/`max`/`range`, `__proto__` check on `Value`) plus `impl IpcType` for `export-ts`.
 
 ### `#[ipc::error_enum]`, `#[ipc::signal]`, `#[ipc::client_call]`
@@ -168,4 +168,4 @@ Expands in the same module to 5 visible items:
 `desktop_common_ipc::cli::Exporter::new().service::<TodosContract>().run()` supports two CLI modes: `--ts <path>` (write generated file) and `--check <path>` (exit non-zero on drift in CI):
 - Topologically sorts named DTOs (alphabetical tie-break, `\n` line endings).
 - Emits `export const <camelName>Service = defineService('<name>', { version: 1, ... })` (e.g., `export const todosService`) + `export type ... = z.infer<typeof ...>` matching hand-authored Bun contracts 1:1.
-- Verified in CI by compiling generated `.ts` directly against the frozen frontend examples and comparing normalized structural `ServiceDesc` IR against hand-authored TS contracts.
+- Verified in CI by compiling generated `.ts` directly against the frontend examples and comparing normalized structural `ServiceDesc` IR against hand-authored TS contracts.

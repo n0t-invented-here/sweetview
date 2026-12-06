@@ -15,7 +15,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 
 | Guide | Covers |
 | :--- | :--- |
-| **[Frontend Authoring Guide](./frontend-authoring.md)** | One-file `createIpc` bootstrap (zero transport imports), composable `ipc.use(service)` bindings, RPCs, binary streams, parameterized signals + `useSyncedResource`, host→client reverse calls, React hooks (`useCapability`/`useSession`/`useLifecycleState`/`useEndpoint`), auto-acked deep links (`my-app://...`), windows/dialogs/iframes, hybrid desktop+cloud mode, tests |
+| **[Frontend Authoring Guide](./frontend-authoring.md)** | One-file `createIpc` bootstrap (zero transport imports), composable `ipc.use(service)` bindings, RPCs, binary streams, parameterized signals + `useSyncedResource`, host→client reverse calls, React hooks (`useCapability`/`useSession`/`useLifecycleState`/`useEndpoint`), auto-acked deep links (`my-app://...`), windows/dialogs, hybrid desktop+cloud mode, tests |
 | **[Backend Authoring Guide — Bun / TypeScript](./backend-authoring-bun.md)** | Zero-codegen independent service contracts (Bun primary; Node compatible), pure domain services, composable `router.register(...)`, handle-based files & streams, `Ctx` & user-scoped `Target`, localhost → SaaS → desktop shell mounting, tests |
 | **[Backend Authoring Guide — Rust](./backend-authoring-rust.md)** | Explicit trait-first independent service contracts (`#[ipc::dto]`, `#[ipc::service]`, `#[ipc::signal]`, `#[ipc::client_call]`), non-generic `Router`, per-service TS contract export, `RpcStream::from_reader`, localhost → SaaS → desktop/mobile shell mounting, tests |
 
@@ -27,7 +27,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 2. **Zero Local TCP in Desktop / Mobile:** Embedded shells inject their native in-process binding strictly into the top-level main frame for `shell.appOrigin` before page JS executes. WebSockets are used **only** outside the desktop shell (standalone browsers in dev/SaaS, or explicit outbound remote cloud peers in hybrid apps) — and frontend code never installs or imports a transport package.
 3. **Composable Per-Service Contracts (No Monolithic `AppContract`):** Connections (`createIpc`) and backend routers (`createRouter` / `Router`) are completely decoupled from any single central app manifest. Feature packages, UI libraries, and plugins define, version, register (`router.register(...)`), and bind (`ipc.use(service)`) their own service contracts independently.
 4. **Zero Framework Sniffing:** App code never checks `window.__SHELL__` or `navigator.userAgent`. `createIpc()` binds automatically to any host-injected native transport (and falls back to `fallbackUrl` only when running standalone in a browser).
-5. **YAGNI Complexity Belongs in the Library, Not App Code:** Backpressure, cancellation, reconnect re-subscription, shell view-lifecycle/deep-link wiring, auto-acked deep links, iframe `MessagePort` handshakes, and snapshot-vs-signal buffering live inside `@mrowr/desktop-common-ipc` so app code stays tiny and readable.
+5. **YAGNI Complexity Belongs in the Library, Not App Code:** Backpressure, cancellation, reconnect re-subscription, shell view-lifecycle/deep-link wiring, auto-acked deep links, and snapshot-vs-signal buffering live inside `@mrowr/desktop-common-ipc` so app code stays tiny and readable.
 
 ---
 
@@ -39,7 +39,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 | **WebSocket Server Adapter** | `@mrowr/desktop-common-ipc-ws` | `desktop-common-ipc-ws` | **HTTP/WS app server only** (`apps/server`) |
 | **Native Webview Binding** | `@mrowr/desktop-common-ipc-webview` | `desktop-common-ipc-webview` | **Desktop/mobile shell only** (never imported by app code) |
 
-*(Multi-replica SaaS deployments can optionally attach a shared pub/sub broker via `createRouter({ broker })` / `Router::builder().broker(...)`.)*
+*(v0.1 ships single-replica in-memory routing; multi-replica pub/sub brokers and cross-origin plugin iframe attenuation are explicitly deferred past v0.1.)*
 
 ---
 
@@ -60,13 +60,12 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 
 ---
 
-## Windows, Dialogs & Iframes
+## Windows & Dialogs
 
-Every connected view receives an `EndpointId` (`viewId`, `docId`, `windowId`, `frameId`, `viewKind`: `'window' | 'tab' | 'dialog' | 'iframe'`, `origin`).
+Every connected view receives an `EndpointId` (`viewId`, `docId`, `windowId`, `viewKind`: `'window' | 'tab' | 'dialog'`, `origin`).
 
-- **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(every top-level view in the window, including loading/disconnected/crashed views, excluding iframes)*, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `ctx.revokeSubscriptions('listChanged', { listId }, { userId })` / `router.revokeSubscriptions(...)` drops matching live subscriptions and cancels in-flight subscribe grants on this replica before resolving (invoke immediately after committing an ACL revocation so no further private events deliver on the local replica, and broadcast to peers in multi-replica deployments).
+- **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(every top-level view in the window, including loading/disconnected/crashed views)*, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `ctx.revokeSubscriptions('listChanged', { listId }, { userId })` / `router.revokeSubscriptions(...)` drops matching live subscriptions and cancels in-flight subscribe grants before resolving (invoke immediately after committing an ACL revocation so no further private events deliver).
 - **Dialogs:** `host.awaitViewClosed({ viewId })` returns the dialog's terminal result retained by the host for its authorized opener, preventing lost-wakeup races if the dialog closes immediately after `openView`.
-- **Iframes:** Parent validates distinct origin during render, mounts `<iframe key={resolved.href} sandbox="allow-scripts" />`, and calls `ipc.attachIframe(el, { allow: [allowService(todosService, ...)] })` (opaque sandbox is the default; passing `allowSameOrigin: true` is an explicit opt-in downgrade). The child declares `createIpc({ mode: 'iframe', parentOrigins })` and binds only the services it uses via `pluginIpc.use(todosService)`. The library binds a one-time mount handshake to `event.source === el.contentWindow` for the initial loaded document, permanently revokes the grant on any post-load navigation (assuming `pluginOrigin` does not open-redirect the requested `src`), and enforces the allowlist server-side.
 
 ---
 

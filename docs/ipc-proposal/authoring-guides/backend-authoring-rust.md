@@ -23,7 +23,7 @@ web/
 ```
 
 ```toml
-# Contract crates (minimal — zero async runtime or I/O deps)
+# Contract crates (minimal core deps — zero tokio/full, Axum, WS, or GUI shell)
 [dependencies]
 desktop-common-ipc = "0.1"
 serde = { version = "1", features = ["derive"] }
@@ -71,7 +71,7 @@ Contracts stay 100% visible to `rust-analyzer` and AI agents:
   - `<Service>Client` (typed client handle for tests/calls, e.g. `TodosClient`)
   - `<Service>Op` (typed operation enum for capability checks, e.g. `FilesOp`)
   - `<Service>SubscribeTopic` (when `signals = [...]` is set)
-  - Optional reserved hooks `authorize_subscribe` and `is_capability_enabled` are server-side policy hooks, never exported as wire RPC methods.
+  - Reserved server hooks `authorize_subscribe` (required when `signals` is non-empty) and `is_capability_enabled` (required when `#[ipc::optional]` methods exist; optional otherwise) are server-side policy hooks, never exported as wire RPC methods.
 - Signals (`#[ipc::signal]`) and reverse calls (`#[ipc::client_call]`) are ordinary visible structs.
 
 ```rust
@@ -271,7 +271,7 @@ use futures::StreamExt;
 impl FilesService for FilesImpl {
     fn is_capability_enabled(&self, op: FilesOp, session: &SessionInfo) -> bool {
         match op {
-            FilesOp::PickFile => self.picker.is_some() && session.endpoint.frame_id == "main",
+            FilesOp::PickFile => self.picker.is_some() && session.endpoint.view_kind != ViewKind::Dialog,
             _ => true, // auth stays in ServiceMiddleware
         }
     }
@@ -332,7 +332,7 @@ impl FilesService for FilesImpl {
 
 ## 4. Reverse Calls & Non-Generic Composable `Router`
 
-Because `Router` is non-generic, reverse-call helpers like `can_close_window`, `on_menu_save`, and `on_back_requested` work with **any** app or reusable crate. `Target::window` returns an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `ErrorCode::NoHandler` applies only to a reachable view with no close guard:
+Because `Router` is non-generic, reverse-call helpers like `can_close_window`, `on_menu_save`, and `on_back_requested` work with **any** app or reusable crate. `Target::window` returns an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors), and `ErrorCode::NoHandler` applies only to a reachable view with no close guard:
 
 ```rust
 use std::time::Duration;
@@ -372,7 +372,7 @@ pub async fn on_back_requested(router: &Router, user_id: &str) -> RpcResult<bool
 }
 ```
 
-Return `RouterBuilder` so deployments add optional host services, plugins, or brokers only where needed (duplicate service names fail immediately at `build()`):
+Return `RouterBuilder` so deployments add optional host services or plugins only where needed (duplicate service names fail immediately at `build()`):
 
 ```rust
 // crates/app-core/src/lib.rs
@@ -517,7 +517,7 @@ fn main() -> anyhow::Result<()> {
     let expected_origin = shell.app_origin().to_owned();
 
     let ipc_router = app_core::router_builder(
-        // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
+        // Verifies top-level shell app_origin()
         Authenticator::from_fn(move |auth_ctx| {
             let expected = expected_origin.clone();
             async move { Ok((auth_ctx.origin() == expected).then(|| Principal::local("local"))) }
