@@ -490,6 +490,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`).
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER` from a reachable view means unguarded).
+- **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit, and avoid tight unbounded `emit` loops exceeding the `4 MiB` slow-consumer disconnect budget.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
 - **DO NOT** leak raw internal errors across the wire — sanitize in `onInternalError`.

@@ -374,7 +374,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` performs a one-time `MessagePort` transfer to the initial document (`event.source === el.contentWindow`), immediately removes its init listener so navigated documents never receive a port (pair with parent CSP `frame-src` if `pluginOrigin` could open-redirect before handshake), tears down server grants on `pagehide`/unmount/principal change, and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and immediately removes its init listener (grant is bound to that port; enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters), tears down server grants on `pagehide`/unmount/principal change, and enforces the allowlist server-side:
 
 ```tsx
 import { useEffect, useRef } from 'react';

@@ -638,6 +638,6 @@ async fn mid_stream_aborted_upload_aborts_staged_write() {
 - **DO** define independent service contracts (`#[ipc::service(name = "...", version = 1)]`) and compose them on a non-generic `Router` via `<Service>Contract::serve(...)` — never couple unrelated crates into a monolithic `AppContract`.
 - **DO** use `#[ipc::dto]` (handles `camelCase`, non-null `Option<T>`, strict decode, and validation) and run `export-ts --check` in CI.
 - **DO** keep contract crates and `app-core` free of Axum, WS, and desktop-shell crates.
-- **DO** use `RpcStream::from_reader(reader, ctx)` for downloads and explicit `writer.abort().await` on upload failure.
+- **DO** use `RpcStream::from_reader(reader, ctx)` for downloads (RPC frames cap at `1 MiB`; avoid tight unbounded `emit` bursts exceeding the `4 MiB` slow-consumer disconnect budget) and explicit `writer.abort().await` on upload failure.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowed_origins`, enforce atomic `(tenant_id, user_id)` ACLs, keep `is_capability_enabled` capability-only, and verify `auth_ctx.origin() == shell.app_origin()` on desktop.
 - **DO NOT** open a local TCP/WebSocket server inside `app-desktop`, block Tokio on GUI-thread modal waits, or return raw `anyhow::Error` strings across the wire.
