@@ -124,9 +124,8 @@ pub trait TodosService: Send + Sync + 'static {
 ```rust
 // crates/files-contract/src/lib.rs
 use bytes::Bytes;
-use desktop_common_ipc::prelude::*;
+use desktop_common_ipc::prelude::*; // exports `ResourceHandle` (shared with `host::HostService`)
 
-#[ipc::newtype] pub struct ResourceHandle(pub String);
 #[ipc::dto] pub struct PickFileReq { pub accept: Option<Vec<String>>, #[ipc(default = false)] pub multiple: bool }
 #[ipc::dto] pub struct PickFileRes { pub cancelled: bool, pub handles: Vec<ResourceHandle> }
 #[ipc::dto] pub struct CreateUploadHandleReq { #[ipc(min_chars = 1)] pub filename: String, pub content_type: Option<String> }
@@ -153,7 +152,7 @@ pub trait FilesService: Send + Sync + 'static {
     #[ipc::stream(direction = "server_to_client")]
     async fn read_stream(&self, req: ReadStreamReq, ctx: &Ctx) -> RpcResult<RpcStream<Bytes>>;
 
-    #[ipc::stream(direction = "client_to_server")]
+    #[ipc::stream(direction = "client_to_server", max_bytes = 104_857_600)]
     async fn write_stream(&self, req: WriteStreamReq, chunks: IncomingStream<Bytes>, ctx: &Ctx) -> RpcResult<WriteStreamRes>;
 }
 
@@ -491,9 +490,11 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    // For hybrid desktop+cloud apps, also include the packaged desktop origin alongside token auth
+    // For hybrid desktop+cloud apps, also include packaged desktop origins alongside token auth
     let mut origins = vec!["https://app.example.com".to_owned()];
-    if let Ok(desktop_origin) = std::env::var("DESKTOP_ORIGIN") { origins.push(desktop_origin); }
+    if let Ok(desktop_origins) = std::env::var("DESKTOP_ORIGINS") {
+        origins.extend(desktop_origins.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+    }
 
     let app = AxumRouter::new()
         .route("/_ipc", ws_route(ipc_router).allowed_origins(origins))

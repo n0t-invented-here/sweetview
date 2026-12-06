@@ -115,7 +115,7 @@ Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized,
 
 ```tsx
 import { useEffect, useState } from 'react';
-import type { ResourceHandle } from '@my-app/files-contract';
+import type { ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { files } from '@/features/files/ipc';
 
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
@@ -147,7 +147,7 @@ sub.unsubscribe();
 ```
 
 ### Snapshot + Live Feed (Zero Boilerplate with `useSyncedResource`)
-For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, post-`ready` revocation (`sub.closed`), and exposes `refresh()` for manual reload:
+For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, post-`ready` revocation (`sub.closed`), and returns `{ data, error, loading, refresh }`:
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
@@ -409,7 +409,7 @@ import { todosService } from '@my-app/todos-contract';
 export const pluginIpc = createIpc({
   mode: 'iframe',
   parentOrigins: [
-    ...(import.meta.env.VITE_HOST_ORIGIN ? [import.meta.env.VITE_HOST_ORIGIN] : []),
+    ...(import.meta.env.VITE_HOST_ORIGINS ? import.meta.env.VITE_HOST_ORIGINS.split(',') : []),
     'https://app.example.com',
   ],
 });

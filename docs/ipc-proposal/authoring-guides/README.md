@@ -48,7 +48,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 | Primitive | Direction | Authoring Surface | Use Cases |
 | :--- | :--- | :--- | :--- |
 | **Call** | Client → Server | `await todos.createList({ name }, { signal })` | CRUD, queries, auth, opening/awaiting views |
-| **Stream** | Server→Client, Client→Server | `for await (const bytes of files.readStream({ handle }))` / `await files.writeStream({ handle }, chunks)` | Binary file I/O (raw `Uint8Array` / `Bytes`, never base64), AI tokens, live logs |
+| **Stream** | Server→Client, Client→Server | `for await (const bytes of files.readStream({ handle }))` / `await files.writeStream({ handle }, chunks)` | Binary file I/O (raw `Uint8Array` / `Bytes`, never base64), live logs, chunked transfers |
 | **Signal** | Server → Client | `todos.on.listChanged({ listId }, cb)` | Parameterized, server-authorized live updates across windows/tabs/devices |
 | **Reverse Call** | Server / Host → Client | `host.handle.beforeClose(async () => ...)` | Close guards (*"unsaved changes?"*), menu Save, Android back button |
 

@@ -83,11 +83,10 @@ export const todosService = defineService('todos', {
 ### Handle-Based Files, Auth & Optional `hostService`
 ```ts
 // packages/files-contract/src/index.ts
-import { defineService, t } from '@mrowr/desktop-common-ipc';
+import { defineService, ResourceHandle, t } from '@mrowr/desktop-common-ipc';
 import { z } from 'zod';
 
-export const ResourceHandle = z.string().brand<'ResourceHandle'>();
-export type ResourceHandle = z.infer<typeof ResourceHandle>;
+export { ResourceHandle };
 
 export const filesService = defineService('files', {
   version: 1,
@@ -106,7 +105,7 @@ export const filesService = defineService('files', {
   },
   streams: {
     readStream:  { direction: 'server-to-client', input: z.object({ handle: ResourceHandle }), chunk: t.bytes() },
-    writeStream: { direction: 'client-to-server', input: z.object({ handle: ResourceHandle }), chunk: t.bytes(), output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }) },
+    writeStream: { direction: 'client-to-server', input: z.object({ handle: ResourceHandle }), chunk: t.bytes(), maxBytes: 100 * 1024 * 1024, output: z.object({ bytesWritten: t.int53({ min: 0 }), sha256: z.string() }) },
   },
 });
 ```
@@ -377,8 +376,8 @@ const router = buildAppRouter({
 });
 
 const wsHandler = createBunWsHandler(router, {
-  // For hybrid desktop+cloud apps, also allowlist the packaged desktop origin alongside token auth
-  allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGIN ? [process.env.DESKTOP_ORIGIN] : [])],
+  // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth
+  allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
 });
 
 // Out-of-band / cross-replica revocations (in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
