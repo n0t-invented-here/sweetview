@@ -357,7 +357,7 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 ## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
-Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result for its authorized opener until `awaitViewClosed` reads it:
+Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result idempotently for its authorized opener for its bounded retention TTL (so reconnects or retries after first read still succeed cleanly):
 
 ```ts
 import { hostService } from '@mrowr/desktop-common-ipc';
@@ -498,5 +498,5 @@ test('creates a list and receives signal', async () => {
 - **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
-- **DO NOT** combine `sandbox="allow-scripts allow-same-origin"` with same-origin plugins.
+- **DO NOT** pass `allow-same-origin` on plugin `<iframe>` sandboxes in v0.1 (`ipc.attachIframe` requires opaque `sandbox="allow-scripts"` only).
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.
