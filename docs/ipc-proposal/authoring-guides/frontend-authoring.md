@@ -379,29 +379,33 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and immediately removes its init listener (grant is bound to that port; enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters), tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` plus the current principal so URL changes and account switches perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
 
 ```tsx
 import { useEffect, useRef } from 'react';
 import { allowService } from '@mrowr/desktop-common-ipc';
+import { useSession } from '@mrowr/desktop-common-ipc/react';
 import { todosService } from '@my-app/todos-contract';
 import { ipc } from '@/ipc';
 
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const { current: principal } = useSession(ipc);
   const resolved = new URL(src, window.location.href);
   if (resolved.origin === window.location.origin || resolved.origin !== pluginOrigin) {
     throw new Error('Plugin iframe must use an approved distinct origin.');
   }
+  // Grants detach on account switch/revocation; keying on the principal remounts a fresh plugin document
+  const frameKey = `${resolved.href}|${principal?.tenantId ?? ''}|${principal?.userId ?? ''}`;
 
   useEffect(() => {
     if (!iframeRef.current) return;
     return ipc.attachIframe(iframeRef.current, {
       allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
     });
-  }, [resolved.href]);
+  }, [frameKey]);
 
-  return <iframe key={resolved.href} ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
+  return <iframe key={frameKey} ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
 }
 ```
 
@@ -420,6 +424,8 @@ export const pluginIpc = createIpc({
 });
 export const todos = pluginIpc.use(todosService);
 ```
+
+> Opaque-origin (sandboxed) iframes fetch `type="module"` scripts in CORS mode with `Origin: null`, so the plugin host must serve its scripts with `Access-Control-Allow-Origin: *`.
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
 A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the desktop `shell.appOrigin` alongside token auth:

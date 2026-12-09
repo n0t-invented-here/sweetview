@@ -64,7 +64,7 @@ Both `@mrowr/desktop-common-ipc` (merged `export const ResourceHandle = z.string
 
 | Member | Kind | Optional? | Input / Topic | Output / Payload |
 | :--- | :--- | :---: | :--- | :--- |
-| `openView` | `call` | Yes | `{ route: string, target: 'dialog' \| 'window' \| 'tab' }` | `{ viewId: string }` |
+| `openView` | `call` | Yes | `{ route: string, target: 'dialog' \| 'window' \| 'tab' }` *(`route` must be a same-origin path such as `/quick-add`; absolute and `//host` URLs → `INVALID_INPUT`)* | `{ viewId: string }` |
 | `closeView` | `call` | Yes | `{ result?: JsonValue }` | `unit` |
 | `awaitViewClosed` | `call` | Yes | `{ viewId: string }` | `{ closedBy: 'app' \| 'dismissed' \| 'crashed', result?: JsonValue }` *(dialogs only; `NOT_FOUND` for unknown, non-dialog, or foreign `viewId`)* |
 | `filesDropped` | `signal` | Yes | `{}` (`EmptyTopic`) | `{ handles: ResourceHandle[] }` |
@@ -77,18 +77,20 @@ Both `@mrowr/desktop-common-ipc` (merged `export const ResourceHandle = z.string
 ## 2. TypeScript Contract Engine (`defineService` + Zod 4)
 
 ### Portable Helpers (`t.*`)
-Standard Zod 4 covers `z.object`, `z.array`, `z.string`, `z.boolean`, `z.number`, `z.enum`, `z.discriminatedUnion` (with `z.literal(string)` tag fields), `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()` *(note: Zod 4 erases `.brand<T>()` at runtime with no wrapper node)*. `@mrowr/desktop-common-ipc` ships **ESM-only** with `zod` as a `peerDependency` and `react` as an **optional `peerDependency`**, sharing internal registries from a single shared internal module across root and `/react` subpaths so `WeakMap` instances never duplicate under bundlers.
+Standard Zod 4 covers `z.object`, `z.array`, `z.string`, `z.boolean`, `z.number`, `z.enum`, `z.discriminatedUnion` (with `z.literal(string)` tag fields), `.optional()`, `.nullable()`, `.default()`, and `.brand<T>()` *(note: Zod 4 erases `.brand<T>()` at runtime with no wrapper node)*. `@mrowr/desktop-common-ipc` ships **ESM-only** with `zod` as a `peerDependency` pinned to **`^4.1`** (the first release with `z.codec` and `schema.decode`/`encode`) and `react` as an **optional `peerDependency`**, sharing internal registries from a single shared internal module across root and `/react` subpaths so `WeakMap` instances never duplicate under bundlers. The walker reads schema definitions through `zod/v4/core` (`schema._zod.def`); an M0 vector pins that shape for the supported range.
+
+v0.1 streams carry **raw bytes only** (`chunk: t.bytes()`). Typed real-time feeds (LLM tokens, progress, presence) are signals (`ctx.emit`), so the wire keeps one binary frame kind.
 
 | Helper | TS Input (`z.input`) | TS Output (`z.output`) | Wire Encoding | Runtime Validation |
 | :--- | :--- | :--- | :--- | :--- |
 | `t.bytes()` | `Uint8Array` | `Uint8Array` | Raw `0x01` `STREAM_CHUNK` (v0.1: `stream.chunk` only) | `v instanceof Uint8Array` |
 | `t.int53(opts?)` | `number` *(or `number \| undefined` if `default` set)* | `number` | JSON integer number | `Number.isSafeInteger(v)` + optional `min`/`max`/`default` (registers base schema in `WeakMap` and returns `base.default(...)` when `default` provided so wrapper order is unified!) |
-| `t.int64(opts?)` | `bigint` *(or `bigint \| undefined` if `default` set)* | `bigint` | Canonical JSON decimal string (`[-2^63, 2^63-1]`) | Validates `bigint` bounds in TS domain; registers base schema in `WeakMap` and returns `base.default(...)` when `default` provided; compiled codec transcodes `bigint <-> decimal string` at wire boundary |
+| `t.int64(opts?)` | `bigint` *(or `bigint \| undefined` if `default` set)* | `bigint` | Canonical JSON decimal string (`[-2^63, 2^63-1]`) | Validates `bigint` bounds in TS domain; registers base schema in `WeakMap` and returns `base.default(...)` when `default` provided; its wire schema is a Zod 4 `z.codec(canonicalDecimalString, z.bigint())`, so `decode`/`encode` transcode `decimal string <-> bigint` at the wire boundary |
 | `t.string({ minChars?, maxChars? })` | `string` | `string` | JSON UTF-8 string | Counts Unicode scalar values (code points, so `'🦀'` counts as 1). Rejects ill-formed strings (`!s.isWellFormed()`, with a charCode-loop fallback) on both encode and decode |
 | `t.trimmedString({ minChars?, maxChars? })` | `string` | `string` | JSON UTF-8 string | Linear-time O(n) start/end scan stripping **Unicode `White_Space`** (single-char `/^\p{White_Space}$/u` test; NOT stripping `\uFEFF`, zero backtracking), validates scalar bounds |
-| `t.json()` | `JsonValue` | `JsonValue` | Any finite JSON value | Walked by the codec after `JSON.parse`: nesting depth ≤ `MAX_JSON_DEPTH = 64`, finite numbers only (so `1e400`, which parses to a non-finite number, is rejected), well-formed strings and keys, plain objects only, no `__proto__` keys. Forbidden inside `signal.topic` |
+| `t.json()` | `JsonValue` | `JsonValue` | Any finite JSON value | Checked by its own schema after `JSON.parse`: nesting depth ≤ `MAX_JSON_DEPTH = 64`, finite numbers only (so `1e400`, which parses to a non-finite number, is rejected), well-formed strings and keys, plain objects only, no `__proto__` keys. Forbidden inside `signal.topic` |
 
-*(Each `t.*` helper registers its exact base schema instance in a **shared internal `WeakMap<ZodType, PortableMeta>`** — chaining `.min()`/`.max()`/`.refine()`/`.transform()` creates a new Zod instance absent from the `WeakMap`, immediately caught and rejected by the walker!)*
+*(Each `t.*` helper registers its base schema's definition object (`schema._zod.def`) in a **shared internal `WeakMap<ZodDef, PortableMeta>`**. Zod 4's `.describe()` and `.meta()` return a clone that shares that same `def`, so documented helpers are still recognized. Chaining `.min()`/`.max()`/`.refine()`/`.transform()` creates a new `def` absent from the `WeakMap`, which the walker rejects.)*
 
 ### Allowlist Zod 4 Walker (`defineService(name, def)`)
 Runs once at module import (fail-fast at startup, zero per-call AST walking):
@@ -96,28 +98,31 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 1. Validates `name` (strict end-of-input `^[a-z][a-zA-Z0-9_-]*$` with no trailing newline), `version` (integer `1..=4_294_967_295`, the `u32` range), unique member names across `calls`/`streams`/`signals`/`clientCalls`, rejects reserved proxy names (`on`, `handle`, `then`, `constructor`, `__proto__`, `toJSON`), rejects domain error codes colliding with standard `RpcError` codes (`INVALID_INPUT`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `NO_HANDLER`, `CONFLICT`, `CAPABILITY_UNAVAILABLE`, `VERSION_MISMATCH`, `PAYLOAD_TOO_LARGE`, `RATE_LIMITED`, `CANCELLED`, `TIMEOUT`, `DISCONNECTED`, `INTERNAL`), accepts unit domain errors written as `z.object({})` or `undefined` in the `errors` map, enforces **`mode: 'stack'` client calls declare output `{ handled: z.boolean() }`**, and **rejects `t.json()` anywhere inside `signal.topic`**.
 2. Walks every schema node using an **on-stack `ancestors` Set** (add on enter, delete on exit — accepts shared DAG DTOs like `TodoItem` while rejecting cyclic recursion) and an **explicit node + configuration allowlist** (throwing `ContractError` with exact field path on anything unknown):
    - **Allowed leaf/container nodes (rejecting extra checks, coercion `z.coerce.*`, `.passthrough()`, `.catchall(...)`!):** `t.*` base helpers registered in `WeakMap`, plain `z.string()`, `z.boolean()`, plain `z.number()` *(finite `f64`)*, `z.enum([...])`, `z.array(T)` *(zero `.min()`/`.max()`/`.refine()` checks)*, `z.object(...)` *(default strip mode, zero `.refine()`/`.passthrough()`/`.catchall()`)*, `z.discriminatedUnion(tag, [...])` *(with `z.literal(string)` strictly on the `tag` discriminator field)*.
-   - **Strict wrapper order & frozen definition-time defaults (matching Zod 4's accessor!):** `inner.nullable()` allowed anywhere *(zero attached checks)*; **strictly on object field schemas (`FieldDesc`)**, `.optional()` or `.default(...)` may wrap `inner` or `inner.nullable()` (rejecting `.optional().nullable()`, double `.optional()`, `.default()` on `.optional()`, `t.int53({ default: 1 }).optional()`, or `.optional()`/`.default()` inside `z.array(...)` or top-level inputs). **Defaults are evaluated once and frozen at `defineService` time** (reading Zod 4's default value once, validating it is a primitive/`bigint`/`null` matching the inner schema, and storing that frozen value in both the compiled codec and IR — never re-invoking default functions per request!).
+   - **Strict wrapper order & frozen definition-time defaults (matching Zod 4's accessor!):** `inner.nullable()` allowed anywhere *(zero attached checks)*; **strictly on object field schemas (`FieldDesc`)**, `.optional()` or `.default(...)` may wrap `inner` or `inner.nullable()` (rejecting `.optional().nullable()`, double `.optional()`, `.default()` on `.optional()`, `t.int53({ default: 1 }).optional()`, or `.optional()`/`.default()` inside `z.array(...)` or top-level inputs). **Defaults are evaluated once and frozen at `defineService` time** (reading Zod 4's default value once, validating it is a primitive/`bigint`/`null` matching the inner schema, and storing that frozen value in both the derived wire schemas and IR — never re-invoking default functions per request!).
    - **Rejected immediately:** standalone `z.literal(...)` outside discriminated-union tags, `.refine()`, `.superRefine()`, `.transform()`, `z.coerce.*`, `z.date()`, `z.map()`, `z.set()`, `z.union()`, `z.record()`, `z.any()`, `z.unknown()`, non-object call/topic inputs, `t.json()` inside `signal.topic`, and `t.bytes()` anywhere outside `stream.chunk`.
-3. **One compiled codec per operation:** at `defineService` time, the engine pre-compiles a wire→domain and a domain→wire codec for every call, stream, signal, client call and domain error. This codec is layer 3 of `wire §3`; there is no separate JSON lexer.
-   - **Inbound requests, topics, reverse-call replies and error `details`:** reject unknown keys (`INVALID_INPUT`), apply frozen defaults, trim strings, require non-empty arrays for `mode: 'all'` reverse-call replies, and transcode `t.int64()` decimal strings to `bigint`. The client also does this for domain-error `e.details`.
-   - **Outbound (all encodes):** strip undeclared properties (for example extra columns on returned repo rows), check finite numbers, well-formed strings and `t.json()` depth, and transcode `bigint` → decimal string. Only declared, valid fields reach `JSON.stringify`.
-   - **Server error encoding:** a handler's `RpcError` whose `code` is declared in `service.errors` has its `details` validated against the declared schema and encoded by that error's codec. Unit errors omit `details`. An undeclared non-standard code, or `details` that fail their schema, is routed through `onInternalError` (see `runtime-ts-bun.md` §5).
-   - **Client response and signal decode:** decode declared fields and silently strip unexpected keys. `spec/vectors/codec/wire/` asserts unknown-key **rejection** only on requests, topics, error `details` and reverse-call replies.
+3. **Contract codec = Zod 4 itself.** The walker is used only for the allowlist check and `deriveServiceDesc`. It does not compile a bespoke codec. Instead, at `defineService` time it derives two plain Zod 4 **wire schemas** per payload (every call, stream, signal, client call and domain error) and the runtime calls Zod's own `schema.decode(value)` / `schema.encode(value)` on them. This is layer 3 of `wire §3`; there is no separate JSON lexer.
+   - **Derivation:** objects become `z.strictObject` (strict variant) or `z.object` (strip variant); `t.int64()` becomes its `z.codec(canonicalDecimalString, z.bigint())`; plain `z.string()` gains the well-formedness check and `z.number()` the `-0 → 0` normalization; `.default(...)` is rebuilt with the value frozen by step 2; `t.*` helpers keep their own checks (scalar counting, trim, `t.json()` depth).
+   - **Strict variant** (`decode` of inbound requests, topics, reverse-call replies and error `details`): rejects unknown keys (`INVALID_INPUT`), applies frozen defaults, trims strings, requires non-empty arrays for `mode: 'all'` reverse-call replies, and decodes `t.int64()` decimal strings to `bigint`. The client also uses it for domain-error `e.details`.
+   - **Strip variant** (every `encode`, plus client `decode` of replies and signal payloads): strips undeclared properties (for example extra columns on returned repo rows), checks finite numbers, well-formed strings and `t.json()` depth, and encodes `bigint` → decimal string. Only declared, valid fields reach `JSON.stringify`. `spec/vectors/codec/wire/` asserts unknown-key **rejection** only on requests, topics, error `details` and reverse-call replies.
+   - **Server error encoding:** a handler's `RpcError` whose `code` is declared in `service.errors` has its `details` validated against the declared schema and encoded by that error's wire schema. Unit errors omit `details`. An undeclared non-standard code, or `details` that fail their schema, is routed through `onInternalError` (see `runtime-ts-bun.md` §5).
+   - **Oversize frames** follow one rule everywhere (`wire §3`): a caller-side frame above `MAX_FRAME_BYTES` rejects locally with `PAYLOAD_TOO_LARGE`; a handler result too large to send goes through `onInternalError` (normally `INTERNAL`).
 
 ### Exact TS Inference (`z.input` vs `z.output`, Reverse Calls, Errors & Revocation)
 - **Client (`ipc.use(service)`):** Call inputs are typed with `z.input<InputSchema>` (defaulted fields optional; `t.int64()` accepts native `bigint`; zero-input calls allow omitting arg or passing `{}` before options); outputs, signal payloads, and narrowed error `details` (`isRpcError(err, service)`) are typed with `z.output<Schema>`.
-- **`RpcError` & 3-overload `isRpcError` surface (aligned 1:1 with `frontend-authoring.md:453-457` & `backend-authoring-bun.md:279`!):**
+- **`RpcError` & 3-overload `isRpcError` surface (aligned 1:1 with `frontend-authoring.md:459-463` & `backend-authoring-bun.md:279`!):**
   ```ts
   export type StandardErrorCode =
     | 'INVALID_INPUT' | 'UNAUTHENTICATED' | 'FORBIDDEN' | 'NOT_FOUND' | 'NO_HANDLER' | 'CONFLICT'
     | 'CAPABILITY_UNAVAILABLE' | 'VERSION_MISMATCH' | 'PAYLOAD_TOO_LARGE' | 'RATE_LIMITED'
     | 'CANCELLED' | 'TIMEOUT' | 'DISCONNECTED' | 'INTERNAL';
 
-  // Constructor: new RpcError(code, message, { retryable?, details? }?)
+  // Constructor: new RpcError(code, message, { retryable?, details? }?) — `retryable` defaults to false;
+  // the runtime sets true on the DISCONNECTED, TIMEOUT and RATE_LIMITED errors it produces (wire §2).
   export function isRpcError(err: unknown): err is RpcError;
   export function isRpcError<C extends StandardErrorCode>(err: unknown, code: C): err is StandardRpcError<C>;
   export function isRpcError<S extends AnyServiceContract>(err: unknown, service: S): err is StandardRpcError | ServiceDomainRpcError<S>;
-  // Runtime for service overload: `err instanceof RpcError && (isStandardErrorCode(err.code) || err.code in service.errors)`
+  // Runtime for service overload: `err instanceof RpcError && (isStandardErrorCode(err.code) || Object.hasOwn(service.errors ?? {}, err.code))`
+  // (never throws for services that declare no `errors`)
   // — narrows `err.code` to `StandardErrorCode | keyof S['errors']` with per-domain-code typed `err.details`!
   ```
 - **Which runtime component emits which standard code:**
@@ -125,10 +130,10 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
     - `CAPABILITY_UNAVAILABLE`: unregistered or unadvertised service, unknown member, omitted optional handler, or `canAccess` false.
     - `VERSION_MISMATCH`: service version skew.
     - `INVALID_INPUT`: payload codec failure.
-    - `PAYLOAD_TOO_LARGE`: frame above `MAX_FRAME_BYTES` or `maxBytes` exceeded.
-    - `RATE_LIMITED`: cap exceeded; a conforming client never triggers it.
+    - `PAYLOAD_TOO_LARGE`: a caller-side frame above `MAX_FRAME_BYTES` (rejected locally, never sent), or `maxBytes` exceeded. A handler result too large to send is `INTERNAL` via `onInternalError` instead (`wire §3`).
+    - `RATE_LIMITED`: cap exceeded; a conforming client triggers it only by churning subscriptions faster than `onSubscribe` settles (`wire §6`).
     - `CANCELLED`, `TIMEOUT`, `DISCONNECTED`: abort, timeout, or connection loss.
-    - `NO_HANDLER`: reverse call with zero handlers.
+    - `NO_HANDLER`: reverse call with zero handlers, or a `callClient` target that matches no live connection.
     - `INTERNAL`: produced via `onInternalError`.
   - **Middleware:** `UNAUTHENTICATED`, also thrown by `ctx.auth.require()`.
   - **`onSubscribe` returning `false`:** `FORBIDDEN`.
@@ -136,7 +141,7 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 - **Backend (`createService(service, impl)` & `Router`):**
   - Handlers receive `z.output<InputSchema>` (defaults applied, strings trimmed, `bigint` decoded) and `ctx` (`ctx.auth: AuthInfo` with `require(): { userId: string; tenantId: string; roles: readonly string[] }`, `ctx.endpoint`, `ctx.signal`). All required `calls` and `streams` are compile-time required; only `optionalCapability: true` members may be `undefined`.
   - If `service` declares any `signals`, `onSubscribe` is **compile-time required** for every signal (default-deny safety).
-  - `ctx.emit(signal, topic, payload)`, `ctx.emitTo(target, signal, topic, payload)`, and `ctx.revokeSubscriptions(signal, topic, { userId })` infer exact signal names, topic shapes, and payload shapes directly from `service`. Out of handler, `router.revokeSubscriptions({ tenantId?, userId?, service?, signal?, topic? })` is generic over `S extends AnyServiceContract` and `N extends SignalName<S>`. `signal` must be one of `service`'s signals, and `topic` is typed as that signal's `z.input` topic.
+  - `ctx.emit(signal, topic, payload)`, `ctx.emitTo(target, signal, topic, payload)`, and `ctx.revokeSubscriptions(signal, topic, { userId })` infer exact signal names, topic shapes, and payload shapes directly from `service`. Out of handler, `router.emit(service, signal, topic, payload, { tenantId? })`, `router.emitTo(target, service, signal, topic, payload)` and `router.revokeSubscriptions({ tenantId?, userId?, service?, signal?, topic? })` are generic over `S extends AnyServiceContract` and `N extends SignalName<S>`. `signal` must be one of `service`'s signals, and `topic` is typed as that signal's `z.input` topic.
   - Client reverse-call handlers (`ipc.use(service).handle.<name>(fn)`) are typed `(input: z.output<In>, ctx: { signal: AbortSignal }) => z.input<Out> | Promise<z.input<Out>>`.
   - `router.callClient(target, service, member, input?, opts?)` resolves to `Promise<ClientCallReply<S, M>>` (`Output` for `single`/`stack`, `Output[]` for `all`); `router.callClients(target, service, member, input?, opts?)` resolves to `Promise<Array<{ ok: true; endpoint: EndpointId; value: ClientCallReply<S, M> } | { ok: false; endpoint: EndpointId; error: RpcError }>>` (matching `backend-authoring-bun.md:289`'s discriminated `if (entry.ok)` check!).
 

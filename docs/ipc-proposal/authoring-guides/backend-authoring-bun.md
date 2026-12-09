@@ -214,9 +214,9 @@ import type { StorageDriver } from '../storage';
 
 export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
-    // Capability policy only (advertised & enforced with CAPABILITY_UNAVAILABLE); auth stays in middleware
+    // Capability policy only (CAPABILITY_UNAVAILABLE); auth stays in middleware, plugin iframes are limited by the parent's `allowService`
     canAccess(member, session) {
-      return member === 'pickFile' ? session.endpoint.frameId === 'main' : true;
+      return member === 'pickFile' ? session.endpoint.viewKind !== 'dialog' : true;
     },
 
     calls: {
@@ -380,7 +380,7 @@ const wsHandler = createBunWsHandler(router, {
   allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
 });
 
-// Out-of-band / cross-replica revocations (in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
+// Out-of-band revocations from webhooks/admin tools (v0.1 is single-replica; in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
 onSessionRevoked((userId, reason) => {
   void router.revokeSessions({ userId }, reason).catch((err) => prodLogger.error({ err, userId }, 'Session revocation failed'));
 });
