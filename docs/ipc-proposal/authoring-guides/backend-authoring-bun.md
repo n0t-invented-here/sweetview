@@ -632,6 +632,12 @@ export function createLocalStorage(opts: {
   // Each user's uploads live in a folder named by a hash of the owner, so a docId can only ever name its owner's files
   const ownerDir = (owner: GrantOwner): string =>
     join(uploadDir, createHash('sha256').update(JSON.stringify([owner.tenantId, owner.userId])).digest('hex'));
+  // mint returns one handle per path; checking it keeps this file clean under `noUncheckedIndexedAccess` too
+  const mintOne = (path: string, owner: GrantOwner): ResourceHandle => {
+    const [handle] = grants.mint([path], owner);
+    if (handle === undefined) throw new RpcError('INTERNAL', 'No file handle was minted.');
+    return handle;
+  };
   return {
     pickFile: pickers && ((input, ctx) => pickers.pickFiles({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     pickSaveFile: pickers && ((input, ctx) => pickers.pickSavePath({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
@@ -642,7 +648,7 @@ export function createLocalStorage(opts: {
       const id = crypto.randomUUID();
       const dir = join(ownerDir(owner), id);
       await mkdir(dir, { recursive: true });
-      const [handle] = grants.mint([join(dir, filename)], owner);
+      const handle = mintOne(join(dir, filename), owner);
       return { handle, docId: `${id}/${filename}` };
     },
     // After a restart the grant registry is empty: the docId alone finds the file again, inside the caller's own folder
@@ -653,8 +659,7 @@ export function createLocalStorage(opts: {
       const path = join(ownerDir(owner), ...parts);
       const info = await stat(path).catch(() => null);
       if (!info?.isFile()) throw new RpcError('NOT_FOUND', 'File not found.'); // never saved, or deleted since
-      const [handle] = grants.mint([path], owner);
-      return handle;
+      return mintOne(path, owner);
     },
     readText: async (auth, handle, o) => readTextFile(pathOf(auth, handle), o), // PAYLOAD_TOO_LARGE above maxBytes, before reading
     openReadStream: async (auth, handle, o) => openFileReader(pathOf(auth, handle), o),
@@ -675,6 +680,7 @@ export function createLocalStorage(opts: {
 > **Development only.** Stage 1 signs every connection in as one fixed dev principal, keeps its media signing secret in a local file and serves no TLS. It binds loopback only; never expose it to a network or deploy it.
 
 ```ts
+// apps/server/src/dev.ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { relative } from 'node:path';
 import { createFileGrants } from '@mrowr/desktop-common-ipc/host';
@@ -922,7 +928,7 @@ The desktop shell is our own stack: `sweetview-webview` (WebView2 on Windows, WK
 
 The app's lifetime follows each OS: on Windows closing the last window quits the app; on macOS the app keeps running with no window (the Dock icon or a deep link opens the main window again) until Cmd+Q or the app menu's Quit. Either way quitting first asks `shell.onCloseRequested` for every open window, then runs your `shell.onBeforeQuit` callbacks (also on log-out and shut-down, where no close check runs) within a 5 s budget, and only then stops the Worker. If `backend.ts` throws before `shell.start()`, or the Worker dies later, the shell shows an error screen itself and the app still quits normally, so it never lingers as an invisible process.
 
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window is created hidden and shown on its page's first `ready`, or with an error screen after a 15 s boot timeout, a load failure or a crash of its web content process) and deep-link delivery. The packaged origins are fixed by `appId`, one per OS: `https://com.example.myapp.app.localhost` on Windows and `app://com.example.myapp` on macOS (media on `https://com.example.myapp.media.localhost` and `media://com.example.myapp`); list both wherever an origin is allowlisted (Stage 2's `DESKTOP_ORIGINS`, a plugin's `parentOrigins`). To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The shell also locks the window down for you: the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and every web permission request is denied unless `main.ts` grants it with `permissions` (`'camera'`, `'microphone'`, `'geolocation'`, `'notifications'`, `'clipboard-read'`). Windows honours every kind; on macOS WKWebView can only be asked for `'camera'` and `'microphone'` (pass `usageDescriptions` to `makeMacApp` for them, or macOS stops the app when the page opens the camera), `'geolocation'` and `'notifications'` stay unavailable there, and a clipboard read shows WebKit's own Paste prompt each time. A `<video>`'s fullscreen button and clipboard writes (`navigator.clipboard.writeText` or `document.execCommand('copy')` from a click) need no grant. A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a save. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window is created hidden and shown on its page's first `ready`, or with an error screen after a 15 s boot timeout, a load failure or a crash of its web content process) and deep-link delivery. The packaged origins are fixed by `appId`, one per OS: `https://com.example.myapp.app.localhost` on Windows and `app://com.example.myapp` on macOS (media on `https://com.example.myapp.media.localhost` and `media://com.example.myapp`); list both wherever an origin is allowlisted (Stage 2's `DESKTOP_ORIGINS`, a plugin's `parentOrigins`). To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The shell also locks the window down for you: the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and every web permission request is denied unless `main.ts` grants it with `permissions` (`'camera'`, `'microphone'`, `'geolocation'`, `'notifications'`, `'clipboard-read'`). Windows honours every kind; on macOS WKWebView can only be asked for `'camera'` and `'microphone'` (pass `usageDescriptions` to `makeMacApp` for them, or macOS stops the app when the page opens the camera), `'geolocation'` and `'notifications'` stay unavailable there, and a clipboard read shows WebKit's own Paste prompt each time. A `<video>`'s fullscreen button and clipboard writes (`navigator.clipboard.writeText` or `document.execCommand('copy')` from a click) need no grant. A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a save. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload. `shell.paths.appData(name)` itself creates the app's per-user folder before it returns the path, so a SQLite database there opens on the very first launch. A back or forward navigation (the mouse's back button, a cross-document `history.back()`) is denied in a packaged build too, so it cannot discard a document either. On Windows a packaged build also has none of WebView2's browser shortcuts: Ctrl+F (find), Ctrl+P (print), Ctrl+plus / Ctrl+minus (zoom) and F12 do nothing, so give the app its own menu items for any of them it needs (a `menuCommand` item with an `accelerator`, Stage 3's `main.ts`).
 
 ```ts
 // apps/desktop/src/main.ts
@@ -964,7 +970,7 @@ const router = buildAppRouter({
   authenticate: async (authCtx) =>
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
-  todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
+  todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')), // appData creates the app folder on first use
   // Picked, dropped and uploaded files share the shell's one FileGrants; mediaOrigin is served by the shell (zero TCP)
   storage: createLocalStorage({
     grants: shell.dialogs,
@@ -985,8 +991,9 @@ shell.mountIpc(router); // native in-process binding into the main frame of shel
 // window.close()), and quitting (Cmd+Q, File → Exit) asks every window in turn, where Cancel on any confirm aborts the
 // quit. A second close click while a window's check or confirm is still open is ignored. A window whose page crashed
 // shows the shell's error screen and has no connection, so `canCloseWindow` reports it NO_HANDLER and lets it close
-// without a prompt. A packaged build cannot reload (no Reload item, F5 and CmdOrCtrl+R do nothing, and the context
-// menu has no Reload, Back or Forward), so a reload can never discard a document behind this guard.
+// without a prompt. A packaged build cannot reload or go back (no Reload item, F5, CmdOrCtrl+R and the mouse's back
+// button do nothing, and the context menu has no Reload, Back or Forward), so neither can discard a document behind
+// this guard.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 // Runs once after a quit was allowed (and on log-out or shut-down) before the Worker stops; 5 s budget. Finish staged
