@@ -30,7 +30,7 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 bun add @mrowr/desktop-common-ipc-webview              # apps/desktop ONLY
 ```
 
-**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`), `zod` **`^4.1`** (the peer range; the first release with `z.codec` and top-level `z.decode`/`z.encode`), Bun **≥ 1.1.39** (the first release whose `ServerWebSocket` declares `getBufferedAmount()`, which the `-ws/bun` adapter's drain uses; `-ws` supports `bun-types` `>=1.1.39 <2`, which also covers the `Bun.serve({ idleTimeout })` option the LAN server below passes) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 32**.
+**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range), Bun **≥ 1.4.2** (type-checked with `@types/bun` or `bun-types` `^1.4`, which declare the `ServerWebSocket.getBufferedAmount()` the `-ws/bun` adapter's drain uses and the `Bun.serve({ idleTimeout })` option the LAN server below passes) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 45** (current stable).
 
 ---
 

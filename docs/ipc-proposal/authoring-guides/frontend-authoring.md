@@ -12,7 +12,7 @@ Install **one** IPC package on the frontend, plus its `zod` peer dependency:
 bun add @mrowr/desktop-common-ipc zod
 ```
 
-**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`) and `zod` **`^4.1`** (the peer range). The desktop shell's own floor (Electron ≥ 32, if it is Electron) is the backend guide's concern; frontend code never depends on it.
+**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range) and, for the `/react` hooks, React **≥ 19** (`^19`). The desktop shell's own floor (current stable Electron, ≥ 45, if it is Electron) is the backend guide's concern; frontend code never depends on it.
 
 > Never install or import a transport or webview package (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code. Desktop/mobile shells inject their native transport automatically before your bundle runs, and the core client uses the browser's built-in `WebSocket` automatically when running standalone in a browser.
 
@@ -674,7 +674,7 @@ export const pluginIpc = createIpc({
 export const todos = pluginIpc.use(todosService);
 ```
 
-> Opaque-origin (sandboxed) iframes fetch `type="module"` scripts in CORS mode with `Origin: null`, so the plugin host must serve its scripts with `Access-Control-Allow-Origin: *`. That includes the plugin's **Vite dev server**: since Vite 6.0.9 its default `server.cors` admits only loopback origins (`localhost`, `127.0.0.1`, `[::1]`), so `Origin: null` module requests fail and the plugin never starts; set `server: { cors: { origin: '*' } }` in the plugin's `vite.config.ts` (development only: it lets any page read the plugin's dev sources). An opaque origin also has **no `localStorage`, `sessionStorage`, IndexedDB, cookies or service workers** (they throw or are missing), so a plugin keeps its state in memory, or in your app through a granted service.
+> Opaque-origin (sandboxed) iframes fetch `type="module"` scripts in CORS mode with `Origin: null`, so the plugin host must serve its scripts with `Access-Control-Allow-Origin: *`. That includes the plugin's **Vite dev server**: Vite's default `server.cors` admits only loopback origins (`localhost`, `127.0.0.1`, `[::1]`), so `Origin: null` module requests fail and the plugin never starts; set `server: { cors: { origin: '*' } }` in the plugin's `vite.config.ts` (development only: it lets any page read the plugin's dev sources). An opaque origin also has **no `localStorage`, `sessionStorage`, IndexedDB, cookies or service workers** (they throw or are missing), so a plugin keeps its state in memory, or in your app through a granted service.
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
 A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the desktop `shell.appOrigin` (`app://<appId>`) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
