@@ -124,6 +124,28 @@ export const authService = defineService('auth', {
 });
 ```
 
+A request-scoped typed feed (one summary's LLM tokens, one job's progress) is a byte stream of UTF-8 NDJSON lines whose line type is a plain Zod schema exported next to the contract (§3 and frontend guide §3 show both ends). Feeds that many views share stay signals:
+
+```ts
+// packages/assistant-contract/src/index.ts
+import { defineService, t } from '@mrowr/desktop-common-ipc';
+import { z } from 'zod';
+
+/** One NDJSON line of `assistant.summarize`: tokens, then exactly one `done`. */
+export const AssistantEvent = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('token'), text: z.string() }),
+  z.object({ kind: z.literal('done') }),
+]);
+export type AssistantEvent = z.infer<typeof AssistantEvent>;
+
+export const assistantService = defineService('assistant', {
+  version: 1,
+  streams: {
+    summarize: { direction: 'server-to-client', input: z.object({ listId: z.string() }), chunk: t.bytes() },
+  },
+});
+```
+
 *(Framework-owned `hostService` is imported directly from `@mrowr/desktop-common-ipc` as an independent optional service defining `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`]. No central `appContract` wrapper is needed anywhere.)*
 
 ---
@@ -267,11 +289,67 @@ export function makeFilesService(storage: StorageDriver) {
 }
 ```
 
+### Auth Service (Token Sign-In & Sign-Out)
+`authenticate()` (§5) can put a server-only `sessionId` on the principal, which handlers read as `ctx.auth.sessionId` (it is never sent to the client). Token sign-out ends that one session; the calling tab then reconnects with `session.reauthenticate()` (frontend guide §6):
+
+```ts
+// packages/core/src/services/auth.ts
+import { createService, RpcError } from '@mrowr/desktop-common-ipc';
+import { authService } from '@my-app/auth-contract';
+import type { AuthDriver } from '../deps';
+
+export function makeAuthService(driver: AuthDriver) {
+  return createService(authService, {
+    calls: {
+      async signIn({ email, password }) {
+        const s = await driver.signIn(email, password);
+        if (!s) throw new RpcError('UNAUTHENTICATED', 'Wrong email or password.');
+        return { token: s.token };
+      },
+      // No `revokeSessions` here: it would close this very connection before the reply is delivered.
+      async signOut(_input, ctx) {
+        if (ctx.auth.sessionId) await driver.signOut(ctx.auth.sessionId);
+      },
+    },
+  });
+}
+```
+
+### Typed Feeds over a Stream (NDJSON)
+Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself: a slow reader pauses the generator at its `yield`, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Register it like any other service, with your model client:
+
+```ts
+// packages/core/src/services/assistant.ts
+import { createService, RpcError } from '@mrowr/desktop-common-ipc';
+import { assistantService, type AssistantEvent } from '@my-app/assistant-contract';
+import type { TodoRepo } from '../repos/todo-repo';
+
+/** Streams text tokens for a prompt and stops when `signal` aborts (any model client fits). */
+export type TokenSource = (prompt: string, signal: AbortSignal) => AsyncIterable<string>;
+
+export function makeAssistantService(repo: TodoRepo, llm: TokenSource) {
+  const encoder = new TextEncoder();
+  const line = (ev: AssistantEvent) => encoder.encode(`${JSON.stringify(ev)}\n`);
+  return createService(assistantService, {
+    streams: {
+      async *summarize({ listId }, ctx) {
+        const { tenantId, userId } = ctx.auth.require();
+        const snap = await repo.listItemsWithRev(tenantId, userId, listId, { signal: ctx.signal });
+        if (!snap) throw new RpcError('FORBIDDEN', 'No access to this list.');
+        const prompt = snap.items.map((item) => `- ${item.text}`).join('\n');
+        for await (const text of llm(prompt, ctx.signal)) yield line({ kind: 'token', text });
+        yield line({ kind: 'done' });
+      },
+    },
+  });
+}
+```
+
 ---
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the same router call with its own `ctx.auth`: `router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
 
 ```ts
 // packages/core/src/reverse-calls.ts
@@ -293,7 +371,7 @@ export async function canCloseWindow(router: Router, userId: string, windowId: s
   for (const entry of results) {
     if (entry.ok) {
       for (const g of entry.value) if (!g.allow) reasons.push(g.reason ?? 'Unsaved changes');
-    } else if (entry.error.code !== 'NO_HANDLER') {
+    } else if (entry.error.code !== 'NO_HANDLER') { // NO_HANDLER = unguarded (no close guard, or not connected yet)
       reasons.push(`View ${entry.endpoint.viewId} unresponsive (${entry.error.code})`); // fail CLOSED
     }
   }
@@ -345,7 +423,8 @@ import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
 
 // Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle).
-// A stable signing secret keeps signed media URLs valid across `bun --watch` restarts.
+// It answers only loopback `Host` headers (DNS-rebinding guard), and a stable signing secret keeps signed media
+// URLs valid across `bun --watch` restarts.
 const mediaServer = startDevMediaServer('./dev-workspace', {
   hostname: '127.0.0.1',
   port: 3001,
@@ -375,7 +454,9 @@ Bun.serve({
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
 Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie.
 
-**Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a session or JWT that **expires or is revoked mid-connection stays accepted on that connection** until you close it. Call `router.revokeSessions({ userId }, reason)` wherever a credential dies: the logout route below, your session-expiry job, and admin/webhook revocations. The affected clients reconnect, which re-runs `authProvider()` and `authenticate()`:
+**Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a connection keeps the principal it authenticated with until it closes. Two server-only principal fields cover the rest, and neither is ever sent to the client:
+- **`expiresAt`** (epoch ms): the router plainly closes the connection when the credential expires. The client reconnects, re-runs `authProvider()` and `authenticate()`, and keeps every subscription if it is still the same user; it lands signed out (`session.on.revoked`) if not.
+- **`sessionId`**: `router.revokeSessions({ userId, sessionId }, reason)` closes just that session's connections (Socket.IO's `session:<id>` room), so signing out one browser leaves the user's other devices signed in. Omit `sessionId` to drop every session of the user (password change, account lock). Call it wherever a credential dies early: the logout route below and admin/webhook revocations.
 
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
@@ -389,7 +470,9 @@ const authDriver = createProdAuthDriver();
 const router = buildAppRouter({
   async authenticate(authCtx) {
     const s = await verifySession(authCtx.cookies, authCtx.helloAuth);
-    return s ? { userId: s.userId, tenantId: s.orgId, roles: s.roles } : Principal.anonymous();
+    return s
+      ? { userId: s.userId, tenantId: s.orgId, roles: s.roles, sessionId: s.sessionId, expiresAt: s.expiresAt }
+      : Principal.anonymous();
   },
   authDriver,
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
@@ -413,19 +496,22 @@ async function login(req: Request): Promise<Response> {
   return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie } });
 }
 
-// POST /logout → invalidate the session FIRST, then drop the user's live connections in every tab
-// (they reconnect without the cookie and land anonymous); the frontend's `signOut()` then reauthenticates
+// POST /logout → end the session FIRST (so a reconnect still carrying the old cookie lands anonymous), then close
+// that session's live connections: every tab of this browser reconnects anonymous on its own, so the frontend's
+// `signOutWithCookie()` needs no `reauthenticate()`. The user's other devices keep their own sessions.
 async function logout(req: Request): Promise<Response> {
   if (req.headers.get('Origin') !== APP_ORIGIN) return new Response(null, { status: 403 }); // logout CSRF guard
   const ended = await authDriver.endSession(req.headers.get('Cookie') ?? '');
-  if (ended) await router.revokeSessions({ userId: ended.userId }, 'Signed out');
+  if (ended) await router.revokeSessions({ userId: ended.userId, sessionId: ended.sessionId }, 'Signed out');
   const cleared = 'sid=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0';
   return new Response(null, { status: 204, headers: { 'Set-Cookie': cleared } });
 }
 
 // Out-of-band revocations from webhooks/admin tools (v0.1 is single-replica; in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
-onSessionRevoked((userId, reason) => {
-  void router.revokeSessions({ userId }, reason).catch((err) => prodLogger.error({ err, userId }, 'Session revocation failed'));
+onSessionRevoked(({ userId, sessionId }, reason) => {
+  void router
+    .revokeSessions({ userId, sessionId }, reason)
+    .catch((err) => prodLogger.error({ err, userId }, 'Session revocation failed'));
 });
 onListAccessRevoked((tenantId, userId, listId) => {
   void router
@@ -471,7 +557,8 @@ const router = buildAppRouter({
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
 
 // Wire native window close & menu Save directly to fail-closed reverse calls
-// On `{ allow: false, reasons }`, the shell presents a native "Close anyway?" confirm listing `reasons`
+// On `{ allow: false, reasons }`, the shell presents a native "Close anyway?" confirm listing `reasons`;
+// a callback that throws or rejects counts as `{ allow: false }` (fail closed)
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
@@ -549,9 +636,9 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep service contracts independent (`defineService(name, { version: 1, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
-- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER` from a reachable view means unguarded).
-- **DO** call `router.revokeSessions(...)` wherever a credential dies (logout, expiry, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
-- **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), and avoid tight unbounded `emit` loops exceeding the `4 MiB` slow-consumer disconnect budget.
+- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe` (which must settle within 10 s), keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER`, from a view with no close guard or no live connection, means unguarded).
+- **DO** return `expiresAt` from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
+- **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.

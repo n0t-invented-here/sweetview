@@ -19,15 +19,19 @@ bun add @mrowr/desktop-common-ipc
 
 ```ts
 // src/ipc.ts
-import { createIpc, hostService } from '@mrowr/desktop-common-ipc';
+import { createIpc, hostService, type IpcClient } from '@mrowr/desktop-common-ipc';
 
-export const ipc = createIpc({
-  authProvider: () => ({ token: getInMemoryAccessToken() }), // return {} for HttpOnly cookies
-  // Used ONLY in standalone browsers (dev/SaaS); ignored when a desktop/mobile shell injects native IPC.
-  // Desktop-only apps can omit `fallbackUrl` entirely so `createIpc()` fails closed outside a shell.
-  fallbackUrl: '/_ipc',
-});
-import.meta.hot?.dispose(() => ipc.close()); // Vite HMR re-runs this module: close the old client's connection
+// Vite HMR re-runs this module: keep the live client (and its connection) instead of opening a second one.
+// Changing the options below takes a full page reload.
+export const ipc: IpcClient =
+  import.meta.hot?.data.ipc ??
+  createIpc({
+    authProvider: () => ({ token: getInMemoryAccessToken() }), // return {} for HttpOnly cookies
+    // Used ONLY in standalone browsers (dev/SaaS); ignored when a desktop/mobile shell injects native IPC.
+    // Desktop-only apps omit `fallbackUrl` entirely so `createIpc()` fails closed outside a shell.
+    fallbackUrl: '/_ipc',
+  });
+if (import.meta.hot) import.meta.hot.data.ipc = ipc;
 
 export const host = ipc.use(hostService); // framework-owned optional host bridge (zero app-contract coupling)
 export const { lifecycle, capabilities, session, endpoint } = ipc;
@@ -35,7 +39,8 @@ export const { lifecycle, capabilities, session, endpoint } = ipc;
 
 - **Desktop / mobile:** Shell pre-registers the native in-process binding on `shell.appOrigin` → `fallbackUrl` is ignored, zero TCP ports.
 - **Standalone browser (localhost / SaaS):** Connects to `/_ipc` automatically (`ws://` via Vite proxy in dev; `wss://` in prod). Proxy `/_ipc` in `vite.config.ts` (`server.proxy['/_ipc'] = { target: 'http://127.0.0.1:3000', ws: true }`).
-- **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, stream, subscription, `lifecycle.ready()`, `session.on.change` listener, or mounted React hook (`useSession`, `useSyncedResource`, …) initiates the handshake automatically.
+- **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, stream, subscription, `lifecycle.ready()`, bridge listener (`session.on.change`, `capabilities.on.change`, `endpoint.on.change`, `lifecycle.on.stateChange`), or mounted React hook (`useSession`, `useSyncedResource`, …) initiates the handshake automatically.
+- **Bridges are stable:** `lifecycle`, `capabilities`, `session` and `endpoint` are the same objects for the client's lifetime, and `state`, `current` and `ready` are live getters, so destructuring them above is safe.
 
 ### Bind Services Per Feature, Package, or Plugin (`ipc.use(...)`)
 Any app feature, standalone npm UI package, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
@@ -92,7 +97,7 @@ const ac = new AbortController();
 const results = await todos.search({ query: 'milk' }, { signal: ac.signal, timeoutMs: 5_000 });
 ```
 
-Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly. Calls made while the client is offline or reconnecting wait in a queue (like Socket.IO's send buffer) and are sent once it reconnects; without `timeoutMs` they wait indefinitely, so pass `timeoutMs` or a `signal` to bound them. A call already in flight when the connection drops rejects with retryable `DISCONNECTED`.
+Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly. Calls made while the client is offline or reconnecting wait in a queue (like Socket.IO's send buffer) and are sent once it reconnects; without `timeoutMs` they wait indefinitely, so pass `timeoutMs` or a `signal` to bound them. A call already in flight when the connection drops rejects with retryable `DISCONNECTED`. Each client runs at most 128 calls, 16 streams and 256 subscriptions at once; anything beyond that simply waits in its queue, so you never see `RATE_LIMITED` for being busy.
 
 ---
 
@@ -137,7 +142,7 @@ import { files } from '@/features/files/ipc';
 
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
   const [resolved, setResolved] = useState<{ handle: ResourceHandle; url: string } | null>(null);
-  const [failed, setFailed] = useState<{ handle: ResourceHandle; message: string } | null>(null);
+  const [failed, setFailed] = useState<{ handle: ResourceHandle; message: string; retryable: boolean } | null>(null);
   const [refreshes, setRefreshes] = useState(0);
   const resume = useRef({ at: 0, failures: 0 });
   useEffect(() => {
@@ -150,15 +155,32 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
       .then((r) => { if (!ac.signal.aborted) setResolved({ handle, url: r.url }); })
       .catch((err: unknown) => {
         // Surface the failure (FORBIDDEN, NOT_FOUND, offline...) instead of rendering nothing forever
-        if (!ac.signal.aborted) setFailed({ handle, message: isRpcError(err) ? err.message : 'Could not load the video.' });
+        if (ac.signal.aborted) return;
+        setFailed({
+          handle,
+          message: isRpcError(err) ? err.message : 'Could not load the video.',
+          retryable: isRpcError(err) && err.retryable, // DISCONNECTED, TIMEOUT, RATE_LIMITED
+        });
       });
     return () => ac.abort();
   }, [handle, refreshes]);
-  if (failed?.handle === handle) return <p role="alert">{failed.message}</p>;
+  const refresh = () => {
+    setResolved(null); // unmount the failed element until the new URL arrives
+    setRefreshes((n) => n + 1); // fresh signed URL
+  };
+  if (failed?.handle === handle) {
+    return (
+      <p role="alert">
+        {failed.message}{' '}
+        {failed.retryable && <button onClick={() => { setFailed(null); refresh(); }}>Retry</button>}
+      </p>
+    );
+  }
   const url = resolved?.handle === handle ? resolved.url : null;
   if (!url) return null;
   return (
     <video
+      key={refreshes} // a fresh element per refresh, even when a grant URL re-signs to the identical string
       src={url}
       controls
       onLoadedMetadata={(e) => {
@@ -167,15 +189,43 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
       }}
       onError={(e) => {
         if (resume.current.failures++ >= 2) {
-          setFailed({ handle, message: 'This video is no longer available.' }); // a file that is really gone stops retrying
+          setFailed({ handle, message: 'This video is no longer available.', retryable: false }); // really gone: stop retrying
           return;
         }
         resume.current.at = e.currentTarget.currentTime;
-        setRefreshes((n) => n + 1); // fresh signed URL
+        refresh();
       }}
     />
   );
 }
+```
+
+### Typed Progress & Token Feeds (NDJSON over a Stream)
+A request-scoped typed feed, such as one summary's LLM tokens or one job's progress, is a server-to-client byte stream of UTF-8 **NDJSON** lines (the backend guide §3 shows the server side). It inherits everything a stream has: the caller's auth, credit (a slow reader pauses the server's generator), and cancellation (breaking out or aborting stops it). Use signals for feeds that many views share (presence, list changes):
+
+```ts
+// src/features/assistant/summarize.ts
+import { AssistantEvent, assistantService } from '@my-app/assistant-contract';
+import { ipc } from '@/ipc';
+
+const assistant = ipc.use(assistantService);
+
+/** Yields typed events; breaking out of `for await` (or aborting `signal`) cancels the server's generator. */
+export async function* summarizeList(listId: string, signal: AbortSignal): AsyncGenerator<AssistantEvent> {
+  const decoder = new TextDecoder();
+  let pending = '';
+  for await (const bytes of assistant.summarize({ listId }, { signal })) {
+    pending += decoder.decode(bytes, { stream: true }); // a chunk may end mid-character or mid-line
+    let nl: number;
+    while ((nl = pending.indexOf('\n')) >= 0) {
+      const line = pending.slice(0, nl);
+      pending = pending.slice(nl + 1);
+      yield AssistantEvent.parse(JSON.parse(line));
+    }
+  }
+}
+
+// Usage: for await (const ev of summarizeList(listId, ac.signal)) if (ev.kind === 'token') setText((t) => t + ev.text);
 ```
 
 For large **non-media** downloads (`.zip`, `.docx`), let the storage driver's `getResourceUrl` return a download URL (`signUrl(target, { download: { filename } })` on the host, served as an `attachment`) and open it with `<a href={url} download>`, or stream `files.readStream` into a `WritableStream` with `downloadTo` above.
@@ -220,7 +270,7 @@ For live-synced lists/documents whose events carry a `rev: number` that is **con
 - resyncing after a revision gap, a reconnect, or an account switch;
 - post-`ready` revocation and other closures (`sub.closed`).
 
-It returns `{ data, error, loading, refresh }`, where `loading` is `true` only until the first snapshot arrives (later resyncs keep the current `data` on screen), `error` is an `RpcError | null`, and `refresh()` also reopens a closed subscription. Lost access (`FORBIDDEN`, `UNAUTHENTICATED`) clears `data`; any other failure keeps the last `data` on screen, sets `error`, and retries on the next reconnect or `refresh()`.
+It returns `{ data, error, loading, refresh }`, where `loading` is `true` only until the first snapshot arrives (later resyncs keep the current `data` on screen), `error` is an `RpcError | null`, and `refresh()` also reopens a closed subscription. Lost access (`FORBIDDEN`, `UNAUTHENTICATED`), whether the subscription is revoked or the snapshot `load` is refused, clears `data`, closes the live feed and waits for `refresh()` or an account switch; any other failure (including a server-side subscribe `TIMEOUT`) keeps the last `data` on screen, sets `error`, and retries on the next reconnect or `refresh()`.
 
 > The backend must publish these topics with `ctx.emit` / `router.emit`, which reach every authorized subscriber, **never `emitTo`**: a targeted subset would leave `rev` gaps for every other subscriber, forcing a reload on each event.
 
@@ -317,10 +367,10 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 
 ### Boot Ready & Pre-Mount Crashes
 ```tsx
-// src/App.tsx — idempotent per document load; reveals hidden desktop window / dismisses splash
+// In your root component: idempotent per document load; reveals the hidden desktop window / dismisses the splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
+Uncaught crashes occurring before the host receives this document's first `ready` are surfaced to the shell's boot-fatal screen automatically, and a window whose app never gets that far (for example its client ended `closed`) is revealed with that screen after 15 s rather than staying hidden (zero manual error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
 Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when no view is focused, the most recently readied one). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`:
@@ -361,24 +411,17 @@ Unauthenticated SaaS users connect cleanly as anonymous (`principal.userId === n
 
 ```tsx
 import { type ReactNode, useEffect } from 'react';
-import { useNavigate } from 'react-router';
 import { useLifecycleState, useSession } from '@mrowr/desktop-common-ipc/react';
 import { ipc, session } from '@/ipc';
 import { auth } from '@/features/auth/ipc';
 
 export function AuthGate({ children }: { children: ReactNode }) {
-  const navigate = useNavigate();
   const { ready, current: principal } = useSession(ipc);
   const connState = useLifecycleState(ipc);
 
-  useEffect(
-    () =>
-      session.on.revoked(() => {
-        setInMemoryAccessToken(null);
-        navigate('/login');
-      }),
-    [navigate],
-  );
+  // A revoked or expired session is published as signed-out first, so the gate below already renders
+  // <LoginScreen />; just drop the stale token so the next reconnect stays anonymous.
+  useEffect(() => session.on.revoked(() => setInMemoryAccessToken(null)), []);
 
   if (connState === 'version_mismatch') return <ReloadBanner />;
   if (connState === 'closed') return <ConnectionErrorScreen />;
@@ -405,18 +448,28 @@ export function AuthGate({ children }: { children: ReactNode }) {
 }
 ```
 
-Sign out by invalidating the credential on the server first, then dropping it locally and reconnecting. The next `welcome` is anonymous, so `AuthGate` shows `<LoginScreen />`, queued work fails `UNAUTHENTICATED`, and subscriptions close (`useSyncedResource` restarts itself):
+Sign out by invalidating the credential on the server first. The next `welcome` is anonymous, so `AuthGate` shows `<LoginScreen />`, queued work fails `UNAUTHENTICATED`, and subscriptions close (`useSyncedResource` restarts itself). Pick the function for your auth flow:
 
 ```ts
 import { session } from '@/ipc';
 import { auth } from '@/features/auth/ipc';
 
+// Token flow: the server ends the token's session; this tab then reconnects without it.
 export async function signOut() {
-  // Token flow: the server invalidates the token. Cookie flow: `await fetch('/logout', { method: 'POST' })`
-  // instead, which clears the HttpOnly cookie and calls `router.revokeSessions` for all of the user's tabs.
-  await auth.signOut();
-  setInMemoryAccessToken(null);
-  await session.reauthenticate(); // reconnects with the cleared `authProvider` result / cookies
+  try {
+    await auth.signOut();
+  } finally {
+    // Even if the server call failed (offline), drop the credential locally and reconnect anonymous
+    setInMemoryAccessToken(null);
+    await session.reauthenticate();
+  }
+}
+
+// Cookie flow: POST /logout clears the HttpOnly cookie, ends that session, and revokes its live connections
+// (every tab of this browser), which reconnect anonymous on their own: no `reauthenticate()` needed.
+export async function signOutWithCookie() {
+  const res = await fetch('/logout', { method: 'POST' });
+  if (!res.ok) throw new Error(`Sign-out failed (${res.status})`);
 }
 ```
 
@@ -466,13 +519,21 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result idempotently for its authorized opener until the opener view closes (so reconnects or retries after first read still succeed cleanly):
 
 ```ts
-import { hostService } from '@mrowr/desktop-common-ipc';
-import { capabilities, host } from '@/ipc';
+import { hostService, isRpcError } from '@mrowr/desktop-common-ipc';
+import { capabilities, host, lifecycle } from '@/ipc';
 
 async function openQuickAdd(signal: AbortSignal) {
   if (!capabilities.has(hostService, 'openView')) return openInPageModal();
   const { viewId } = await host.openView({ route: '/quick-add', target: 'dialog' });
-  return (await host.awaitViewClosed({ viewId }, { signal })).result;
+  for (;;) {
+    try {
+      return (await host.awaitViewClosed({ viewId }, { signal })).result;
+    } catch (err) {
+      // A dropped connection fails the wait with DISCONNECTED; the host still holds the result, so wait again
+      // (the next call queues until the client reconnects). Anything else, or a client that has closed, is final.
+      if (!isRpcError(err, 'DISCONNECTED') || lifecycle.state === 'closed') throw err;
+    }
+  }
 }
 
 // Inside /quick-add dialog:
@@ -480,7 +541,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached` (`'pagehide'` and `'navigated'` mean the plugin reloaded or navigated itself; `'childClosed'` means it closed on purpose), and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable). Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
+Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached` (`'pagehide'` and `'navigated'` mean the plugin reloaded or navigated itself; `'childClosed'` means it closed on purpose; `'removed'` means your own render removed the `<iframe>`), and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable), with a fair share per plugin (32 calls, 4 streams, 64 subscriptions at once; more simply wait) so a busy plugin never starves your app. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete, and **plugins must be single-page apps** (client-side routing only): a full navigation inside the iframe detaches the grant, and `PluginFrame` remounts the plugin at `src`:
 
 ```tsx
 import { useEffect, useRef, useState } from 'react';
