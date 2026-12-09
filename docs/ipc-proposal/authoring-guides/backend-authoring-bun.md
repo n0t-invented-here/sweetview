@@ -267,9 +267,10 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls are started by the router (from shell events, menus, jobs), not from inside a handler; to ask the view that is calling you, target `Target.view(userId, ctx.endpoint.viewId, { tenantId })`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
+// packages/core/src/reverse-calls.ts
 import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-common-ipc';
 
 export async function onMenuSave(router: Router, userId: string): Promise<boolean> {
@@ -301,10 +302,14 @@ Compose any combination of core services, host adapters, or dynamic plugins via 
 ```ts
 // packages/core/src/router.ts
 import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
+import type { AppDeps } from './deps'; // { authenticate, authDriver, todoRepo, storage, logger }
+import { makeAuthService } from './services/auth';
+import { makeFilesService } from './services/files';
+import { makeTodosService } from './services/todos';
 
 export function buildAppRouter(deps: AppDeps) {
   return createRouter({
-    authenticate: deps.authenticate, // returns Principal, Principal.anonymous(), or null (reject)
+    authenticate: deps.authenticate, // returns a principal object, Principal.anonymous(), or null (reject)
     onInternalError(err, meta, ctx) {
       const ref = crypto.randomUUID();
       deps.logger.error({ err, meta, ref, endpoint: ctx.endpoint }, 'Unhandled IPC error');
@@ -334,8 +339,13 @@ import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
 
-// Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle)
-const mediaServer = startDevMediaServer('./dev-workspace', { hostname: '127.0.0.1', port: 3001 });
+// Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle).
+// A stable signing secret keeps signed media URLs valid across `bun --watch` restarts.
+const mediaServer = startDevMediaServer('./dev-workspace', {
+  hostname: '127.0.0.1',
+  port: 3001,
+  signingSecret: process.env.DEV_MEDIA_SECRET ?? 'dev-only-secret',
+});
 
 const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
@@ -358,18 +368,23 @@ Bun.serve({
 *(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { httpServer, path: '/_ipc', allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node` so origin rejection returns HTTP `403` pre-upgrade.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
+Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie:
+
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 
+const APP_ORIGIN = 'https://app.example.com';
+const authDriver = createProdAuthDriver();
+
 const router = buildAppRouter({
   async authenticate(authCtx) {
     const s = await verifySession(authCtx.cookies, authCtx.helloAuth);
     return s ? { userId: s.userId, tenantId: s.orgId, roles: s.roles } : Principal.anonymous();
   },
-  authDriver: createProdAuthDriver(),
+  authDriver,
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
   storage: createS3Storage(process.env.S3_BUCKET!, 'https://media.example.com'), // isolated media origin
   logger: prodLogger,
@@ -377,8 +392,18 @@ const router = buildAppRouter({
 
 const wsHandler = createBunWsHandler(router, {
   // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth
-  allowedOrigins: ['https://app.example.com', ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
+  allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
 });
+
+// POST /login → HttpOnly session cookie (then the frontend calls `session.reauthenticate()`)
+async function login(req: Request): Promise<Response> {
+  if (req.headers.get('Origin') !== APP_ORIGIN) return new Response(null, { status: 403 }); // login CSRF guard
+  const { email, password } = (await req.json()) as { email: string; password: string };
+  const s = await authDriver.createSession(email, password);
+  if (!s) return new Response(null, { status: 401 });
+  const cookie = `sid=${s.sessionId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${s.maxAgeSeconds}`;
+  return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie } });
+}
 
 // Out-of-band revocations from webhooks/admin tools (v0.1 is single-replica; in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
 onSessionRevoked((userId, reason) => {
@@ -392,15 +417,23 @@ onListAccessRevoked((tenantId, userId, listId) => {
 
 Bun.serve({
   port: Number(process.env.PORT ?? 8080),
-  fetch: (req, server) => (new URL(req.url).pathname === '/_ipc' ? wsHandler.upgrade(req, server) : serveStaticFrontend(req)),
+  fetch: (req, server) => {
+    const { pathname } = new URL(req.url);
+    if (pathname === '/_ipc') return wsHandler.upgrade(req, server);
+    if (pathname === '/login' && req.method === 'POST') return login(req);
+    return serveStaticFrontend(req);
+  },
   websocket: wsHandler.websocket,
 });
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery:
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery.
+
+> **Runtime note:** `apps/desktop` runs on whatever JS runtime the desktop shell provides. If the shell is **Electron**, its main process is **Node**, not Bun, so `@my-app/core` must not import Bun-only modules directly: keep `bun:sqlite` (and similar) behind your repository and driver factories (`createSqliteTodoRepo` can pick `bun:sqlite` under Bun and a Node SQLite driver under Electron). The router itself runs unchanged on both.
 
 ```ts
+// apps/desktop/src/main.ts
 import { createDesktopShell } from '@some-shell/runtime';
 import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 
@@ -430,14 +463,17 @@ shell.start();
 
 ## 6. Testing (`bun test` — Zero Sockets)
 
-`createMemoryPair({ auth })` injects the test principal directly (bypassing `authenticate`, matching Rust's `MemoryPair::new(Principal)`):
+`createMemoryPair({ auth })` injects the test principal directly (bypassing `authenticate`, matching Rust's `MemoryPair::new(Principal)`). For reconnect, `reauthenticate()` and revocation tests, use `createMemoryPair({ origin, cookies })` (runs your real `authenticate()`) and pass the pair's factory, `createIpc({ transport: pair.connect })`:
 
 ```ts
+// packages/core/test/isolation.test.ts
 import { test, expect } from 'bun:test';
 import { createIpc } from '@mrowr/desktop-common-ipc';
 import { createMemoryPair } from '@mrowr/desktop-common-ipc/testing';
 import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
+// Your in-memory fakes; the repo enforces the same (tenantId, userId) ACLs as production
+import { createInMemoryTodoRepo, fakeAuthDriver, fakeStorage, silentLogger } from './test-fixtures';
 
 test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-tenant Bob do not', async () => {
   const router = buildAppRouter({
@@ -452,33 +488,38 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
   const alice2  = createMemoryPair({ auth: { userId: 'alice',   tenantId: 't1', roles: ['owner'] } });
   const charlie = createMemoryPair({ auth: { userId: 'charlie', tenantId: 't1', roles: ['guest'] } });
   const bob     = createMemoryPair({ auth: { userId: 'bob',     tenantId: 't2', roles: ['owner'] } });
-  for (const p of [alice1, alice2, charlie, bob]) p.mountServer(router);
+  const pairs = [alice1, alice2, charlie, bob];
+  for (const p of pairs) p.mountServer(router);
 
-  const tA1  = createIpc({ transport: alice1.clientTransport }).use(todosService);
-  const tA2  = createIpc({ transport: alice2.clientTransport }).use(todosService);
-  const tCh  = createIpc({ transport: charlie.clientTransport }).use(todosService);
-  const tBob = createIpc({ transport: bob.clientTransport }).use(todosService);
+  try {
+    const tA1  = createIpc({ transport: alice1.clientTransport }).use(todosService);
+    const tA2  = createIpc({ transport: alice2.clientTransport }).use(todosService);
+    const tCh  = createIpc({ transport: charlie.clientTransport }).use(todosService);
+    const tBob = createIpc({ transport: bob.clientTransport }).use(todosService);
 
-  const a2Lists: string[] = [];
-  const chLists: string[] = [];
-  await Promise.all([
-    tA2.on.listAdded({}, ({ list }) => a2Lists.push(list.name)).ready,
-    tCh.on.listAdded({}, ({ list }) => chLists.push(list.name)).ready,
-  ]);
+    const a2Lists: string[] = [];
+    const chLists: string[] = [];
+    await Promise.all([
+      tA2.on.listAdded({}, ({ list }) => a2Lists.push(list.name)).ready,
+      tCh.on.listAdded({}, ({ list }) => chLists.push(list.name)).ready,
+    ]);
 
-  const list = await tA1.createList({ name: 'Private' });
-  await router.flushSignals();
-  expect(a2Lists).toEqual(['Private']);
-  expect(chLists).toEqual([]);
+    const list = await tA1.createList({ name: 'Private' });
+    await router.flushSignals();
+    expect(a2Lists).toEqual(['Private']);
+    expect(chLists).toEqual([]);
 
-  const a2Items: string[] = [];
-  await tA2.on.listChanged({ listId: list.id }, (ev) => a2Items.push(ev.item.text)).ready;
-  await expect(tCh.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
-  await expect(tBob.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const a2Items: string[] = [];
+    await tA2.on.listChanged({ listId: list.id }, (ev) => a2Items.push(ev.item.text)).ready;
+    await expect(tCh.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(tBob.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
-  await tA1.addItem({ listId: list.id, text: 'Secret' });
-  await router.flushSignals();
-  expect(a2Items).toEqual(['Secret']);
+    await tA1.addItem({ listId: list.id, text: 'Secret' });
+    await router.flushSignals();
+    expect(a2Items).toEqual(['Secret']);
+  } finally {
+    for (const p of pairs) p.close();
+  }
 });
 ```
 
@@ -487,7 +528,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 ## 7. Rules & Anti-Patterns
 
 - **DO** keep service contracts independent (`defineService(name, { version: 1, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
-- **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`).
+- **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER` from a reachable view means unguarded).
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit, and avoid tight unbounded `emit` loops exceeding the `4 MiB` slow-consumer disconnect budget.

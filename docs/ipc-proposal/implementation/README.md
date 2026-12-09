@@ -10,9 +10,9 @@ A small, buildable blueprint for the authoring surface in [`../authoring-guides/
 
 | Document | Covers |
 | :--- | :--- |
-| **[wire-and-transport.md](./wire-and-transport.md)** | 5-member `Transport` SPI and adapters (WebSocket, JS desktop shell channel, iframe `MessagePort`, `MemoryPair`); plain-JSON messages plus one binary `0x01` chunk frame; 7-op `ctrl`; `JSON.parse` + Zod 4 `decode` validation; per-direction opaque IDs; one FIFO outbound writer with a server slow-consumer cap; the single-terminal-frame rule for every operation; receiver-announced stream windows; handshake, reconnect, `reauthenticate()`, `ipc.close()`, revocation, and deep links; independent native connections; `MediaRouter` HTTP semantics |
-| **[contracts-and-codegen.md](./contracts-and-codegen.md)** | `defineService` + allowlist Zod 4 walker + wire schemas run through Zod 4 `decode`/`encode` + `t.*` helpers, `ResourceHandle` + canonical `hostService`, error-code rules (domain `details` validated and encoded on the server), typed inference, internal `deriveServiceDesc`; Rust macro and `export-ts` sections for the Rust track |
-| **[runtime-ts-bun.md](./runtime-ts-bun.md)** | TS-native concurrency invariants; client (`createIpc`, `ipc.use`, `ipc.close`, streams, signals, reverse-call handlers with `signal`, bridges, React hooks + `useSyncedResource`); VS Code-style parent-side iframe proxy; `Router` public types (`AuthInfo`, `Principal`, `Ctx`, `Target`, `Router` incl. out-of-handler `emit`); `/host` (`MediaRouter.handle(Request)`, `FileGrants`, `DialogResultStore`, `DeepLinkQueue`, `createHostService`); `-ws` (Bun, Node, dev media); `-webview` (`ShellHost`, `mountIpc`, preload contract); testing utilities |
+| **[wire-and-transport.md](./wire-and-transport.md)** | 5-member `Transport` SPI and adapters (WebSocket, JS desktop shell channel, iframe `MessagePort`, `MemoryPair`); plain-JSON messages plus one binary `0x01` chunk frame; 6-op `ctrl`; `JSON.parse` + Zod 4 `decode` validation; per-direction opaque IDs; one FIFO outbound writer with inbound pushback and a server slow-consumer cap on unsolicited frames; the single-terminal-frame rule for every operation; one fixed 16-chunk stream window; handshake, reconnect, `reauthenticate()`, `ipc.close()`, revocation, and ack-free deep links; independent native connections; `MediaRouter` HTTP semantics |
+| **[contracts-and-codegen.md](./contracts-and-codegen.md)** | `defineService` + allowlist Zod 4 walker + wire schemas run through Zod 4 `decode`/`encode` + `t.*` helpers, `ResourceHandle` + canonical `hostService`, error-code rules (domain `details` validated and encoded on the server), typed inference; Rust macro, `export-ts` and M5-only `deriveServiceDesc` sections for the Rust track |
+| **[runtime-ts-bun.md](./runtime-ts-bun.md)** | TS-native concurrency invariants; client (`createIpc`, `ipc.use`, `ipc.close`, streams, signals, reverse-call handlers with `signal`, bridges, React hooks + `useSyncedResource`); VS Code-style parent-side iframe proxy; `Router` public types (`AuthInfo`, `Principal`, `Ctx`, `Target`, `Router` incl. out-of-handler `emit`); `/host` (`MediaRouter.handle(Request)`, `FileGrants`, the `shellSeamOf` router seam, `DialogResultStore`, `DeepLinkQueue`, `createHostService`); `-ws` (Bun, Node, dev media); `-webview` (`ShellHost`, `mountIpc`, preload contract); testing utilities |
 | **[conformance-and-milestones.md](./conformance-and-milestones.md)** | Golden vectors, test matrix, guide-snippet compile harness, and Bun-first roadmap M0 → M4 with an early M3a shell-runtime spike. The Rust-track milestones appear only as a summary |
 | **[runtime-rust.md](./runtime-rust.md)** | Rust track (M5 → M7). Maintained separately |
 
@@ -26,11 +26,11 @@ A small, buildable blueprint for the authoring surface in [`../authoring-guides/
 | Server push | Parameterized topic subscriptions that are authorized once and replayed after reconnect | tRPC subscriptions, Socket.IO rooms |
 | Reconnect & auth | Infinite jittered backoff; `authProvider()` runs on **every** connect; `reauthenticate()` = disconnect + reconnect | Socket.IO `auth` callback, tRPC `wsLink` `connectionParams` |
 | Liveness | Bun `idleTimeout`/`sendPings`, `ws` ping interval, plus an app-level heartbeat for browsers | Bun docs, `ws` README heartbeat pattern, Socket.IO ping |
-| Bulk data | Per-stream chunk credit with a receiver-announced window (4 × 64 KiB in-process, 32 × 64 KiB on WS). Adapters add no byte-credit layer | HTTP/2 flow control (simplified: a fixed per-transport initial window); Electron/Tauri/VS Code `postMessage` add no credit layer |
+| Bulk data | Per-stream chunk credit with one fixed window (16 × 64 KiB = 1 MiB) on every transport. Adapters add no byte-credit layer | HTTP/2 flow control (simplified: a fixed window, nothing announced); Electron/Tauri/VS Code `postMessage` add no credit layer |
 | Desktop channel | JS-level `ShellHost`: one independent message channel per `connect()` + a Fetch-style protocol handler | Electron `MessageChannelMain` + `protocol.handle`, Tauri 2 `postMessage` + custom-scheme `fetch()` |
-| Media | `MediaRouter.handle(Request): Promise<Response>` with `Range`, signed short-lived URLs, `realpath` containment | Electron `protocol.handle`, Tauri `asset:` protocol, S3 presigned URLs |
+| Media | `MediaRouter.handle(Request): Promise<Response>` with `Range`, signed URLs (view-bound grants live as long as the grant; root URLs expire), attachment downloads, `realpath` containment | Electron `protocol.handle`, Tauri `asset:` protocol, S3 presigned URLs |
 | Iframe plugins | Parent-side proxy on a `MessagePort`. Allowed ops are re-issued through the parent's own client | VS Code webview `postMessage` bridge |
-| Deep links | Buffered until the first `ready`; acked by `seq` from any of the view's connections; unacked links replayed on the next `ready`; the client dedupes by `seq` | Electron `open-url`, Tauri deep-link `onOpenUrl` + `getCurrent()` |
+| Deep links | Cold-start links held until the first `ready`; warm links sent at once to the focused (else most recently readied) view; the client holds links until its first listener. No acks, sequence numbers or replay | Electron `open-url`, Tauri deep-link `getCurrent()` + `onOpenUrl` |
 | Dialog results | Host keeps the terminal result for the opener; window closes after the handler returns | Electron `event.reply` + `win.close()` |
 
 ---
@@ -44,7 +44,7 @@ A small, buildable blueprint for the authoring surface in [`../authoring-guides/
 | **Validation** | `JSON.parse` (throw → protocol error) → envelope shape check (fail → protocol error) → Zod 4 `decode` of the wire schemas `defineService` derives (fail → `INVALID_INPUT` for that op only). `t.json()` values depth-checked (≤ 64) after parsing | No hand-written lexer and no bespoke codec compiler. Malformed payloads fail one operation, never the connection |
 | **IDs** | Per-direction opaque monotonic IDs. `call`/`cancel` use the sender's ID space, `reply` uses the receiver's, all `stream_*`/`sub_*` use the client's. An open reusing an active ID is a protocol error. Continuations for unknown IDs are ignored | Same rule as JSON-RPC/tRPC. No parity bits, no high-water tracking |
 | **One terminal frame per op** | The callee always sends exactly one terminal frame (`reply` / `stream_end` / `sub_ack(ok=false)` / `sub_close`), **even after `cancel`**. The caller rejects locally at once (`CANCELLED`) but holds its concurrency permit until the terminal frame arrives or the connection closes | One concurrency counter per connection. Honest unmount storms never hit `RATE_LIMITED`, and no detached-task accounting is needed |
-| **Flow control** | Stream credit (receiver window: 4 chunks in-process, 32 on WS, replenished half a window at a time) + concurrency caps (128 calls / 16 streams / 256 subs) + one FIFO outbound writer. Only stream chunk pumps and client opens wait at `DATA_HIGH_WATER = 2 MiB`; every other frame, server replies included, is enqueued at once, and the server closes at `OUTBOUND_HARD_LIMIT = 4 MiB` (WS slow-consumer policy) | One mechanism per problem, and one bound for every queued server frame. In-process shells never trip the slow-consumer close because their adapters never queue |
+| **Flow control** | Stream credit (fixed 16-chunk window, replenished 8 at a time) + concurrency caps (128 calls / 16 streams / 256 subs) + one FIFO outbound writer. Stream chunk pumps and client opens wait at `DATA_HIGH_WATER = 2 MiB`, and above it the server defers new inbound opens (TCP-style pushback). Every other frame is enqueued at once; the server closes only when **unsolicited** frames (events, reverse calls) exceed `OUTBOUND_HARD_LIMIT = 4 MiB` (WS slow-consumer policy) | One mechanism per problem. Replies the client asked for are bounded by the caps and pushback, so a slow link reloading big snapshots is never disconnected. In-process shells never trip the slow-consumer close because their adapters never queue |
 | **Session continuity** | Continuity = `(tenantId, userId)` equality with the last welcomed principal. Continuous → replay subscriptions and flush queued calls. Changed → fail every queued call, close subscriptions with `UNAUTHENTICATED`, and fire `session.on.change`. `sessionRevoked` fires `session.on.change` (to `null`) and clears the baseline, so the next `welcome` starts fresh and `on.revoked` never fires twice. `useSyncedResource` restarts itself | Survives server restarts and `bun --watch`, and stops queued work from crossing accounts without per-call principal tags |
 | **Revocation fence** | `router.revokeSessions` records `revokedAt` per `userId`. A handshake whose `authenticate()` started before a matching revocation is refused (closed without `welcome`). Entries are pruned after `HANDSHAKE_TIMEOUT` | Closes the authenticate-vs-logout race with one bounded `Map` |
 | **Iframes** | `ipc.attachIframe` runs a proxy on the adopted port that answers the child's handshake locally, re-issues allowed calls, streams and subscriptions through the parent's own `IpcClient`, and relays the parent's reconnects (`port_ctrl reconnected`). The child runs no handshake or sub-ack timers; `detached` is its terminal signal. The server never sees iframes | Deletes `cid`, child server buckets, ID rewriting and resume barriers. The trust boundary is unchanged, because the parent already holds every capability it grants |
@@ -59,7 +59,7 @@ A small, buildable blueprint for the authoring surface in [`../authoring-guides/
 spec/
   vectors/
     codec/wire/            # M0: JSON frames, 0x01 binary, envelope rules, int53/int64/f64/json, Unicode, TopicKey
-    codec/ts-contracts/    # M0: Zod 4 walker, defaults, error codes, deriveServiceDesc
+    codec/ts-contracts/    # M0: Zod 4 walker, wire schemas (incl. omitted defaults), error codes
     runtime/               # M1: op lifecycles (call/stream/sub/reverse call) as transcript fixtures
 ts/packages/
   ipc/                     # @mrowr/desktop-common-ipc (ESM-only; peerDeps: zod, optional react; root = Web APIs only)
@@ -69,9 +69,9 @@ ts/packages/
     src/client/            # createIpc, ipc.use, call/stream/sub/reverse-call mux, bridges, iframe proxy (M4)
     src/router/            # createRouter, createService, middleware, TopicRegistry, Target, Principal, attachConnection
     src/helpers/           # RpcError, isRpcError, fromReadableStream, abortable
-    src/host/              # /host subpath: MediaRouter [M2], FileGrants [M2], DialogResultStore, DeepLinkQueue, createHostService [M3b]
+    src/host/              # /host subpath: shellSeamOf [M1], MediaRouter [M2], FileGrants [M2], DialogResultStore, DeepLinkQueue, createHostService [M3b]
     src/react/             # /react subpath: useSyncedResource, useCapability, useSession, useLifecycleState, useEndpoint
-    src/testing/           # /testing subpath: createMemoryPair, createMemoryTransportFactory, createMockRouter, FakeShellViewTracker, deriveServiceDesc
+    src/testing/           # /testing subpath: createMemoryPair, createMockRouter, FakeShellViewTracker
   ipc-ws/                  # @mrowr/desktop-common-ipc-ws (server-only)
     src/bun.ts             # createBunWsHandler
     src/node.ts            # mountNodeWsServer
@@ -79,7 +79,7 @@ ts/packages/
     src/origin.ts          # default-deny Origin allowlist, Cookie parser
   ipc-webview/             # @mrowr/desktop-common-ipc-webview (desktop shell-only, pure TS) [M3b]
     src/shell-host.ts      # ShellHost + DesktopShell types, mountIpc
-    src/preload/           # preload helpers: connect() factory, bootFatal forwarding; one-shot fetch binary path only if M3a picks a text-only runtime
+    src/preload/           # preload helpers: connect() factory, bootFatal forwarding
     src/adapters/<runtime>.ts  # reference ShellHost adapter for the runtime chosen in M3a
 tests/
   guide-snippets/          # M1+: extracted authoring-guide snippets + ambient stubs, `tsc --noEmit`
@@ -95,9 +95,11 @@ tests/
 - **Server-aware iframe multiplexing.** Iframes are a client-side proxy concern.
 - **Bespoke native channels** (shared-memory rings, multi-endpoint HTTP tunnels) and raw-pointer `bun:ffi` shell bindings.
 - **Hand-written JSON pre-scanners and bespoke codec compilers.** `JSON.parse` + Zod 4 `decode`/`encode` only.
-- **The one-shot `fetch()` binary bridge**, unless M3a selects a text-only shell runtime. Electron's channel carries binary natively.
+- **A side-channel binary bridge** (one-shot `fetch()` uploads/downloads). Electron's channel carries binary natively; if M3a selects a text-only shell runtime, its adapter base64-wraps binary frames on the same ordered channel.
 - **Detached-execution accounting, grace windows, orphan-task fuses.** These are replaced by the single-terminal-frame rule.
-- **Deep-link nack, retry timers, poison eviction, callback timeouts, per-connection ack scoping.** These are replaced by replay on the next `ready` and client `seq` dedupe.
+- **Deep-link acks, sequence numbers, replay, dedupe, nacks and retry timers.** Electron and Tauri have none: cold-start links wait for the first `ready`, warm links go straight to the focused view.
+- **Announced or per-transport stream windows, per-child iframe caps, dialog-count caps and result-retention timers, media URL generation counters.** One fixed window, the normal caps, opener-lifetime results and never-retargeted IDs cover them.
+- **Shell hooks on the public `Router`.** `mountIpc` reaches them through `shellSeamOf(router)`.
 - **Per-call principal tags on queued work.** An identity change simply fails the queue.
 - **Media FD caches, lease pools, FIFO-safe `O_NONBLOCK` opens, `(dev, ino)` root pinning.** Roots are trusted workspace directories, `realpath` containment + `isFile()` per request.
-- **Linux desktop (WebKitGTK), mobile shells for Bun** (mobile uses the Rust track), **multi-replica pub/sub brokers**, **duplex streams**, **typed (non-byte) stream items** (use signals), **DTO-embedded binary**, **app-tunable windows/frame sizes** (windows are fixed per transport class), **transparent call replay across reconnects** (in-flight calls fail with retryable `DISCONNECTED`).
+- **Linux desktop (WebKitGTK), mobile shells for Bun** (mobile uses the Rust track), **multi-replica pub/sub brokers**, **duplex streams**, **typed (non-byte) stream items** (use signals), **DTO-embedded binary**, **app-tunable windows/frame sizes** (one fixed window), **transparent call replay across reconnects** (in-flight calls fail with retryable `DISCONNECTED`).

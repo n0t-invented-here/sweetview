@@ -29,7 +29,7 @@ export interface Transport {
 
 | Adapter | `send()` → `false` | `onDrain` | Liveness |
 | :--- | :--- | :--- | :--- |
-| **Bun server WS** (`-ws/bun`) | `ws.send()` returns `-1` (frame enqueued, backpressure; `backpressureLimit = 2 MiB`). A return of `0` (dropped) closes the socket | Bun `drain(ws)` | Bun built-ins `idleTimeout: 120` + `sendPings: true`, plus app `heartbeat` (§2) |
+| **Bun server WS** (`-ws/bun`) | `ws.send()` returns `-1`: Bun enqueued the frame but could not write all of it (backpressure). Bun's `backpressureLimit` is set to `OUTBOUND_HARD_LIMIT` (4 MiB). The writer stops at the first `-1` and resumes only below `DATA_HIGH_WATER`, so Bun's buffer stays under 2 MiB + one 1 MiB frame and a legal frame is never dropped. A return of `0` (dropped, which Bun does only above `backpressureLimit`) is a bug guard: it closes the socket | Bun `drain(ws)`, but the adapter fires `onDrain` only once `ws.getBufferedAmount() < DATA_HIGH_WATER` (a partial drain keeps waiting for the next `drain`) | Bun built-ins `idleTimeout: 120` + `sendPings: true`, plus app `heartbeat` (§2) |
 | **Node server WS** (`-ws/node`) | `ws.bufferedAmount >= DATA_HIGH_WATER` after send | `ws.send(data, cb)` completion brings `bufferedAmount < DATA_HIGH_WATER / 2` | `ws` README heartbeat: `ping` every 30 s, terminate if no `pong` before the next tick; app `heartbeat` |
 | **Browser WS client** (root) | `socket.bufferedAmount >= DATA_HIGH_WATER` | 50 ms poll until `< DATA_HIGH_WATER / 2` | No server frame for 75 s of *active* time → treat the socket as dead and reconnect. The silence clock resets on `visibilitychange` and on timer jumps > 5 s, so sleeping laptops and background tabs are not closed spuriously |
 | **Desktop shell channel** (`-webview`) | Never | Never fires | Document navigation, unload or renderer crash closes the document's transports (shell events) |
@@ -48,10 +48,10 @@ Adapters that never return `false` copy Electron `MessagePort`, Tauri IPC and VS
 | :--- | :--- | :--- |
 | `MAX_FRAME_BYTES` | `1 MiB` | Max text frame (UTF-8 bytes) or binary frame. WS servers set `maxPayloadLength`/`maxPayload` to this |
 | `CHUNK_SIZE` | `64 KiB` | Max stream chunk payload |
-| `STREAM_WINDOW` | `4` chunks (shell channel, iframe port, `MemoryPair`) / `32` chunks (WS) | The **receiver's** per-stream window, fixed per transport class and announced on the wire (`stream_open.win` for `s2c`, the first `stream_credit` for `c2s`). Wire range `1..=64`. The receiver grants `max(1, ⌊win / 2⌋)` more after its consumer takes that many |
+| `STREAM_WINDOW` | `16` chunks (1 MiB) | Per-stream receive window, one fixed constant on every transport (nothing is announced on the wire). The sender of `s2c` data starts with 16 credits; a `c2s` sender's first credit is the server's `stream_credit(16)`. The receiver grants `8` more after its consumer takes 8 chunks. ~10 MiB/s at 100 ms RTT |
 | `MAX_CALLS` / `MAX_STREAMS` / `MAX_SUBS` | `128` / `16` / `256` | Concurrent ops per connection (clients queue locally above these) |
-| `DATA_HIGH_WATER` | `2 MiB` | Writer level above which stream chunk pumps and client opens wait (§5) |
-| `OUTBOUND_HARD_LIMIT` | `4 MiB` | Server writer level that closes the connection (slow consumer, §5) |
+| `DATA_HIGH_WATER` | `2 MiB` | Writer level above which stream chunk pumps and client opens wait, and the server defers new inbound opens (§5) |
+| `OUTBOUND_HARD_LIMIT` | `4 MiB` | Queued **unsolicited** server frames (events, reverse calls, `ctrl`) that close the connection (slow consumer, §5); also Bun's `backpressureLimit` |
 | `MAX_JSON_DEPTH` | `64` | Max nesting inside any `t.json()` value |
 | `HANDSHAKE_TIMEOUT` | `10 s` | Transport open → `welcome` (server); connect attempt incl. `authProvider()` (client). Disabled on `MemoryPair` and in iframe children (the parent proxy's own client enforces it on the real connection, and `detached` is the child's terminal signal) |
 | `SUB_ACK_TIMEOUT` | `10 s` | Client-side wait for `sub_ack`, identical for first and replayed `sub_open`. Disabled in iframe children for the same reason |
@@ -62,13 +62,13 @@ Adapters that never return `false` copy Electron `MessagePort`, Tauri IPC and VS
 | `t` | Dir | Fields | Semantics |
 | :--- | :--- | :--- | :--- |
 | `hello` | C→S | `{ t, proto: 1, docId, auth? }` | First and only client frame before `welcome`. `docId`: 1–64 printable ASCII, generated with `crypto.getRandomValues()` (works in non-secure contexts). **Authority:** when the host assigns the endpoint (`PeerMeta.endpoint` on shells and `MemoryPair`), its `docId` is authoritative and `hello.docId` is ignored; on WS (no `PeerMeta.endpoint`) the router uses `hello.docId`. `welcome.endpoint.docId` always carries the `docId` the router uses for `onReady`, `revealView` and targeting. `auth` is the `authProvider()` result with `null`/`undefined` entries removed |
-| `welcome` | S→C | `{ t, proto: 1, ok: true, endpoint, session, services }` / `{ t, proto: 1, ok: false, error }` | `proto !== 1` → `ok: false, VERSION_MISMATCH` then close. `authenticate()` returning `null` → `ok: false, UNAUTHENTICATED` then close |
-| `ctrl` | per op | `{ t, op, ... }` | 7 ops below; valid only after `welcome(ok=true)` |
+| `welcome` | S→C | `{ t, proto: 1, ok: true, endpoint, session, services }` / `{ t, proto: 1, ok: false, error }` | `proto !== 1` → `ok: false, VERSION_MISMATCH` then close. `authenticate()` returning `null` → `ok: false, UNAUTHENTICATED` then close. `authenticate()` throwing or rejecting → logged, and the transport closes **without** `welcome`, so the client retries with backoff (§7) instead of entering terminal `closed` |
+| `ctrl` | per op | `{ t, op, ... }` | 6 ops below; valid only after `welcome(ok=true)` |
 | `call` | both | `{ t, id, s, v, m, i? }` | `i` omitted for zero-input calls |
 | `reply` | both | `{ t, id, ok: true, o? }` / `{ t, id, ok: false, e }` | Terminal for `call` and `c2s` streams, and for a rejected `stream_open`. `o` omitted for unit output |
 | `cancel` | both | `{ t, id }` | Caller requests cancellation of its own `call` or stream |
-| `stream_open` | C→S | `{ t, id, dir: 's2c' \| 'c2s', s, v, m, i?, win? }` | `s2c`: `win` is the client's receive window (absent → 4), and the server starts with `win` credits. `c2s`: no `win`; the client sends nothing more for this stream until the server's first `stream_credit` |
-| `stream_credit` | both | `{ t, id, chunks: 1..=64 }` | Receiver grants credit. The server's first `c2s` grant sets that stream's window. Outstanding credit above the stream's window is a protocol error |
+| `stream_open` | C→S | `{ t, id, dir: 's2c' \| 'c2s', s, v, m, i? }` | `s2c`: the server starts with `STREAM_WINDOW` (16) credits. `c2s`: the client sends nothing more for this stream until the server's first `stream_credit` |
+| `stream_credit` | both | `{ t, id, chunks: 1..=16 }` | Receiver grants credit. Outstanding credit above `STREAM_WINDOW` is a protocol error |
 | `stream_end` | both | `{ t, id, e? }` | Clean EOF (no `e`) from either sender; server `s2c` error (`e`). Terminal for `s2c`. A client `stream_end` with `e` is a protocol error |
 | `sub_open` | C→S | `{ t, id, s, v, n, topic }` | Subscribe to signal `n` with typed `topic` |
 | `sub_ack` | S→C | `{ t, id, ok: true }` / `{ t, id, ok: false, e }` | `ok: false` is terminal |
@@ -81,8 +81,7 @@ Adapters that never return `false` copy Electron `MessagePort`, Tauri IPC and VS
 | :--- | :--- | :--- | :--- |
 | `ready` | C→S | — | Sent by `lifecycle.ready()` and automatically re-sent on every reconnect once called. **The router always answers `readyAck`**, with or without shell hooks installed |
 | `readyAck` | S→C | — | Resolves `lifecycle.ready()` |
-| `deepLink` | S→C | `{ seq, route: { path, query, hash } }` | `seq` is a positive safe integer per view; route strings ≤ 4096 UTF-8 bytes |
-| `deepLinkAck` | C→S | `{ seq }` | All `on.deepLink` listeners resolved. The host removes `seq` from that view's queue, whichever of the view's connections sent it |
+| `deepLink` | S→C | `{ route: { path, query, hash } }` | Route strings ≤ 4096 UTF-8 bytes. Fire-and-forget, like Electron `open-url` (§7) |
 | `appState` | S→C | `{ state: 'active' \| 'background' \| 'suspended' }` | App lifecycle |
 | `sessionRevoked` | S→C | `{ reason }` | Best-effort notice before the server closes the connection (`reason` ≤ 256 bytes) |
 | `heartbeat` | S→C | — | WS only, sent after 30 s without other server frames |
@@ -105,10 +104,10 @@ Non-zero bytes 1..4, unknown kind, 0-byte or > 65,536-byte payload → protocol 
 
 ### Three layers, three dispositions
 1. **`JSON.parse(text)`.** Any throw, including engine `RangeError` on absurd nesting inside the 1 MiB cap, is a **protocol error** that closes the connection.
-2. **Envelope check:** `t` is known; `id` is an integer `1..=0xFFFF_FFFF` where required; `s`/`m`/`n`/`op` are strings; `v` is an integer `1..=0xFFFF_FFFF`; `ok` is a boolean; `e` has the `RpcError` shape; `chunks` and `win` are integers in `1..=64`; and the frame is legal in the current phase (§4). A failure is a **protocol error**.
+2. **Envelope check:** `t` is known; `id` is an integer `1..=0xFFFF_FFFF` where required; `s`/`m`/`n`/`op` are strings; `v` is an integer `1..=0xFFFF_FFFF`; `ok` is a boolean; `e` has the `RpcError` shape; `chunks` is an integer in `1..=16`; and the frame is legal in the current phase (§4). A failure is a **protocol error**.
 3. **Payload codec:** `i`, `o`, `topic`, `p` and `e.details` are decoded by the operation's **contract codec**, i.e. Zod 4 `decode` over the wire schemas `defineService` derives (contracts §2). It rejects unknown keys, non-finite numbers, ill-formed strings (`!str.isWellFormed()`), out-of-range integers and `t.json()` values deeper than 64. Requests fail **only that operation** with `INVALID_INPUT`. On the client, a reply that fails decoding rejects that call with `INTERNAL` (logged), and an event that fails decoding is dropped (logged).
 
-Outbound payloads are encoded by the same codec (Zod 4 `encode`) and then `JSON.stringify`'d. A frame larger than `MAX_FRAME_BYTES` is never sent, and the outcome is the same in every component:
+Outbound payloads are encoded by the operation's **encode** wire schema (Zod 4 `encode`; an omitted `.default()` field stays omitted and the receiver's `decode` applies the default, contracts §2) and then `JSON.stringify`'d. A frame larger than `MAX_FRAME_BYTES` is never sent, and the outcome is the same in every component:
 - **Caller-side** (a client call or stream input, a `sub_open` topic, an `emit`/`emitTo`/`router.emit` payload, a `callClient` input): that operation rejects locally with `PAYLOAD_TOO_LARGE`.
 - **Callee-side** (a handler's reply or `s2c` error, a client reverse-call handler's reply): it is an internal error. The server routes it through `onInternalError` and sends the returned `RpcError` (normally `INTERNAL`); a client reverse-call reply is replaced by `INTERNAL`.
 
@@ -116,7 +115,7 @@ Nothing that would kill the peer connection is ever sent.
 
 ### Value rules
 - **`int53`:** JSON integer; decode checks `Number.isSafeInteger`.
-- **`int64`:** canonical decimal string matching `/^-?(?:0|[1-9][0-9]*)$/` within `[-2^63, 2^63-1]` (no leading zeros, `-0`, `+`, whitespace or trailing newline). It decodes to `bigint` and encodes from `bigint`, **in both directions and in domain error `details`**.
+- **`int64`:** canonical decimal string matching `/^(?:0|-?[1-9][0-9]*)$/` within `[-2^63, 2^63-1]` (no leading zeros, `-0`, `+`, whitespace or trailing newline). It decodes to `bigint` and encodes from `bigint`, **in both directions and in domain error `details`**.
 - **`f64`:** finite JSON number. `-0` is encoded as `0`.
 - **`json` (`t.json()`):** any finite JSON value, depth ≤ 64, no `__proto__` keys, IEEE-754 double semantics (exact 64-bit integers must use `t.int64()`). Forbidden inside signal topics.
 - **Strings:** well-formed UTF-16 on both encode and decode.
@@ -146,8 +145,9 @@ Nothing that would kill the peer connection is ever sent.
 Each connection has **one FIFO writer** in front of `transport.send()`. Frames enter it in the order they are produced. While the transport is backpressured (`send()` returned `false` and `onDrain` has not fired) the writer holds them and counts `queuedBytes` (frame byte length).
 - **Only producers that can pause wait.** Stream chunk pumps (both directions) wait *before producing* each chunk while the transport is backpressured or `queuedBytes ≥ DATA_HIGH_WATER`. On the client, `call` and `stream_open` opens wait the same way (their caller is already awaiting). After the wait the task re-checks `signal.aborted` and connection state. **ID allocation, pending-map registration and enqueue then happen in the same synchronous turn**, so IDs reach the wire in increasing order.
 - **Everything else is enqueued immediately:** server replies, signal events, server→client calls, `hello`, `welcome`, `ctrl`, `sub_*`, `cancel`, `stream_credit` and `stream_end`. A `stream_end` is produced by its stream's own pump after the last chunk, so FIFO keeps it behind them.
-- **Slow consumer (server):** if `queuedBytes` would exceed `OUTBOUND_HARD_LIMIT` (4 MiB), the server closes the connection. This one limit bounds *every* queued server frame, replies included. The client reconnects and its live views resync (`useSyncedResource` reloads). This can only happen on WS peers that stop reading, because non-network adapters never queue. Clients never self-close: their opens and chunks wait, and everything else they enqueue immediately (cancels, credits, reverse-call replies) is bounded by the concurrency caps.
-- **Stream credit:** a sender may have at most `win` unacknowledged chunks per stream (`STREAM_WINDOW`, §2). The receiver queues ≤ `win` chunks and grants `max(1, ⌊win / 2⌋)` more after its consumer takes that many. Per-stream memory is `win × 64 KiB` per direction: 256 KiB in-process and 2 MiB on WS, where the larger window keeps a 100 MiB SaaS upload at ~2 MiB per round trip instead of 256 KiB. A server's worst case is `MAX_STREAMS × 2 MiB = 32 MiB` of upload buffers per WS connection, reached only while its handlers stop reading.
+- **Inbound pushback (server):** while `queuedBytes ≥ DATA_HIGH_WATER`, the server **defers dispatching newly received opens** (`call`, `stream_open`, `sub_open`) until the writer drains, as TCP stops reading. Deferred opens count toward the concurrency caps from receipt. Continuations (`cancel`, `stream_credit`, `0x01`, `stream_end`, `sub_close`) are always processed at once.
+- **Slow consumer (server):** the writer also counts `unsolicitedBytes`, the queued bytes of frames the client did not ask for: `sub_event`, server→client `call` and `ctrl`. If they would exceed `OUTBOUND_HARD_LIMIT` (4 MiB), the server closes the connection; the client reconnects and its live views resync (`useSyncedResource` reloads). Frames that answer the client's own operations (`reply`, `stream_end`, `sub_ack`, `sub_close`, `welcome`) never trigger the close: they are bounded by the concurrency caps and by inbound pushback. A dashboard that reloads ten 1 MiB snapshots over a slow link is therefore never disconnected, and its reconnect cannot livelock. The close can only happen on WS peers that stop reading, because non-network adapters never queue. Clients never self-close: their opens and chunks wait, and everything else they enqueue immediately (cancels, credits, reverse-call replies) is bounded by the concurrency caps.
+- **Stream credit:** a sender may have at most `STREAM_WINDOW` (16) unacknowledged chunks per stream (§2). The receiver queues ≤ 16 chunks and grants 8 more after its consumer takes 8. Per-stream memory is 1 MiB per direction on every transport, which keeps a 100 MiB SaaS upload at ~1 MiB per round trip. A server's worst case is `MAX_STREAMS × 1 MiB = 16 MiB` of upload buffers per connection, reached only while its handlers stop reading.
 - **Concurrency caps** (`MAX_CALLS`, `MAX_STREAMS`, `MAX_SUBS`) are counted from open until the **terminal frame** (§6), or for subscriptions until the client unsubscribes. Clients queue locally above them and honor `signal`/`timeoutMs`. A server that receives an open over the cap replies `RATE_LIMITED`. A conforming client never triggers it, except through the subscription churn described in §6.
 
 ---
@@ -167,17 +167,19 @@ The server therefore never needs detached-task budgets, grace windows or orphan 
 On disconnect, every pending operation on both sides settles locally (`DISCONNECTED`, retryable). Handlers still running on the server have their `signal` aborted, and their results are discarded.
 
 ### Call
-`call` → middleware → capability → input codec → handler → `reply`. Default `timeoutMs` is **none**: calls wait for the reply, an abort, or a disconnect. Long polls such as `awaitViewClosed` rely on this. On timeout the client sends `cancel` and rejects with `TIMEOUT`.
+`call` → middleware → capability → input codec → handler → `reply`. Default `timeoutMs` is **none**: calls wait for the reply, an abort, or a disconnect, and while the client is offline or reconnecting they wait in its queue (Socket.IO's send buffer). Long polls such as `awaitViewClosed` rely on this. On timeout the client sends `cancel` and rejects with `TIMEOUT`.
+
+For streams, `timeoutMs` bounds only the **open**: from the call until the first frame for that stream arrives (`s2c`: a chunk, `stream_end` or `reply(ok=false)`; `c2s`: the first `stream_credit` or `reply`). It never cuts off a long transfer; use `signal` for that.
 
 ### `s2c` stream (download)
-- The client opens **lazily on the first `next()`** and takes 1 of 16 local stream permits, queuing above that. `stream_open.win` carries the client's receive window.
+- The client opens **lazily on the first `next()`** and takes 1 of 16 local stream permits, queuing above that.
 - If the open fails, the server sends `reply(ok=false, e)` and the first `next()` rejects.
 - The server pumps the handler's `AsyncIterable` in slices of at most 64 KiB, skipping empty slices. It pauses at 0 credit or while the writer is above `DATA_HIGH_WATER`, and enforces `maxBytes`. It ends with `stream_end` (clean) or `stream_end { e }` (error, sanitized by `onInternalError`). A generator that throws before its first yield also ends with `stream_end { e }`.
 - If the client breaks out of `for await`, aborts, or times out, it sends `cancel`. The server stops pumping, aborts `ctx.signal`, calls `iterator.return?.()` (errors swallowed), then sends `stream_end { e: CANCELLED }`.
-- The client releases its permit on the terminal frame: `stream_end`, or `reply(ok=false)` for a failed open. Up to `win` chunks buffered before a clean `stream_end` are still delivered.
+- The client releases its permit on the terminal frame: `stream_end`, or `reply(ok=false)` for a failed open. Up to 16 chunks buffered before a clean `stream_end` are still delivered.
 
 ### `c2s` stream (upload)
-- The client sends `stream_open` and then **nothing more for that stream until the server's first `stream_credit`**, even for a 0-byte upload. The server runs the open pipeline, sends `stream_credit(win)` (which sets the window) and calls the handler with an `IncomingStream` (`AsyncIterable<Uint8Array>`).
+- The client sends `stream_open` and then **nothing more for that stream until the server's first `stream_credit`**, even for a 0-byte upload. The server runs the open pipeline, sends `stream_credit(16)` and calls the handler with an `IncomingStream` (`AsyncIterable<Uint8Array>`).
 - After that grant, the client sends chunks of at most 64 KiB within its credit (skipping empty slices), then `stream_end` on clean producer EOF. `stream_end` needs no credit. The incoming iterator **completes normally only after the client's `stream_end`**.
 - `cancel`, disconnect or revocation make the iterator throw `CANCELLED` / `DISCONNECTED` and abort `ctx.signal`.
 - Exceeding `maxBytes` makes the iterator throw `PAYLOAD_TOO_LARGE`. That code is sticky: the terminal `reply` carries it whatever the handler then returns or throws.
@@ -194,9 +196,9 @@ On disconnect, every pending operation on both sides settles locally (`DISCONNEC
 - Revocation (`revokeSubscriptions` / `revokeSessions`) **synchronously** removes matching pending and active entries and enqueues `sub_ack(ok=false, FORBIDDEN)` or `sub_close { e: FORBIDDEN }` *before* the returned promise resolves. No event is enqueued to a revoked subscription afterward.
 
 ### Reverse call (server → client)
-- Same frames as a call, using the server's ID space.
+- Same frames as a call, using the server's ID space. In v0.1 only the router starts them (`router.callClient` / `callClients`, runtime §5), never a handler's `ctx`.
 - The client handler receives `(input, ctx: { signal })`. An inbound `cancel` aborts `ctx.signal`, and the client still sends one terminal `reply`, which the server discards.
-- If no handler is registered, the client replies `NO_HANDLER`. `NO_HANDLER` thrown by user code is sanitized to `INTERNAL`.
+- If no handler is registered for `(s, m)`, including a service the client never bound with `ipc.use`, the client replies `NO_HANDLER`. A bound service whose version differs from `v` gets `VERSION_MISMATCH`. `NO_HANDLER` thrown by user code is sanitized to `INTERNAL`.
 
 ---
 
@@ -204,7 +206,7 @@ On disconnect, every pending operation on both sides settles locally (`DISCONNEC
 
 ### Server handshake & revocation fence
 1. On transport open, start `HANDSHAKE_TIMEOUT`. Receive `hello`, build `AuthContext` and capture `startSeq = router.revokeSeq`.
-2. `await authenticate(authCtx)`.
+2. `await authenticate(authCtx)`. If it throws or rejects (for example a session-store outage), log the error and close the transport **without** `welcome`. The client treats this as a failed attempt and retries with backoff.
 3. **In one synchronous turn**:
    - If the connection is closed or timed out, stop.
    - If `revoked.get(principal.userId)?.seq > startSeq`, close **without** `welcome`. The client simply reconnects, and the app has already invalidated the credential.
@@ -217,7 +219,7 @@ On disconnect, every pending operation on both sides settles locally (`DISCONNEC
    - enqueues `ctrl sessionRevoked`;
    - flushes for up to 250 ms, then closes.
 
-   Omitting `tenantId` matches all of the user's tenants. Apps invalidate the credential *before* calling `revokeSessions`.
+   The returned promise resolves once every matching connection has closed. Omitting `tenantId` matches all of the user's tenants. Apps invalidate the credential *before* calling `revokeSessions`.
 
 ### Client connection state
 States: `idle → connecting → open → reconnecting → (open | closed | version_mismatch)`.
@@ -251,21 +253,21 @@ States: `idle → connecting → open → reconnecting → (open | closed | vers
 - In an iframe child it rejects `CAPABILITY_UNAVAILABLE`.
 
 ### `sessionRevoked` on the client
+- The client **detaches and closes the current transport at once** (the server is closing it anyway), so nothing else is sent or delivered on the revoked connection.
 - In-flight and queued calls and streams fail with `UNAUTHENTICATED`. All subscriptions close with `UNAUTHENTICATED`.
 - In the same turn, `session.current` becomes `null`, the continuity baseline is cleared and `session.on.change` fires (so hooks see the signed-out state at once). `session.on.revoked(reason)` listeners run next.
-- `session.ready` stays `true` and the state becomes `reconnecting`, so `AuthGate` never flashes `<Splash />`. The client reconnects immediately, and the next `welcome` takes the no-baseline path: work queued after the revocation (for example a fresh `auth.signIn`) is flushed, not failed.
+- **Reconnectable transport** (a factory, `url`, `fallbackUrl` or the native factory): `session.ready` stays `true` and the state becomes `reconnecting`, so `AuthGate` never flashes `<Splash />`. The client reconnects immediately, and the next `welcome` takes the no-baseline path: work queued after the revocation (for example a fresh `auth.signIn`) is flushed, not failed.
+- **Single-shot `options.transport`:** the state becomes `closed`, as for any close of a single-shot transport.
 
-### Deep links (Electron `open-url` / Tauri `onOpenUrl` pattern)
-- **Host (`DeepLinkQueue`):**
-  - Links queue per `viewId` (max 64, oldest dropped and logged). Cold-start links with no view attach to the first view that sends `ready`.
-  - On every `ready` from one of a view's connections, the host sends that view's unacked links in `seq` order on that connection.
-  - A `deepLinkAck { seq }` from any of the view's connections removes the link. Unacked links are sent again on the view's next `ready` (reload or reconnect).
-  - No timers, no nacks, no per-connection bookkeeping.
+### Deep links (Electron `open-url` / Tauri `getCurrent()` + `onOpenUrl` pattern)
+Neither Electron nor Tauri acknowledges deep links, and neither does this protocol: no acks, sequence numbers, replay or timers.
+- **Host (`DeepLinkQueue`, runtime §6):**
+  - **Warm link** (some view has already sent `ready`): sent at once as `ctrl deepLink` to the **focused primary view** (`tracker.activePrimaryView()`), or, when no view is focused or the focused one has no ready connection, to the **most recently readied view** that still has one. The router delivers it on that view's most recently readied live connection.
+  - **Cold-start link** (no view has sent `ready` yet): held (max 64, oldest dropped and logged) and sent in order to the first view that sends `ready`.
+  - A link whose connection drops before the frame is delivered is lost, as with Electron `open-url`.
 - **Client:**
-  - A link received while zero `on.deepLink` listeners exist is held locally, without acking, until the first listener attaches.
-  - Each client remembers the `seq`s it holds, is running or has acked in this document and ignores a resend of them, so a reconnect's re-`ready` never runs a listener twice. A `seq` whose listener threw is forgotten, so the next resend retries it.
-  - Listeners run **sequentially** (`await`ed).
-  - If every listener resolves, the client sends `deepLinkAck { seq }`. If one throws or rejects, the client logs it and leaves the link unacked, so it replays on the next `ready`. That is the guide's "throw/reject to keep unacked for replay".
+  - A link received while zero `on.deepLink` listeners exist is held locally (max 64) until the first listener attaches.
+  - Listeners run **sequentially** (`await`ed). A listener that throws or rejects is reported via `reportError`; later links still run.
   - A listener that never settles blocks later links in that document, as with any awaited handler.
 
 ---
@@ -275,11 +277,7 @@ States: `idle → connecting → open → reconnecting → (open | closed | vers
 ### Shell channel requirements (implemented by a `ShellHost` adapter; see runtime §8)
 1. **Injection:** a preload registers `globalThis.__mrowrIpcConnect: () => Transport` before page scripts run, **only in the top-level frame of `appOrigin`**. The key is a plain string because Electron's `contextBridge.exposeInMainWorld` can only expose string-keyed globals.
 2. **Independent connections:** every `connect()` call opens a fresh, independent channel with its own `connId` (Electron: one `MessageChannelMain` per call). Each `createIpc()` client owns its connection; closing or reauthenticating one never touches another, so there is no supersede rule and no shared singleton. `reauthenticate()` closes its own transport and calls `connect()` again. Frames from a closed channel are never delivered to another (a fresh port per connection, or the `connId` on every envelope).
-3. **Text and binary FIFO:**
-   - If the runtime's channel carries `Uint8Array` with structured clone (Electron `MessagePortMain`), both kinds go directly. **This is the only path built unless M3a selects a text-only runtime.**
-   - Text-only channels (built only if M3a selects one) use the Tauri 2 pattern for binary frames: one-shot `fetch()` on `appOrigin` under `/_ipc/bin/<connToken>/...`. Uplink is a `POST` of one `0x01` frame, which the host answers only after handing the frame to the connection. Downlink is a text notice `{"$bin":n}` followed by `GET …/<n>`, served once and then deleted.
-   - **Ordering:** the preload keeps **one outbound promise chain** per connection, so every frame after a binary `POST` (text or binary) is sent only after that `POST` resolves. Inbound delivery is serialized the same way: a `$bin` notice is fetched before any later frame is delivered. Both directions are therefore FIFO.
-   - `connToken` is a random 128-bit value issued per connection over the text channel. When the connection closes, the host deletes every unfetched downlink body for that `connToken`.
+3. **Text and binary FIFO:** the runtime's channel carries strings and `Uint8Array`s (structured clone, as Electron `MessagePortMain` does) in one ordered stream. If M3a selects a runtime whose channel is text-only, that runtime's adapter wraps binary frames in a text envelope internally (base64) on the same ordered channel. Nothing above the `Transport` changes, and no other binary path is built.
 4. **Teardown:** navigation, unload or renderer crash closes all of the document's transports. The host assigns each connection's view (`viewId` and the authoritative `docId`, §2).
 5. **Boot-fatal:** the preload forwards `window.addEventListener('error', …)` and `window.addEventListener('unhandledrejection', …)` events to a shell callback for that document. **The host ignores these after it has called `revealView(viewId, docId)`**, which it does when the router reports the first `ready` for the document. The preload never parses wire frames.
 6. **Origin:** `appOrigin` must serialize as a concrete, non-`'null'` origin (needed for iframe `parentOrigins`, `postMessage` target origins and the hybrid WS `Origin` header). A secure context is preferred:
@@ -291,8 +289,11 @@ States: `idle → connecting → open → reconnecting → (open | closed | vers
 
 ### `MediaRouter` HTTP semantics (`/host`; one Fetch handler for dev servers and shells)
 - **Entry point:** `MediaRouter.handle(req: Request): Promise<Response>`. The dev server calls it from `Bun.serve`/`node:http`, and shells call it from their protocol handler (Electron `protocol.handle`, the WebView2 resource filter via the runtime, and so on). The `Response` body is a `ReadableStream` that reads the file slice in ≤ 256 KiB chunks and closes the file handle when the stream finishes or is cancelled.
-- **Signed URLs:** `signUrl(target, { contentType, expiresInMs = 3_600_000 })` signs `(target, generation, contentType, expiry)` with HMAC-SHA256 under a per-process random key, or under `signingSecret` when one is passed (dev servers pass a stable secret so `bun --watch` restarts don't invalidate live URLs). Re-registering an ID **with a different realpath** bumps its generation, so old URLs stop matching. Re-registering the same realpath keeps the generation, so live `<video>` URLs keep working, and refreshes a grant's TTL. Signatures are compared in constant time.
-- **URL lifetime:** expiry is checked on every request, so a `<video>` that seeks after its URL expired gets `403`. Storage drivers pick `expiresInMs` to cover the expected viewing session, and the UI can re-request `getResourceUrl` (same generation, fresh signature) on the media element's `error` event.
+- **Signed URLs:** `signUrl(target, opts)` signs `(target, contentType or download filename, expiry?)` with HMAC-SHA256 under a per-process random key, or under `signingSecret` when one is passed (dev servers pass a stable secret so `bun --watch` restarts don't invalidate live URLs). Signatures are compared in constant time. An ID never changes what it points to: re-registering an ID with the same realpath is a no-op and with a different realpath throws (use a fresh ID), so a signed URL can never be retargeted and no generation counter exists.
+- **URL lifetime:**
+  - **Grant URLs** (`{ grant }`) live **as long as the grant** unless `expiresInMs` is passed. On desktop, grants are view-bound: when the view closes, `mountIpc` releases its file grants and their media grants (`releaseFile`), and their URLs return `403`. A long playback session therefore never loses its URL.
+  - **Root URLs** (`{ root, path }`) default to `expiresInMs = 3_600_000`. Expiry is checked on every request, so a `<video>` that seeks after its URL expired gets `403`. Storage drivers pick `expiresInMs` to cover the expected viewing session, and the UI re-requests `getResourceUrl` on the media element's `error` event and resumes in place (the frontend guide's `VideoPlayer`). The same applies to any app-signed URL, such as an S3 presigned URL.
+- **Downloads:** `signUrl(target, { download: { filename } })` serves any regular file (no MIME allowlist) as `Content-Type: application/octet-stream` with `Content-Disposition: attachment; filename*=UTF-8''<percent-encoded filename>`, for large non-media files (`.zip`, `.docx`) saved through `<a href download>` without buffering them in page memory.
 - **Methods:**
   - `GET` → `200` or `206`.
   - `HEAD` → `200` with `Content-Length` and `Accept-Ranges: bytes`, no body.
@@ -306,5 +307,5 @@ States: `idle → connecting → open → reconnecting → (open | closed | vers
   - Always: `Accept-Ranges: bytes` and `X-Content-Type-Options: nosniff`.
   - `Content-Security-Policy: sandbox`, except `application/pdf`, which gets `default-src 'none'`.
   - `Cache-Control: private, max-age=<remaining ttl>` for root URLs and `no-store` for file grants.
-- **MIME allowlist (exact, no parameters):** `video/mp4`, `video/webm`, `video/quicktime`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `audio/mp4`, `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`.
-- **Failures:** a bad signature, an expired URL or grant, a missing or non-regular file, or a containment escape → `403`/`404`.
+- **MIME allowlist (exact, no parameters) for inline URLs:** `video/mp4`, `video/webm`, `video/quicktime`, `audio/mpeg`, `audio/ogg`, `audio/wav`, `audio/mp4`, `image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`. Download URLs are always `application/octet-stream` (sandboxed, `nosniff`, `attachment`).
+- **Failures:** a bad signature, an expired URL, a released or evicted grant, a missing or non-regular file, or a containment escape → `403`/`404`.

@@ -27,6 +27,7 @@ export const ipc = createIpc({
   // Desktop-only apps can omit `fallbackUrl` entirely so `createIpc()` fails closed outside a shell.
   fallbackUrl: '/_ipc',
 });
+import.meta.hot?.dispose(() => ipc.close()); // Vite HMR re-runs this module: close the old client's connection
 
 export const host = ipc.use(hostService); // framework-owned optional host bridge (zero app-contract coupling)
 export const { lifecycle, capabilities, session, endpoint } = ipc;
@@ -34,7 +35,7 @@ export const { lifecycle, capabilities, session, endpoint } = ipc;
 
 - **Desktop / mobile:** Shell pre-registers the native in-process binding on `shell.appOrigin` → `fallbackUrl` is ignored, zero TCP ports.
 - **Standalone browser (localhost / SaaS):** Connects to `/_ipc` automatically (`ws://` via Vite proxy in dev; `wss://` in prod). Proxy `/_ipc` in `vite.config.ts` (`server.proxy['/_ipc'] = { target: 'http://127.0.0.1:3000', ws: true }`).
-- **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, subscription, `lifecycle.ready()`, or `session.on.change` subscription initiates the handshake automatically.
+- **Lazy connect:** Importing `@/ipc` in tests never opens a connection; the first call, stream, subscription, `lifecycle.ready()`, `session.on.change` listener, or mounted React hook (`useSession`, `useSyncedResource`, …) initiates the handshake automatically.
 
 ### Bind Services Per Feature, Package, or Plugin (`ipc.use(...)`)
 Any app feature, standalone npm UI package, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
@@ -79,10 +80,13 @@ const list = await todos.createList({ name: 'Groceries' });
 
 // Zero-input calls: omit args, or pass `{}` before call options
 const allLists = await todos.listLists();
-const results = await todos.search({ query: 'milk', limit: 50 }, { signal: ac.signal, timeoutMs: 5_000 });
+
+// Defaulted fields (`limit` defaults to 50) may be omitted
+const ac = new AbortController();
+const results = await todos.search({ query: 'milk' }, { signal: ac.signal, timeoutMs: 5_000 });
 ```
 
-Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly.
+Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly. Calls made while the client is offline or reconnecting wait in a queue (like Socket.IO's send buffer) and are sent once it reconnects; without `timeoutMs` they wait indefinitely, so pass `timeoutMs` or a `signal` to bound them. A call already in flight when the connection drops rejects with retryable `DISCONNECTED`.
 
 ---
 
@@ -92,12 +96,19 @@ Streams deliver raw `Uint8Array` chunks (never base64) with automatic pull backp
 
 ### Download & Upload Streams
 ```ts
-import { fromReadableStream } from '@mrowr/desktop-common-ipc';
+import { fromReadableStream, type ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { files } from '@/features/files/ipc';
 
-// Server -> Client download (O(chunk) memory)
-for await (const chunk of files.readStream({ handle }, { signal })) {
-  await writer.write(chunk);
+// Server -> Client download (O(chunk) memory) into any WritableStream, e.g. a File System Access file
+async function downloadTo(handle: ResourceHandle, sink: WritableStream<Uint8Array>, signal: AbortSignal) {
+  const writer = sink.getWriter();
+  try {
+    for await (const chunk of files.readStream({ handle }, { signal })) await writer.write(chunk);
+    await writer.close();
+  } catch (err) {
+    await writer.abort(err).catch(() => {});
+    throw err;
+  }
 }
 
 // Client -> Server upload (acquires scoped handle; server commits ONLY on clean EOF)
@@ -111,15 +122,17 @@ async function uploadBrowserFile(file: File, signal: AbortSignal) {
 ```
 
 ### Large Media (`<video>`, `<audio>`, `<img>`, PDFs)
-Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin) and tie rendered state to the current `handle`:
+Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin), tie rendered state to the current `handle`, and re-request the URL if it stops working (a signed URL can expire during a long session, which shows up as an `error` on the next seek):
 
 ```tsx
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { files } from '@/features/files/ipc';
 
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
   const [resolved, setResolved] = useState<{ handle: ResourceHandle; url: string } | null>(null);
+  const [refreshes, setRefreshes] = useState(0);
+  const resume = useRef({ at: 0, failures: 0 });
   useEffect(() => {
     const ac = new AbortController();
     files
@@ -127,11 +140,28 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
       .then((r) => { if (!ac.signal.aborted) setResolved({ handle, url: r.url }); })
       .catch(() => {});
     return () => ac.abort();
-  }, [handle]);
+  }, [handle, refreshes]);
   const url = resolved?.handle === handle ? resolved.url : null;
-  return url ? <video src={url} controls /> : null;
+  if (!url) return null;
+  return (
+    <video
+      src={url}
+      controls
+      onLoadedMetadata={(e) => {
+        e.currentTarget.currentTime = resume.current.at; // resume in place after a refresh
+        resume.current = { at: 0, failures: 0 };
+      }}
+      onError={(e) => {
+        if (resume.current.failures++ >= 2) return; // a file that is really gone stops retrying
+        resume.current.at = e.currentTarget.currentTime;
+        setRefreshes((n) => n + 1); // fresh signed URL
+      }}
+    />
+  );
 }
 ```
+
+For large **non-media** downloads (`.zip`, `.docx`), let the storage driver's `getResourceUrl` return a download URL (`signUrl(target, { download: { filename } })` on the host, served as an `attachment`) and open it with `<a href={url} download>`, or stream `files.readStream` into a `WritableStream` with `downloadTo` above.
 
 ---
 
@@ -141,6 +171,8 @@ Parameterized server signals return a `Subscription` (`{ ready, closed, unsubscr
 
 ### Simple Subscription
 ```ts
+import { todos } from '@/features/todos/ipc';
+
 const sub = todos.on.listAdded({}, ({ list }) => toast(`Created ${list.name}`));
 // later:
 sub.unsubscribe();
@@ -152,7 +184,7 @@ For live-synced lists/documents whose events carry a `rev: number` that is **con
 - resyncing after a revision gap, a reconnect, or an account switch;
 - post-`ready` revocation (`sub.closed`).
 
-It returns `{ data, error, loading, refresh }`, where `error` is an `RpcError | null` and `refresh()` also reopens a closed subscription:
+It returns `{ data, error, loading, refresh }`, where `loading` is `true` only until the first snapshot arrives (later resyncs keep the current `data` on screen), `error` is an `RpcError | null`, and `refresh()` also reopens a closed subscription:
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
@@ -237,7 +269,7 @@ useEffect(() => { void lifecycle.ready(); }, []);
 Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code).
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Cold-start links buffer until the first `lifecycle.on.deepLink` subscriber attaches, are normalized by the shell into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`), and auto-ack once your callback completes cleanly (throw/reject to keep unacked for replay):
+Links that launch the app (cold start) are held until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused window (or the most recently active one). The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`:
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
@@ -246,7 +278,7 @@ useEffect(() => {
   return lifecycle.on.deepLink(async (route) => {
     if (!ALLOWED_ROUTES.some((re) => re.test(route.path))) {
       console.warn('Ignored disallowed deep link:', route.path);
-      return; // intentionally rejected -> auto-acked
+      return; // intentionally ignored
     }
     // Note: `/auth/callback` route handler validates OAuth PKCE `state` before exchanging codes
     await navigate(`${route.path}${route.query}${route.hash}`, { replace: true });
@@ -362,7 +394,7 @@ For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDrop
 ## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
-Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result idempotently for its authorized opener for its bounded retention TTL (so reconnects or retries after first read still succeed cleanly):
+Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result idempotently for its authorized opener until the opener view closes (so reconnects or retries after first read still succeed cleanly):
 
 ```ts
 import { hostService } from '@mrowr/desktop-common-ipc';
@@ -379,10 +411,10 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` plus the current principal so URL changes and account switches perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
+Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change and reports why through `onDetached`, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable). Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
 
 ```tsx
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { allowService } from '@mrowr/desktop-common-ipc';
 import { useSession } from '@mrowr/desktop-common-ipc/react';
 import { todosService } from '@my-app/todos-contract';
@@ -390,21 +422,27 @@ import { ipc } from '@/ipc';
 
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const { current: principal } = useSession(ipc);
+  const { ready, current: principal } = useSession(ipc);
+  const [remounts, setRemounts] = useState(0);
   const resolved = new URL(src, window.location.href);
   if (resolved.origin === window.location.origin || resolved.origin !== pluginOrigin) {
     throw new Error('Plugin iframe must use an approved distinct origin.');
   }
   // Grants detach on account switch/revocation; keying on the principal remounts a fresh plugin document
-  const frameKey = `${resolved.href}|${principal?.tenantId ?? ''}|${principal?.userId ?? ''}`;
+  const frameKey = `${resolved.href}|${principal?.tenantId ?? ''}|${principal?.userId ?? ''}|${remounts}`;
 
   useEffect(() => {
-    if (!iframeRef.current) return;
+    if (!ready || !iframeRef.current) return;
     return ipc.attachIframe(iframeRef.current, {
       allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
+      // The plugin reloaded or navigated itself: remount so it gets a fresh grant instead of dying silently
+      onDetached: (reason) => {
+        if (reason === 'navigated' || reason === 'closing') setRemounts((n) => n + 1);
+      },
     });
-  }, [frameKey]);
+  }, [ready, frameKey]);
 
+  if (!ready) return null;
   return <iframe key={frameKey} ref={iframeRef} src={resolved.href} sandbox="allow-scripts" />;
 }
 ```
@@ -453,14 +491,17 @@ import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/todos-contract';
 import { todos } from '@/features/todos/ipc';
 
-try {
-  await todos.createList({ name });
-} catch (err) {
-  if (!isRpcError(err, todosService)) throw err; // narrows standard + todosService domain error codes & details
-  if (err.code === 'LIST_LIMIT_REACHED') showInline(`Limit: ${err.details.max}`);
-  else if (err.code === 'UNAUTHENTICATED') navigate('/login');
-  else if (err.code === 'FORBIDDEN') showPermissionDenied(err.message); // never redirect to /login
-  else if (err.code !== 'CANCELLED') showToast(err.message);
+export async function createListWithFeedback(listName: string) {
+  try {
+    return await todos.createList({ name: listName });
+  } catch (err) {
+    if (!isRpcError(err, todosService)) throw err; // narrows standard + todosService domain error codes & details
+    if (err.code === 'LIST_LIMIT_REACHED') showInline(`Limit: ${err.details.max}`);
+    else if (err.code === 'UNAUTHENTICATED') navigate('/login');
+    else if (err.code === 'FORBIDDEN') showPermissionDenied(err.message); // never redirect to /login
+    else if (err.code !== 'CANCELLED') showToast(err.message);
+    return undefined;
+  }
 }
 ```
 
@@ -509,5 +550,5 @@ test('creates a list and receives signal', async () => {
 - **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
-- **DO NOT** pass `allow-same-origin` on plugin `<iframe>` sandboxes in v0.1 (`ipc.attachIframe` requires opaque `sandbox="allow-scripts"` only).
+- **DO NOT** pass `allow-same-origin` or `allow-top-navigation*` on plugin `<iframe>` sandboxes (`ipc.attachIframe` requires `allow-scripts` and rejects both), and never grant `hostService` to a plugin.
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.
