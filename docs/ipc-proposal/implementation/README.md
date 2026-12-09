@@ -61,7 +61,7 @@ spec/
   vectors/
     codec/wire/            # M0: JSON frames, 0x01 binary, envelope rules, int53/int64/f64/json, Unicode, TopicKey
     codec/ts-contracts/    # M0: Zod 4 walker, wire schemas (incl. omitted defaults), error codes
-    runtime/               # M1: op lifecycles (call/stream/sub/reverse call) as transcript fixtures
+    runtime/               # M1: op-lifecycle transcript suites (call/stream/sub/reverse call) + their recorded .ndjson frame sequences
 ts/packages/
   ipc/                     # @mrowr/desktop-common-ipc (ESM-only; peerDeps: zod, optional react; root = Web APIs only)
     src/wire/              # message types, envelope validation, 0x01 pack/unpack, TopicKey canonicalizer
@@ -84,6 +84,7 @@ ts/packages/
     src/adapters/<runtime>.ts  # reference ShellHost adapter + app-asset handler (default CSP) for the runtime chosen in M3a
     src/shell.ts           # /shell subpath: re-exports createDesktopShell from the chosen adapter
 tests/
+  test-api.ts              # M0: describe/test/expect/mock shim (bun:test under Bun, vitest under Node) for the Node lane
   guide-snippets/          # M1+: extracted authoring-guide snippets + ambient stubs, `tsc --noEmit`
   reference-app/           # M2+: Vite + Bun reference app (todos, files, auth, hostService), Playwright
   shell-harness/           # M3b: reference desktop shell app built on the M3a runtime

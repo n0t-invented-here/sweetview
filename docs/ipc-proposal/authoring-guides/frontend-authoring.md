@@ -6,7 +6,7 @@ Build your web UI once against `@mrowr/desktop-common-ipc`. The exact same compo
 
 ## 1. Connection Bootstrap & Composable Service Contracts
 
-Install **one** IPC package on the frontend, plus its `zod` peer dependency (Bun and npm install peers automatically; pnpm and Yarn need it listed, so list it everywhere):
+Install **one** IPC package on the frontend, plus its `zod` peer dependency:
 
 ```bash
 bun add @mrowr/desktop-common-ipc zod
@@ -124,100 +124,71 @@ async function downloadTo(handle: ResourceHandle, sink: WritableStream<Uint8Arra
 
 // Client -> Server upload (acquires scoped handle; server commits ONLY on clean EOF)
 async function uploadBrowserFile(file: File, signal: AbortSignal) {
-  const { handle } = await files.createUploadHandle({
-    filename: file.name,
-    contentType: file.type || undefined,
-  });
+  const { handle } = await files.createUploadHandle(
+    { filename: file.name, contentType: file.type || undefined },
+    { signal },
+  );
   return files.writeStream({ handle }, fromReadableStream(file.stream()), { signal });
 }
 ```
 
 ### Large Media (`<video>`, `<audio>`, `<img>`, PDFs)
-Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin), tie rendered state to the current `handle`, and re-request the URL if it stops working (a signed URL can expire during a long session, which shows up as an `error` on the next seek):
+Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin) and, if the element reports an error, fetch a fresh URL and resume where it stopped (a signed URL can expire during a long session, which shows up as an `error` on the next seek):
 
 ```tsx
 import { useEffect, useRef, useState } from 'react';
 import { isRpcError, type ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { files } from '@/features/files/ipc';
 
-export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
-  const [resolved, setResolved] = useState<{ handle: ResourceHandle; url: string } | null>(null);
-  const [failed, setFailed] = useState<{ handle: ResourceHandle; message: string; retryable: boolean } | null>(null);
-  const [refreshes, setRefreshes] = useState(0);
-  const resume = useRef({ at: 0, playing: false, failures: 0 });
-  useEffect(() => {
-    // A new file: drop any URL or error left from an earlier visit (h1 → h2 → h1) and start a fresh retry budget
-    setResolved(null);
-    setFailed(null);
-    resume.current = { at: 0, playing: false, failures: 0 };
-  }, [handle]);
+// Keyed by handle, so a new file starts with fresh state (no stale URL, position or retry count)
+export const VideoPlayer = ({ handle }: { handle: ResourceHandle }) => <HandleVideo key={handle} handle={handle} />;
+
+function HandleVideo({ handle }: { handle: ResourceHandle }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; retryable: boolean } | null>(null);
+  const [attempt, setAttempt] = useState(0); // bumped to fetch a fresh signed URL
+  const resume = useRef({ at: 0, failures: 0 });
+
   useEffect(() => {
     const ac = new AbortController();
     files
-      // Calls wait in the queue while offline; `timeoutMs` turns that into a retryable TIMEOUT the user can see
-      .getResourceUrl({ handle }, { signal: ac.signal, timeoutMs: 15_000 })
-      .then((r) => { if (!ac.signal.aborted) setResolved({ handle, url: r.url }); })
+      .getResourceUrl({ handle }, { signal: ac.signal, timeoutMs: 15_000 }) // offline: a retryable TIMEOUT, not a silent wait
+      .then((r) => { if (!ac.signal.aborted) setUrl(r.url); })
       .catch((err: unknown) => {
-        // Surface the failure (FORBIDDEN, NOT_FOUND, TIMEOUT while offline) instead of rendering nothing forever
-        if (ac.signal.aborted) return;
-        setFailed({
-          handle,
-          message: isRpcError(err) ? err.message : 'Could not load the video.',
-          retryable: isRpcError(err) && err.retryable, // DISCONNECTED, TIMEOUT, RATE_LIMITED
-        });
+        if (!ac.signal.aborted) setError({ message: isRpcError(err) ? err.message : 'Could not load the video.', retryable: isRpcError(err) && err.retryable });
       });
     return () => ac.abort();
-  }, [handle, refreshes]);
-  const refresh = () => {
-    setResolved(null); // unmount the failed element until the new URL arrives
-    setRefreshes((n) => n + 1); // fresh signed URL
-  };
-  if (failed?.handle === handle) {
-    return (
-      <p role="alert">
-        {failed.message}{' '}
-        {failed.retryable && <button onClick={() => { setFailed(null); refresh(); }}>Retry</button>}
-      </p>
-    );
+  }, [handle, attempt]);
+
+  const reload = () => { setUrl(null); setError(null); setAttempt((n) => n + 1); };
+  if (error) {
+    const retry = () => { resume.current.failures = 0; reload(); }; // a manual retry starts a fresh budget
+    return <p role="alert">{error.message} {error.retryable && <button onClick={retry}>Retry</button>}</p>;
   }
-  const url = resolved?.handle === handle ? resolved.url : null;
   if (!url) return null;
   return (
     <video
-      key={refreshes} // a fresh element per refresh, even when a grant URL re-signs to the identical string
+      key={attempt} // a fresh element per URL, even when a grant URL re-signs to the identical string
       src={url}
       controls
-      onLoadedMetadata={(e) => {
-        const v = e.currentTarget;
-        v.currentTime = resume.current.at; // resume in place after a refresh
-        if (resume.current.playing) v.play().catch(() => {}); // keep playing; autoplay policy may refuse (user presses play)
-        resume.current.playing = false; // from here on the element's own paused state is authoritative
-        // Keep `failures`: a truncated file loads its metadata and then fails again, so metadata is not success
-      }}
-      onTimeUpdate={(e) => {
-        // Real playback progress past the resume point: the refresh worked, so restore the full retry budget
-        if (resume.current.failures > 0 && e.currentTarget.currentTime > resume.current.at + 5) resume.current.failures = 0;
-      }}
+      onLoadedMetadata={(e) => { e.currentTarget.currentTime = resume.current.at; }}
       onError={(e) => {
         const v = e.currentTarget;
         if (v.error?.code === MediaError.MEDIA_ERR_DECODE) {
-          // The bytes themselves are corrupt: a fresh URL serves the same bytes, so never retry
-          setFailed({ handle, message: 'This video file is damaged or cannot be played.', retryable: false });
-          return;
+          setError({ message: 'This video file is damaged.', retryable: false }); // a fresh URL serves the same bytes
+        } else if (++resume.current.failures > 3) {
+          setError({ message: 'This video stopped loading.', retryable: true }); // e.g. a truncated file: stop refreshing
+        } else {
+          resume.current.at = v.currentTime || resume.current.at; // an element that failed before loading reports 0
+          reload(); // the URL may have expired: fetch a fresh one and resume here
         }
-        if (resume.current.failures++ >= 2) {
-          setFailed({ handle, message: 'This video is no longer available.', retryable: false }); // really gone: stop retrying
-          return;
-        }
-        // A replacement element that fails before loading reports 0 and paused: keep the earlier position and state
-        resume.current.at = v.currentTime || resume.current.at;
-        resume.current.playing ||= !v.paused;
-        refresh();
       }}
     />
   );
 }
 ```
+
+For canvas or WebGL (`drawImage`), pdf.js, or a `fetch` with a `Range` header, the media origin must send CORS headers for your page: the desktop shell does this for its own origin, and a server lists your app origin in `allowOrigins` (`startDevMediaServer` in the backend guide's §5 Stage 1, or `createMediaRouter`). Then set `crossOrigin="anonymous"` on the `<img>` or `<video>`.
 
 ### Typed Progress & Token Feeds (NDJSON over a Stream)
 A request-scoped typed feed, such as one summary's LLM tokens or one job's progress, is a server-to-client byte stream of UTF-8 **NDJSON** lines (the backend guide §3 shows the server side). It inherits everything a stream has: the caller's auth, credit (a slow reader pauses the server's generator), and cancellation (breaking out or aborting stops it). Use signals for feeds that many views share (presence, list changes; the server emits presence departures from its router's `onConnectionClosed` hook):
@@ -389,7 +360,8 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 
 ### Boot Ready & Pre-Mount Crashes
 ```tsx
-// In your root component: idempotent per client; reveals the hidden desktop window / dismisses the splash
+// In your root component, ABOVE <AuthGate> (so a window that shows the login screen or the splash is revealed too):
+// idempotent per client; reveals the hidden desktop window / dismisses the splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
 Uncaught crashes occurring before the host receives this document's first `ready` are surfaced to the shell's boot-fatal screen automatically, and a window whose app never gets that far (for example its client ended `closed`) is revealed with that screen after 15 s rather than staying hidden (zero manual error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
@@ -436,20 +408,22 @@ import { type ReactNode, useEffect } from 'react';
 import { useLifecycleState, useSession } from '@mrowr/desktop-common-ipc/react';
 import { ipc, session } from '@/ipc';
 import { auth } from '@/features/auth/ipc';
+import { useSigningOut } from '@/features/auth/session';
 
 export function AuthGate({ children }: { children: ReactNode }) {
   const { ready, current: principal } = useSession(ipc);
   const connState = useLifecycleState(ipc);
+  const signingOut = useSigningOut(); // set by signOut() below until the next published principal
 
   // A revoked or expired session is published as signed-out first, so the gate below already renders
-  // <LoginScreen />; just drop the stale token so the next reconnect stays anonymous.
+  // <LoginScreen />; just drop the stale token (synchronously: the reconnect starts after this returns).
   useEffect(() => session.on.revoked(() => setInMemoryAccessToken(null)), []);
 
   if (connState === 'version_mismatch') return <ReloadBanner />;
   if (connState === 'closed') return <ConnectionErrorScreen />;
   if (!ready || connState === 'connecting') return <Splash />;
 
-  if (!principal?.userId) {
+  if (!principal?.userId || signingOut) {
     return (
       <LoginScreen
         onLogin={async (email, password) => {
@@ -470,16 +444,34 @@ export function AuthGate({ children }: { children: ReactNode }) {
 }
 ```
 
-`onLogin` above is the token flow. With an `HttpOnly` session cookie instead, sign in through the server's `POST /login` route (backend guide §5 Stage 2) and reconnect so the new WebSocket carries the cookie (`authProvider` then returns `{}`). Sign out by ending the credential's session on the server before the client reconnects. The next `welcome` is anonymous, so `AuthGate` shows `<LoginScreen />`, queued work fails `UNAUTHENTICATED`, and subscriptions close (`useSyncedResource` restarts itself). Pick the functions for your auth flow:
+`onLogin` above is the token flow. With an `HttpOnly` session cookie instead, sign in through the server's `POST /login` route (backend guide §5 Stage 2) and reconnect so the new WebSocket carries the cookie (`authProvider` then returns `{}`). Sign out by ending the credential's session on the server before the client reconnects. The next `welcome` is anonymous, so `AuthGate` shows `<LoginScreen />`, queued work fails `UNAUTHENTICATED`, and subscriptions close (`useSyncedResource` restarts itself). A token sign-out also sets a small local `signingOut` flag, so `AuthGate` shows `<LoginScreen />` at once, even offline, without waiting for that reconnect; the next published principal clears it. Pick the functions for your auth flow:
 
 ```ts
+// src/features/auth/session.ts
+import { useSyncExternalStore } from 'react';
 import { isRpcError } from '@mrowr/desktop-common-ipc';
 import { session } from '@/ipc';
 import { auth } from '@/features/auth/ipc';
 
+// True from the start of a token sign-out until the next published principal (AuthGate shows <LoginScreen /> meanwhile)
+let signingOut = false;
+const listeners = new Set<() => void>();
+function setSigningOut(value: boolean) {
+  signingOut = value;
+  for (const notify of listeners) notify();
+}
+export function useSigningOut(): boolean {
+  return useSyncExternalStore(
+    (notify) => { listeners.add(notify); return () => { listeners.delete(notify); }; },
+    () => signingOut,
+  );
+}
+
 // Token flow: forget the token locally first, so even an offline sign-out drops it, then end its session server-side.
 export async function signOut() {
   setInMemoryAccessToken(null);
+  setSigningOut(true);
+  const off = session.on.change(() => { off(); setSigningOut(false); });
   try {
     // Sent on the current, still-authenticated connection. Offline it gives up after 5 s (calls otherwise wait in the
     // queue), and the server-side session simply runs out at its own expiry.
@@ -488,7 +480,8 @@ export async function signOut() {
     // Offline, timed out, or already signed out elsewhere: the local sign-out still counts
     if (!isRpcError(err) || !['TIMEOUT', 'DISCONNECTED', 'UNAUTHENTICATED'].includes(err.code)) throw err;
   } finally {
-    await session.reauthenticate(); // reconnect anonymous
+    // Reconnect anonymous. Not awaited: offline it waits for the network, and the UI already shows <LoginScreen />.
+    session.reauthenticate().catch(() => {}); // a terminal state (closed, version_mismatch) shows in AuthGate instead
   }
 }
 
@@ -530,8 +523,13 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
     // Synchronous live check BEFORE any `await` preserves browser user activation
     if (capabilities.has(filesService, 'pickFile')) {
       const picked = await files.pickFile({ accept: ['.md', '.txt'] });
-      if (!picked.cancelled && picked.handles[0]) {
-        onLoaded((await files.readText({ handle: picked.handles[0] })).text);
+      const handle = picked.cancelled ? undefined : picked.handles[0];
+      if (handle) {
+        // `readText` is for small files (the server caps it at 128 KiB); stream anything that may be larger
+        const decoder = new TextDecoder();
+        let text = '';
+        for await (const chunk of files.readStream({ handle })) text += decoder.decode(chunk, { stream: true });
+        onLoaded(text + decoder.decode());
       }
       return;
     }
@@ -547,7 +545,9 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
 }
 ```
 
-For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDropped')` and subscribe to `host.on.filesDropped({}, ({ handles }) => ...)` (routed only to the drop-target view); otherwise handle HTML5 `onDrop` via `uploadBrowserFile(...)`.
+For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDropped')` and subscribe to `host.on.filesDropped({}, ({ handles, position }) => ...)` (routed only to the drop-target view; `position` is the drop point in CSS pixels, so `document.elementFromPoint(position.x, position.y)` finds the drop zone); otherwise handle HTML5 `onDrop` via `uploadBrowserFile(...)`.
+
+A `ResourceHandle` (picked or dropped) is valid only for the user who got it and only until the host process exits: never persist one in `localStorage` or a database. To reopen a file later (Open Recent), keep its path on the host side and let it mint a fresh handle (`shell.dialogs.mint`, backend guide §5 Stage 3).
 
 ---
 
@@ -562,7 +562,8 @@ import { capabilities, host } from '@/ipc';
 
 async function openQuickAdd(signal: AbortSignal) {
   if (!capabilities.has(hostService, 'openView')) return openInPageModal();
-  const { viewId } = await host.openView({ route: '/quick-add', target: 'dialog' });
+  // width/height (CSS pixels) and title are optional hints; a shell without native tabs opens target 'tab' as a window
+  const { viewId } = await host.openView({ route: '/quick-add', target: 'dialog', width: 480, height: 320, title: 'Quick add' });
   // The host keeps the result until this view closes, so a dialog that closes instantly is never missed
   return (await host.awaitViewClosed({ viewId }, { signal })).result;
 }
@@ -572,7 +573,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached` (`'pagehide'` and `'navigated'` mean the plugin reloaded or navigated itself; `'childClosed'` means it closed on purpose; `'removed'` means your own render removed the `<iframe>`; `'parentClosed'` and `'protocolError'` mean the plugin cannot continue, so `PluginFrame` shows a stopped state with a reload button), and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable), with a fair share per plugin (32 calls, 4 streams, 64 subscriptions at once; more simply wait) so a busy plugin never starves your app. **Grants are member-level, not per-topic:** an allowed signal can be subscribed with any topic your server's `onSubscribe` accepts for the *parent's* signed-in user (and an allowed call takes any input), so a plugin can reach everything that user can reach through those members. Grant only members whose full scope you are willing to share. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete, and **plugins must be single-page apps** (client-side routing only): a full navigation inside the iframe detaches the grant, and `PluginFrame` remounts the plugin at `src`:
+Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached`, one of the eight `IframeDetachReason`s: `'pagehide'` and `'navigated'` mean the plugin reloaded or navigated itself (`PluginFrame` remounts it, but stops after 3 reloads within 10 s so a plugin stuck in a reload loop cannot spin forever); `'childClosed'` means it closed on purpose; `'removed'` means your own render removed the `<iframe>`; `'identityChanged'` and `'revoked'` mean the account switched or the session was revoked (the frame key includes the principal, so `PluginFrame` already remounts under the new one); `'parentClosed'` and `'protocolError'` mean the plugin cannot continue, so `PluginFrame` shows a stopped state with a reload button. It enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable), with a fair share per plugin (32 calls, 4 streams, 64 subscriptions at once; more simply wait) so a busy plugin never starves your app. **Grants are member-level, not per-topic:** an allowed signal can be subscribed with any topic your server's `onSubscribe` accepts for the *parent's* signed-in user (and an allowed call takes any input), so a plugin can reach everything that user can reach through those members. Grant only members whose full scope you are willing to share. Inside the desktop shell, links and `window.open` (including a plugin's, with `allow-popups`) never open app windows or navigate the app away: `https:` targets open in the system browser, and app views open only through `host.openView`. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete, and **plugins must be single-page apps** (client-side routing only): a full navigation inside the iframe detaches the grant, and `PluginFrame` remounts the plugin at `src`:
 
 ```tsx
 import { useEffect, useRef, useState } from 'react';
@@ -583,6 +584,7 @@ import { ipc } from '@/ipc';
 
 export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const reloads = useRef<number[]>([]); // timestamps of recent self-reloads
   const { ready, current: principal } = useSession(ipc);
   const [remounts, setRemounts] = useState(0);
   const [stopped, setStopped] = useState(false);
@@ -600,19 +602,26 @@ export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: 
       // The plugin reloaded or navigated itself: remount so it gets a fresh grant instead of dying silently.
       // A deliberate `pluginIpc.close()` reports 'childClosed' and stays closed (no remount loop).
       onDetached: (reason) => {
-        if (reason === 'navigated' || reason === 'pagehide') setRemounts((n) => n + 1);
+        if (reason === 'navigated' || reason === 'pagehide') {
+          const now = Date.now();
+          reloads.current = [...reloads.current.filter((t) => now - t < 10_000), now];
+          // A plugin that keeps reloading itself (4th time within 10 s) is stopped instead of remounted forever
+          if (reloads.current.length > 3) setStopped(true);
+          else setRemounts((n) => n + 1);
+        }
         // The app's own connection ended for good, or the plugin broke the protocol: show it as stopped, not as a dead frame
         else if (reason === 'parentClosed' || reason === 'protocolError') setStopped(true);
+        // 'identityChanged' / 'revoked': frameKey includes the principal, so the frame already remounts under the new one
       },
     });
   }, [ready, frameKey]);
 
   if (!ready) return null;
   if (stopped) {
+    const reload = () => { reloads.current = []; setStopped(false); setRemounts((n) => n + 1); };
     return (
       <p role="alert">
-        This plugin stopped.{' '}
-        <button onClick={() => { setStopped(false); setRemounts((n) => n + 1); }}>Reload plugin</button>
+        This plugin stopped. <button onClick={reload}>Reload plugin</button>
       </p>
     );
   }
@@ -691,7 +700,7 @@ test('creates a list and receives signal', async () => {
       async createList({ name }, ctx) {
         const list = { id: '2', name, itemCount: 0 };
         // In real services, use ctx.emitTo(Target.user(userId), ...) for private lists
-        await ctx.emit('listAdded', {}, { rev: 1, list });
+        await ctx.emit('listAdded', {}, { list });
         return list;
       },
     },
@@ -751,7 +760,7 @@ test('feature bindings run against the in-memory router', async () => {
 - **DO** keep `createIpc(...)` in `src/ipc.ts` and bind services per feature/package via `ipc.use(serviceContract)`.
 - **DO** use `useSyncedResource(ipc, …)` for live snapshot+signal views (render its `loading` and `error`, never a failed load as empty data), `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** re-subscribe plain `.on.*` subscriptions on an account switch (they close with `UNAUTHENTICATED`); `useSyncedResource` does this itself.
-- **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
+- **DO** call `lifecycle.ready()` on root mount (above `AuthGate`), never persist a `ResourceHandle`, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO NOT** pass `allow-same-origin` or `allow-top-navigation*` on plugin `<iframe>` sandboxes (`ipc.attachIframe` requires `allow-scripts` and rejects both), and never grant `hostService` to a plugin.
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.

@@ -90,7 +90,7 @@ export const todosService = defineService('todos', {
     search:     { input: z.object({ query: z.string(), limit: t.int53({ min: 1, max: 200, default: 50 }) }), output: z.array(TodoItem) },
   },
   signals: {
-    listAdded:   { topic: z.object({}), payload: z.object({ rev: t.int53({ min: 1 }), list: TodoList }) },
+    listAdded:   { topic: z.object({}), payload: z.object({ list: TodoList }) }, // per-user (emitTo), so no `rev`: not for useSyncedResource
     listChanged: { topic: z.object({ listId: z.string() }), payload: ListChangeEvent },
   },
 });
@@ -162,6 +162,8 @@ export const assistantService = defineService('assistant', {
 });
 ```
 
+A `ResourceHandle` is an opaque, owner-bound grant that lives only as long as the host process: storage drivers resolve it for its owner on every call, and nothing (client or server) should persist it. Persist paths or your own document IDs instead, and mint a fresh handle when the file is reopened.
+
 *(Framework-owned `hostService` is imported directly from `@mrowr/desktop-common-ipc` as an independent optional service defining `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`]. No central `appContract` wrapper is needed anywhere.)*
 
 ---
@@ -201,7 +203,7 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
         }
         // Scoped to authorized user so private lists never leak to other tenant members
         await ctx
-          .emitTo(Target.user(userId), 'listAdded', {}, { rev: res.rev, list: res.list })
+          .emitTo(Target.user(userId), 'listAdded', {}, { list: res.list })
           .catch((err) => logger.warn({ err }, 'Signal publish failed'));
         return res.list;
       },
@@ -454,17 +456,24 @@ export function buildAppRouter(deps: AppDeps) {
 
 ### Stage 1: Localhost Dev (`apps/server/src/dev.ts` — Bun on `127.0.0.1`)
 ```ts
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
 
+// A random signing secret per checkout, persisted so signed media URLs stay valid across `bun --watch` restarts
+// (add `.dev-media-secret` to .gitignore; never ship a hard-coded secret).
+const SECRET_FILE = '.dev-media-secret';
+if (!existsSync(SECRET_FILE)) writeFileSync(SECRET_FILE, crypto.randomUUID(), { mode: 0o600 });
+mkdirSync('./dev-workspace', { recursive: true }); // the media root must exist before it is registered
+
 // Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle).
-// It answers only loopback `Host` headers (DNS-rebinding guard), and a stable signing secret keeps signed media
-// URLs valid across `bun --watch` restarts.
+// It answers only loopback `Host` headers (DNS-rebinding guard).
 const mediaServer = startDevMediaServer('./dev-workspace', {
   hostname: '127.0.0.1',
   port: 3001,
-  signingSecret: process.env.DEV_MEDIA_SECRET ?? 'dev-only-secret',
+  signingSecret: readFileSync(SECRET_FILE, 'utf8'),
+  allowOrigins: ['http://localhost:5173'], // CORS for the Vite page (canvas, pdf.js, fetch + Range); omit if unused
 });
 
 const router = buildAppRouter({
@@ -571,7 +580,7 @@ Bun.serve({
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery.
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin`, `window.open` opens `https:` links in the system browser and nothing else, and permission requests (camera, notifications, …) are denied by default.
 
 > **Runtime note:** `apps/desktop` runs on whatever JS runtime the desktop shell provides. If the shell is **Electron**, its main process is **Node**, not Bun, so `@my-app/core` must not import Bun-only modules directly: keep `bun:sqlite` (and similar) behind your repository and driver factories (`createSqliteTodoRepo` can pick `bun:sqlite` under Bun and a Node SQLite driver under Electron). The router itself runs unchanged on both.
 
@@ -583,10 +592,13 @@ import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 const shell = createDesktopShell({
   appId: 'com.example.myapp',
   urlScheme: 'my-app',
-  // Packaged: the built UI, served from the app's own scheme (SPA fallback + a default CSP that allows only the app and
-  // media origins; pass `csp` to replace it, e.g. adding `connect-src 'self' wss://api.example.com` for a hybrid cloud
-  // peer). Dev: the Vite server on loopback, so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
+  // Packaged: the built UI, served from the app's own scheme with SPA fallback and a default CSP that fits a stock Vite
+  // build: scripts only from the app ('self', no inline script), inline styles and data:/blob: images, fonts and workers
+  // allowed, media from shell.mediaOrigin, and no other origin reachable. Pass `csp` to replace it whole, e.g. adding
+  // `connect-src 'self' wss://api.example.com` for a hybrid cloud peer. Dev: the Vite server on loopback, shown at once
+  // so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
   ui: process.env.DEV_UI_URL ? { devUrl: process.env.DEV_UI_URL } : { dir: './ui' },
+  window: { title: 'My App', width: 1200, height: 800, minWidth: 640, minHeight: 480 }, // the main window
 });
 
 const router = buildAppRouter({
@@ -604,7 +616,7 @@ shell.mountIpc(router); // native in-process binding into main frame of shell.ap
 
 // Wire native window close & menu Save directly to fail-closed reverse calls
 // On `{ allow: false, reasons }`, the shell presents a native "Close anyway?" confirm listing `reasons`;
-// a callback that throws or rejects counts as `{ allow: false }` (fail closed)
+// a callback that throws or rejects counts as `{ allow: false }` (fail closed). Quitting (macOS Cmd+Q) asks every window.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
