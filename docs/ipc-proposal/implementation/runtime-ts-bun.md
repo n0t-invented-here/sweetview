@@ -8,18 +8,18 @@ Implementation of `@mrowr/desktop-common-ipc`, `@mrowr/desktop-common-ipc-ws`, a
 
 | Entry point | Runs in | Contents |
 | :--- | :--- | :--- |
-| `@mrowr/desktop-common-ipc` | Browsers, webviews, opaque iframes, Bun, Node | `createIpc`, `defineService`, `t`, `ResourceHandle`, `JsonValue` (type), `hostService`, `allowService`, `RpcError`, `isRpcError`, `fromReadableStream`, `abortable`, `createRouter`, `createService`, `Target`, `Principal`; and the types `IpcClient`, `CreateIpcOptions`, `CallOptions`, `Subscription`, `IframeLike`, `IframeDetachReason`, `Transport`, `EndpointId`, `AppRoute`, `PrincipalInit`, `AuthInfo`, `AuthContext`, `PeerMeta`, `SessionInfo`, `Ctx`, `Middleware`, `Router`, `RouterOptions`, `IpcLogger`, `ServiceImpl`, `RegisteredService` and `SubscriptionFilter` (§3, §5; `Transport`: wire §1). **Web APIs only** (`WebSocket`, `MessageChannel`, `AbortController`, `ReadableStream`, `TextEncoder`, `crypto.getRandomValues`). Its `.d.ts` references no DOM-only types (see `IframeLike`, §3), so Bun backends type-check it without the DOM lib |
+| `@mrowr/desktop-common-ipc` | Browsers, webviews, opaque iframes, Bun | `createIpc`, `defineService`, `t`, `ResourceHandle`, `JsonValue` (type), `hostService`, `allowService`, `RpcError`, `isRpcError`, `fromReadableStream`, `abortable`, `createRouter`, `createService`, `Target`, `Principal`; and the types `IpcClient`, `CreateIpcOptions`, `CallOptions`, `Subscription`, `IframeLike`, `IframeDetachReason`, `Transport`, `EndpointId`, `AppRoute`, `PrincipalInit`, `AuthInfo`, `AuthContext`, `PeerMeta`, `SessionInfo`, `Ctx`, `Middleware`, `Router`, `RouterOptions`, `IpcLogger`, `ServiceImpl`, `RegisteredService` and `SubscriptionFilter` (§3, §5; `Transport`: wire §1). **Web APIs only** (`WebSocket`, `MessageChannel`, `AbortController`, `ReadableStream`, `TextEncoder`, `crypto.getRandomValues`). Its `.d.ts` references no DOM-only types (see `IframeLike`, §3), so Bun backends type-check it without the DOM lib |
 | `…/react` | Browsers | `useSyncedResource`, `useCapability`, `useSession`, `useLifecycleState`, `useEndpoint`, `IpcIframe` (M4) |
-| `…/host` | Bun/Node servers & shells | `createMediaRouter`, `MediaOrigin`, `mediaContentTypeForPath`, `createFileGrants`, `createDialogResultStore`, `createDeepLinkQueue`, `createHostService`, `shellSeamOf`, `originOf` (uses `node:fs`, `node:crypto`) |
-| `…/testing` | `bun test` (Bun lane) and Vitest (Node lane, conformance §4) | `createMemoryPair`, `createMockRouter`, `FakeShellViewTracker` |
-| `@mrowr/desktop-common-ipc-ws/{bun,node,dev}` | Servers | `createBunWsHandler`, `mountNodeWsServer`, `startDevMediaServer` |
-| `@mrowr/desktop-common-ipc-webview` | Desktop shell main process | `ShellHost`, `DesktopShell`, `mountIpc`; `/preload` helpers; `/shell`: `createDesktopShell` from the reference adapter (§8); `/<runtime>` (e.g. `/electron`): the same plus runtime-typed escape hatches (§8) |
+| `…/host` | Bun servers & the desktop shell's Worker | `createMediaRouter`, `MediaOrigin`, `mediaContentTypeForPath`, `createFileGrants`, `createDialogResultStore`, `createDeepLinkQueue`, `createHostService`, `shellSeamOf`, `originOf` (uses `node:fs`, `node:crypto`) |
+| `…/testing` | `bun test` | `createMemoryPair`, `createMockRouter`, `FakeShellViewTracker` |
+| `@mrowr/desktop-common-ipc-ws/{bun,dev}` | Bun servers | `createBunWsHandler`, `startDevMediaServer` |
+| `@mrowr/desktop-common-ipc-webview` | The desktop shell (§8) | Root (Worker side, pure TS): `ShellHost`, `mountIpc`; `/main` (UI thread): `runDesktopShell`, `menuCommand`, `CspAdditions`, `WebPermission`; `/backend` (Worker): `connectDesktopShell`, `DesktopShell`, `ShellDialogs`. Depends on `@n1h/sweetview` and `@n1h/sweetview-webview-bun` |
 
-The packages are ESM-only, with one exception: the Electron adapter's preload ships as a **pre-bundled, self-contained CommonJS file** (`@mrowr/desktop-common-ipc-webview/preload.cjs`), because a sandboxed Electron preload can neither load ESM nor import packages (§8). `zod` (`^4.6`) is a peer dependency and `react` (`^19`) an optional one. Every entry point imports its cross-entry state from **one shared internal module** (one chunk in the published package), so bundlers never duplicate it and no `Symbol.for` globals are exposed. It holds three `WeakMap`s: the schema metadata (contracts §2), each router's **internals** (`WeakMap<Router, RouterInternals>`: the shell seam read by `shellSeamOf`, §6, and the internal test attach that `pair.mountServer` calls, §9) and the **client-only** `MemoryPair` **test-hooks marker** on the pair's client transport and its `connect` factory (`WeakMap<object, { clock?: MemoryPair['clock'] }>`, §9). The server side reads no marker: `pair.mountServer(router)` attaches each of the pair's server transports through `RouterInternals.attachTest(transport, peer, { bypassAuth?, clock? })`, passing the pair's `auth` principal (in place of `authenticate()`) and its manual clock as arguments, with no handshake timeout. The client looks its transport (or factory) up in the marker map when it resolves it (no handshake timeout, the pair's manual clock), because `createIpc({ transport: pair.connect })` is the public path a test takes. So no test-only field appears on the public `PeerMeta`, `attachConnection` or `CreateIpcOptions`. React hooks take the `IpcClient` explicitly (`useSyncedResource(ipc, …)`, `useSession(ipc)`). A bundled-subpath test verifies that the root, `/react`, `/host` and `/testing` share that one module.
+The packages are ESM-only; the shell's init script is bundled into a self-contained string at package build time (§8). `zod` (`^4.6`) is a peer dependency and `react` (`^19`) an optional one. Every entry point imports its cross-entry state from **one shared internal module** (one chunk in the published package), so bundlers never duplicate it and no `Symbol.for` globals are exposed. It holds three `WeakMap`s: the schema metadata (contracts §2), each router's **internals** (`WeakMap<Router, RouterInternals>`: the shell seam read by `shellSeamOf`, §6, and the internal test attach that `pair.mountServer` calls, §9) and the **client-only** `MemoryPair` **test-hooks marker** on the pair's client transport and its `connect` factory (`WeakMap<object, { clock?: MemoryPair['clock'] }>`, §9). The server side reads no marker: `pair.mountServer(router)` attaches each of the pair's server transports through `RouterInternals.attachTest(transport, peer, { bypassAuth?, clock? })`, passing the pair's `auth` principal (in place of `authenticate()`) and its manual clock as arguments, with no handshake timeout. The client looks its transport (or factory) up in the marker map when it resolves it (no handshake timeout, the pair's manual clock), because `createIpc({ transport: pair.connect })` is the public path a test takes. So no test-only field appears on the public `PeerMeta`, `attachConnection` or `CreateIpcOptions`. React hooks take the `IpcClient` explicitly (`useSyncedResource(ipc, …)`, `useSession(ipc)`). A bundled-subpath test verifies that the root, `/react`, `/host` and `/testing` share that one module.
 
 **One build; development warnings:** each package publishes a single ESM build, with no per-environment export conditions. The few non-production warnings (the client's origin diagnostics, wire §7, and its one-time `MAX_SUBS` queueing warning, §3) are gated by the stateless expression `process.env.NODE_ENV !== 'production'`, written literally so Vite, Bun's bundler, esbuild and webpack replace it at build time (as React does) and a production bundle drops the warning code; it is read inside a `try`, so a page loaded without a bundler (no `process`) simply gets no warnings. Under `bun test` (`NODE_ENV=test`) they are on. Server-side warnings (rejected origins, the 30 s cancelled-handler warning) are always on.
 
-**One origin helper (`originOf`, exported from `/host`; the root uses the same internal function):** every place that validates or compares an origin uses it, because WHATWG `new URL(u).origin` is `'null'` for non-special schemes such as a packaged `app://<appId>`. `originOf(url: string): string | null`:
+**One origin helper (`originOf`, exported from `/host`; the root uses the same internal function):** every place that validates or compares an origin uses it, because WHATWG `new URL(u).origin` is `'null'` for non-special schemes such as the packaged macOS origin `app://<appId>` (the packaged Windows origin, `https://<appId>.app.localhost`, is an ordinary `https:` origin). `originOf(url: string): string | null`:
 - parses with `new URL(url)`; a throw → `null`;
 - `http:`, `https:`, `ws:`, `wss:` → `u.origin` if `u.hostname` matches `HOST = /^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])$/` (DNS labels, an IPv4 address or a bracketed IPv6 address), else `null`;
 - `file:`, `ftp:`, `data:`, `javascript:`, `blob:`, `about:` → `null`;
@@ -27,7 +27,7 @@ The packages are ESM-only, with one exception: the Electron adapter's preload sh
 
 The host checks matter because WHATWG parsing alone is too lax for an origin that ends up in a CSP header or an allowlist: a non-special scheme keeps an **opaque host**, which may contain `;`, `*`, `'` and `,` (`new URL("app://x;script-src").host === 'x;script-src'`), and the special schemes accept some of them too. Both host rules admit only the CSP grammar's `host-char`s (letters, digits, `-`), dots and an IPv6 literal, so `app://x;script-src`, `app://*`, `app://'unsafe-inline'` and `http://a;b` all map to `null`.
 
-An **origin entry** (iframe `parentOrigins`, §4; `allowedOrigins`, §7; `MediaRouter` `allowOrigins`, §6; `CspAdditions`, §8) is valid iff `originOf(entry) === entry`, which rejects `'null'`, `'*'`, paths (even a trailing `/`), queries, fragments, userinfo, upper-case hosts, CSP syntax (`;`, `*`, quotes, whitespace) in a host, the `ftp:` scheme and malformed strings. A **URL** (Electron `will-navigate`, permission requests, §8) is same-origin iff `originOf(url) === appOrigin`; a malformed URL is never same-origin. Incoming `Origin` headers are compared as raw strings against the validated entries.
+An **origin entry** (iframe `parentOrigins`, §4; `allowedOrigins`, §7; `MediaRouter` `allowOrigins`, §6; `CspAdditions`, §8) is valid iff `originOf(entry) === entry`, which rejects `'null'`, `'*'`, paths (even a trailing `/`), queries, fragments, userinfo, upper-case hosts, CSP syntax (`;`, `*`, quotes, whitespace) in a host, the `ftp:` scheme and malformed strings. A **URL** (the shell's navigation policy, its IPC sender check and permission requests, §8) is same-origin iff `originOf(url) === appOrigin`; a malformed URL is never same-origin. Incoming `Origin` headers are compared as raw strings against the validated entries.
 
 ---
 
@@ -100,8 +100,8 @@ export interface Subscription {
 1. **`options.transport`:** use it. A factory enables reconnect and `reauthenticate()`. A single-shot instance makes the client go `closed` when it closes, and `reauthenticate()` rejects `DISCONNECTED` without touching it.
 2. **`mode: 'iframe'`:** MessagePort handshake (§4). Never falls back. The child's local concurrency caps are the plugin share, **32 calls, 4 streams and 64 subscriptions** (§4), instead of 128 / 16 / 256.
 3. **`options.url`:** built-in browser `WebSocket`.
-4. **Native factory** (`globalThis.__mrowrIpcConnect`, installed by the preload before page scripts run): each client calls it per connect attempt and gets its **own independent connection** (wire §8), as each Electron `MessageChannelMain` is independent. There is no shared singleton and no "first options win" rule: a second `createIpc()` is simply a second connection. Code that re-runs its client module (Vite HMR re-running `src/ipc.ts`) keeps the live client in `import.meta.hot.data` (frontend guide §1) instead of opening a second connection.
-5. **`options.fallbackUrl`:** built-in browser `WebSocket` (`ws:` on `http:`, `wss:` on `https:`), **only when `location.protocol` is `http:` or `https:`**. It is never reached when the native factory is injected (step 4 wins), and on any other origin (a packaged custom scheme whose preload failed to inject the native factory, `file:`) it is skipped, so a desktop build fails closed (step 6) and never opens a TCP socket. Desktop-only builds omit `fallbackUrl` anyway (frontend guide §1).
+4. **Native factory** (`globalThis.__mrowrIpcConnect`, installed by the shell's init script before page scripts run): each client calls it per connect attempt and gets its **own independent connection** (wire §8: a fresh `connId` on the window's channel). There is no shared singleton and no "first options win" rule: a second `createIpc()` is simply a second connection. Code that re-runs its client module (Vite HMR re-running `src/ipc.ts`) keeps the live client in `import.meta.hot.data` (frontend guide §1) instead of opening a second connection.
+5. **`options.fallbackUrl`:** built-in browser `WebSocket` (`ws:` on `http:`, `wss:` on `https:`), **only when `location.protocol` is `http:` or `https:`**. It is never reached when the native factory is injected (step 4 wins), and on any other origin (a packaged macOS `app:` page without the native factory, `file:`) it is skipped, so a desktop build fails closed (step 6) and never opens a TCP socket. On the packaged Windows origin (`https://<appId>.app.localhost`) the shell injects the factory into every app document before its scripts run, so step 4 always wins there. Desktop-only builds omit `fallbackUrl` anyway (frontend guide §1).
 6. **None:** state becomes `closed`, and operations reject `DISCONNECTED`.
 
 **`docId` scope:** each `IpcClient` generates its `docId` once, at creation, and keeps it across its reconnects, so a WS view keeps its `viewId`. Two clients in one browser document are therefore two WS views. It is 128 random bits (hex) from `crypto.getRandomValues()`, never `crypto.randomUUID()`, which exists only in secure contexts (a plain-`http:` LAN dev page is not one). On shells and `MemoryPair` the host assigns the document's `docId`, which is authoritative (wire §2), and `endpoint.current.docId` always reports the one from `welcome.endpoint`.
@@ -118,7 +118,7 @@ export interface Subscription {
   - **Wire state is per connection** (wire §6): a subscription is *pending* from its `sub_open` on the current connection until that connection's `sub_ack(ok)`, then *active*. A replay re-sends `sub_open`, so a subscription is pending again until its replayed `sub_ack(ok)`, even though its `ready` resolved long ago.
   - A transient disconnect on a reconnectable transport leaves pending and active subscriptions in the replay table (wire §6): a pending `ready` keeps waiting, and both replay on the next `welcome`.
   - `ready` and `closed` have internal no-op rejection handlers attached, so ignoring them never raises an unhandled rejection.
-  - A throwing callback is reported via `reportError` and does not end the subscription. (Everywhere in these documents, *reported via `reportError`* means `typeof reportError === 'function' ? reportError(err) : console.error(err)`, so Node, which has no `reportError`, still logs it.)
+  - A throwing callback is reported via `reportError` and does not end the subscription. (Everywhere in these documents, *reported via `reportError`* means `typeof reportError === 'function' ? reportError(err) : console.error(err)`, so a runtime without `reportError` still logs it.)
   - `unsubscribe()` sends `sub_close` (if `sub_open` was sent on the current connection), removes the entry from the replay table, sets `isClosed` (with `closeError` `undefined`), rejects a pending `ready` with `CANCELLED` and resolves `closed` with `undefined`. A subscription active on the current connection releases its permit at once; one pending on it (including a replay whose `sub_ack` has not arrived yet) keeps the permit until its `sub_ack` arrives (wire §6), so later subscriptions wait in the local queue instead of meeting `RATE_LIMITED`; one not sent on the current connection holds no permit.
   - A non-production client (§1, development warnings) logs one `console.warn` the first time a subscription has to queue above `MAX_SUBS` (256 live subscriptions on one client is almost always a leak).
 - **Reverse-call handlers (`handle.<name>`):**
@@ -269,7 +269,7 @@ Grants are **member-level**, not per-topic: an allowed signal may be subscribed 
 All other port traffic is ordinary wire frames: strings and binary frames. Both sides send binary as an **exact-sized copy**: `const owned = bytes.slice(); port.postMessage(owned, [owned.buffer])`. Transferring the caller's own buffer would hand the untrusted child the rest of a pooled `ArrayBuffer` behind the view and detach it under the caller (wire §1, invariant 2).
 
 **Child (`createIpc({ mode: 'iframe', parentOrigins })`):**
-1. Validate `parentOrigins` **synchronously in `createIpc`**, which throws a `TypeError` for an empty list or any invalid entry (a typo fails at startup, not as a silent 10 s handshake timeout). An entry is valid iff `originOf(entry) === entry` (§1): an `http:`/`https:` origin, or a packaged custom-scheme origin such as `app://com.example.myapp`; `'null'`, `'*'`, paths, queries, fragments, userinfo, a port on a custom scheme and the `file`, `data`, `javascript`, `blob` and `about` schemes are rejected (`ws:`/`wss:` entries are accepted by `originOf` but never match a parent page).
+1. Validate `parentOrigins` **synchronously in `createIpc`**, which throws a `TypeError` for an empty list or any invalid entry (a typo fails at startup, not as a silent 10 s handshake timeout). An entry is valid iff `originOf(entry) === entry` (§1): an `http:`/`https:` origin (including the packaged Windows desktop origin `https://com.example.myapp.app.localhost`), or a packaged custom-scheme origin such as the macOS `app://com.example.myapp`; `'null'`, `'*'`, paths, queries, fragments, userinfo, a port on a custom scheme and the `file`, `data`, `javascript`, `blob` and `about` schemes are rejected (`ws:`/`wss:` entries are accepted by `originOf` but never match a parent page).
 2. Post `iframe-hello` with a **fresh `MessageChannel`** to each `parentOrigin` as the explicit target origin (never `'*'`) at once, then after 50, 100, 250, 500 and 1000 ms, then every 1000 ms until accepted or 10 s have passed (about 14 attempts). Keep the candidate ports.
 3. On the first `accepted`, adopt that port, close the others and run the normal client over it (`hello` → `welcome` …) **without `HANDSHAKE_TIMEOUT`**: the parent's own client enforces it on the real connection, and `detached` is the child's terminal signal. If 10 s pass without acceptance, the child closes every candidate port and the state becomes `closed` (`DISCONNECTED`).
 4. On `pagehide` or `close()`, post `closing`. `session.reauthenticate()` rejects `CAPABILITY_UNAVAILABLE`, and `session.signOut()` does nothing.
@@ -503,7 +503,7 @@ Entries are keyed by `JSON.stringify([tenantId, service, signal, topicKey])`, wh
 - **Ownership comes from connections.** A connection's `(tenantId, userId)` is the principal its handshake produced. Shells never report owners; the tracker only says which views exist.
 - **`view`** matches every live connection of that view owned by `(tenantId, userId)`.
 - **`activePrimary`** uses the tracker's `activePrimaryView()` (the focused primary view, else the most recently focused one still open, §6) when that view has a live connection owned by `(tenantId, userId)`, otherwise the most recently connected **primary** view of `(tenantId, userId)`. A menu's Save therefore goes to the window the user last worked in, even while the app has no focused window (macOS). Everywhere in this document, a **primary view** is a top-level view whose `viewKind !== 'dialog'`.
-- **`window`** (for `callClients`) walks every tracked view in the window. A view with live connections owned by `(tenantId, userId)` yields one entry per connection. A view whose live connections belong to someone else is skipped, and so is one whose connections are **anonymous** (`userId: null`, which no `Target` names): a desktop shell therefore signs every `appOrigin` view in as its fixed local principal (backend guide §5 Stage 3), or a close guard in a still-anonymous view would be skipped and a window whose views are all anonymous would yield `[]` (which `canCloseWindow` treats as fail-closed). A view with **no** live connection (loading, disconnected, or crashed and showing the shell's error screen, wire §8) has no handler to ask, so it yields `{ ok: false, endpoint, error: NO_HANDLER }` (unguarded, as a loading Electron or Tauri window has no `beforeunload` handler), with `endpoint` synthesized from `TrackedView`; a loading window therefore never triggers a spurious "Close anyway?". With no tracker installed the result is `[]`.
+- **`window`** (for `callClients`) walks every tracked view in the window. A view with live connections owned by `(tenantId, userId)` yields one entry per connection. A view whose live connections belong to someone else is skipped, and so is one whose connections are **anonymous** (`userId: null`, which no `Target` names): a desktop shell therefore signs every `appOrigin` view in as its fixed local principal (backend guide §5 Stage 3), or a close guard in a still-anonymous view would be skipped and a window whose views are all anonymous would yield `[]` (which `canCloseWindow` treats as fail-closed). A view with **no** live connection (loading, disconnected, or crashed and showing the shell's error screen, wire §8) has no handler to ask, so it yields `{ ok: false, endpoint, error: NO_HANDLER }` (unguarded, as a loading Tauri window has no `beforeunload` handler), with `endpoint` synthesized from `TrackedView`; a loading window therefore never triggers a spurious "Close anyway?". With no tracker installed the result is `[]`.
 - **Reverse calls** go to top-level connections only. Iframes have no server connection.
 
 ---
@@ -526,7 +526,17 @@ export interface MediaOrigin {
    *  with an empty, '.' or '..' segment, a \0 or \, or an ill-formed string (wire §8). */
   signUrl(target: MediaTarget, opts: SignUrlOptions): string;
 }
-export interface MediaRouter extends MediaOrigin { handle(req: Request): Promise<Response> }
+/** What resolve() answers: handle()'s status and headers, and the file slice its body would read (none for HEAD,
+ *  OPTIONS, 4xx and 405). */
+export interface MediaResolution {
+  readonly status: number; readonly headers: Headers;
+  readonly file?: { readonly path: string; readonly offset: number; readonly length: number };
+}
+export interface MediaRouter extends MediaOrigin {
+  handle(req: Request): Promise<Response>;
+  /** handle() without the read (wire §8): the desktop shell answers the engine with the slice, which C++ streams (§8). */
+  resolve(req: Request): Promise<MediaResolution>;
+}
 export function createMediaRouter(opts: {
   origin: string;
   signingSecret?: string | Uint8Array; // default: per-process random key
@@ -548,7 +558,7 @@ Per request:
    - Root URLs: split the URL path on `/` and decode **each segment** with `decodeURIComponent` (`signUrl` encoded each one, wire §8; a `URIError` on malformed percent-encoding → `404`; a decoded segment that contains `\0`, `/` or `\`, or is `.` or `..` → `404`), then `real = await fs.realpath(join(rootReal, ...segments))`.
 3. **Check containment** (root URLs): with `rel = relative(rootReal, real)`, reject when `rel` is empty, `rel === '..'`, `rel.startsWith('..' + sep)`, or `isAbsolute(rel)`. A file named `..notes.txt` inside the root is therefore allowed. On `win32`, both sides are first normalized: a `\\?\UNC\` prefix becomes `\\`, then a remaining `\\?\` prefix is stripped, then the path is lower-cased.
 4. Check that `fs.stat(real)` reports `isFile()`.
-5. Open with `fs.open(real, 'r')` and stream ≤ 256 KiB positioned reads (`handle.read(buf, 0, n, pos)`) into a `ReadableStream`. The stream's `cancel()` and completion close the handle.
+5. `resolve` stops here and answers `{ status, headers, file: { path: real, offset, length } }` (HTTP semantics in `wire §8`). `handle` goes on: it opens with `fs.open(real, 'r')` and streams ≤ 256 KiB positioned reads (`handle.read(buf, 0, n, pos)`) into a `ReadableStream`, whose `cancel()` and completion close the handle.
 
 HTTP semantics, including URL lifetime, are in `wire §8`.
 
@@ -608,7 +618,7 @@ export interface DeepLinkQueue {
 }
 export function createDeepLinkQueue(router: Router, tracker: ShellViewTracker): DeepLinkQueue; // sends via shellSeamOf(router).sendDeepLink
 ```
-`DeepLinkQueue` depends only on the M1 seam and tracker, so it ships and is tested in M1 with `FakeShellViewTracker`; `mountIpc` (M3b) wires it to the shell. It implements `wire §7` with one insertion-ordered `readied: Set<string>` of primary `viewId`s: `onReady(viewId)` does `readied.delete(viewId); readied.add(viewId)`, and `forgetView(viewId)` does `readied.delete(viewId)`. `push` tries `sendDeepLink` on `tracker.activePrimaryView()`, then on each view of `readied` in **reverse** insertion order (newest first), stopping at the first that returns `true`; only when none accepts does it hold the link (max 64, oldest dropped and logged) for the next `onReady`. Closing the newest window therefore never strands a warm link while an older readied window is still open. `onReady(viewId)` ignores views whose `tracker.view(viewId)?.viewKind === 'dialog'`: they never enter `readied` nor receive held links. A link that arrives while no view is open (macOS keeps the app running with zero windows) is held the same way: the shell adapter's `onDeepLink` opens the main window first, and the link is delivered after that window's `ready`.
+`DeepLinkQueue` depends only on the M1 seam and tracker, so it ships and is tested in M1 with `FakeShellViewTracker`; `mountIpc` (M3b) wires it to the shell. It implements `wire §7` with one insertion-ordered `readied: Set<string>` of primary `viewId`s: `onReady(viewId)` does `readied.delete(viewId); readied.add(viewId)`, and `forgetView(viewId)` does `readied.delete(viewId)`. `push` tries `sendDeepLink` on `tracker.activePrimaryView()`, then on each view of `readied` in **reverse** insertion order (newest first), stopping at the first that returns `true`; only when none accepts does it hold the link (max 64, oldest dropped and logged) for the next `onReady`. Closing the newest window therefore never strands a warm link while an older readied window is still open. `onReady(viewId)` ignores views whose `tracker.view(viewId)?.viewKind === 'dialog'`: they never enter `readied` nor receive held links. A link that arrives while no view is open (macOS keeps the app running with zero windows) is held the same way: the shell's `onDeepLink` opens the main window first, and the link is delivered after that window's `ready`.
 
 ### Dialogs & `hostService` (M3b)
 ```ts
@@ -642,7 +652,7 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
   3. For dialogs, `reserve` a slot.
   4. `await launchView(...)`. If it rejects, `release` the slot and rethrow.
   5. Return `{ viewId }`.
-- **`closeView({ result })`** (Electron `event.reply` + `win.close()`): record `complete(viewId, { closedBy: 'app', result })` if a slot exists, schedule `setTimeout(() => { Promise.resolve().then(() => deps.closeView(viewId)).catch((err) => logger.error({ err, viewId }, 'closeView failed')); })` with `logger = deps.logger ?? console` (a synchronous throw or a rejection from `deps.closeView` is logged, never unhandled), and return. `deps.closeView` closes the view directly, without running the shell's `onCloseRequested` guard: the view itself asked to close. A dialog page that closes itself with plain `window.close()` instead is treated as a **user close**: the shell runs `onCloseRequested` for its window (if installed) and, if allowed, reports `onViewClosed(viewId, 'dismissed')`, so the opener's `awaitViewClosed` resolves `{ closedBy: 'dismissed' }` with no result. The reply is enqueued when the handler's promise resolves, before that macrotask runs. Even if teardown wins the race, nothing is lost: the opener reads the result from the store, and a dialog page that is already gone never observes its own `DISCONNECTED`. No transport delivery hook is needed.
+- **`closeView({ result })`**: record `complete(viewId, { closedBy: 'app', result })` if a slot exists, schedule `setTimeout(() => { Promise.resolve().then(() => deps.closeView(viewId)).catch((err) => logger.error({ err, viewId }, 'closeView failed')); })` with `logger = deps.logger ?? console` (a synchronous throw or a rejection from `deps.closeView` is logged, never unhandled), and return. `deps.closeView` closes the view directly, without running the shell's `onCloseRequested` guard: the view itself asked to close. A dialog page that closes itself with plain `window.close()` instead is treated as a **user close**: the shell runs `onCloseRequested` for its window (if installed) and, if allowed, reports `onViewClosed(viewId, 'dismissed')`, so the opener's `awaitViewClosed` resolves `{ closedBy: 'dismissed' }` with no result. The reply is enqueued when the handler's promise resolves, before that macrotask runs. Even if teardown wins the race, nothing is lost: the opener reads the result from the store, and a dialog page that is already gone never observes its own `DISCONNECTED`. No transport delivery hook is needed.
 - **`awaitViewClosed`** → `dialogs.wait(viewId, requester, ctx.signal)`.
 - **Advertising:** `canAccess` advertises only members enabled by `deps`. `filesDropped` is advertised when `deps.filesDropped` is set, and client calls when listed in `supportedClientCalls`. `onSubscribe.filesDropped` allows any non-anonymous principal; delivery is always `Target.view`, so only the drop-target view receives it.
 
@@ -650,7 +660,7 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
 
 ## 7. WebSocket Server & Dev Media (`@mrowr/desktop-common-ipc-ws`)
 
-- **Origin (`origin.ts`):** `allowedOrigins` must be a non-empty list of explicit origins, each with `originOf(entry) === entry` (§1), so a packaged desktop origin such as `app://com.example.myapp` is accepted next to `https:` ones; an empty list, `'*'`, a path, a trailing `/` or any malformed entry throws at startup. The request's raw `Origin` header is compared by exact string match. A missing or unlisted `Origin` gets HTTP `403` **before** upgrade, and the server logs one `warn` per distinct rejected origin to the handler's `logger` (default `console`), remembering at most 256 distinct origins per handler and logging nothing for later ones, so the set stays bounded under scanning (the browser cannot see the status; the client's own hint is in `wire §7`). Cookies are parsed into `AuthContext.cookies`. Every connection goes through `router.attachConnection(transport, peer, { handshakeTimeoutMs: 10_000 })`. `peer.endpoint` is omitted, so the endpoint is derived from `hello.docId`.
+- **Origin (`origin.ts`):** `allowedOrigins` must be a non-empty list of explicit origins, each with `originOf(entry) === entry` (§1), so the packaged desktop origins (`https://com.example.myapp.app.localhost` on Windows, `app://com.example.myapp` on macOS, §8) are accepted next to `https:` ones; an empty list, `'*'`, a path, a trailing `/` or any malformed entry throws at startup. The request's raw `Origin` header is compared by exact string match. A missing or unlisted `Origin` gets HTTP `403` **before** upgrade, and the server logs one `warn` per distinct rejected origin to the handler's `logger` (default `console`), remembering at most 256 distinct origins per handler and logging nothing for later ones, so the set stays bounded under scanning (the browser cannot see the status; the client's own hint is in `wire §7`). Cookies are parsed into `AuthContext.cookies`. Every connection goes through `router.attachConnection(transport, peer, { handshakeTimeoutMs: 10_000 })`. `peer.endpoint` is omitted, so the endpoint is derived from `hello.docId`.
 - **Bun (`/bun`):**
   ```ts
   export interface IpcSocketData { readonly kind: 'mrowr-ipc'; readonly origin: string; readonly cookies: Readonly<Record<string, string>> }
@@ -667,50 +677,190 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
   **Supported Bun and `bun-types`:** `-ws` requires **Bun ≥ 1.4.2** and declares `bun-types` `^1.4` as an optional peer dependency (its `/bun` `.d.ts` names Bun's `WebSocketHandler`; `@types/bun` `^1.4` works equally). Those types declare `ServerWebSocket.getBufferedAmount()`, which the drain gate above calls, `Bun.serve({ idleTimeout })`, which `/dev` and the backend guide's LAN server pass, and `ServerWebSocket.terminate()` (`CLOSE_GRACE`, wire §1). M2 CI type-checks `/bun`, `/dev`, the backend guide's Stage 1 and its LAN server against the newest `bun-types` 1.x, and runs the `-ws` suites on the newest Bun.
 
   Bun allows **one** `websocket` handler per `Bun.serve`. Apps with other WebSocket endpoints tag their own upgrades with a different `data.kind` and delegate. The IPC handler ignores sockets whose `data.kind !== 'mrowr-ipc'`.
-- **Node (`/node`):** `mountNodeWsServer(router, { httpServer, path = '/_ipc', allowedOrigins, logger? }): { close(): Promise<void> }` uses `new WebSocketServer({ noServer: true, maxPayload: 1 MiB })` on `httpServer.on('upgrade')`. It handles only `path`, rejects with `403` before `handleUpgrade`, and runs the `ws` ping/pong heartbeat.
 - **Dev media (`/dev`):** `startDevMediaServer(rootDir, { hostname = '127.0.0.1', port = 3001, signingSecret?: string | Uint8Array, allowOrigins?: readonly string[] }): DevMediaServer` (`MediaOrigin & { readonly listening: Promise<void>; close(): Promise<void> }`) **returns synchronously**:
-  1. Assert a loopback hostname (`127.0.0.1`, `::1`, `localhost`) and a fixed `port` in `1..=65535`; anything else, including `port: 0`, throws, so `origin` is known synchronously on Bun and Node alike.
+  1. Assert a loopback hostname (`127.0.0.1`, `::1`, `localhost`) and a fixed `port` in `1..=65535`; anything else, including `port: 0`, throws, so `origin` is known synchronously.
   2. `registerRoot('workspace', rootDir)` with `realpathSync`, so the root is pinned before any socket exists. `rootDir` must already exist (a missing one throws here; the backend guide's Stage 1 creates it first).
-  3. Bind `MediaRouter.handle` behind a **`Host` check**: a request whose `Host` header is not a loopback name (`127.0.0.1`, `[::1]`, `localhost`) with the bound port gets `403`, so a DNS-rebinding page cannot reach the server under its own hostname. When `port` is `80`, the bare loopback name (no `:80`, as browsers send it) is accepted too. On Bun, `Bun.serve` binds synchronously (a bind failure throws here) and `listening` is already resolved; it passes `idleTimeout: 120` (Bun's 10 s default would cut a `<video>` range download that the player has paused). On Node, `node:http` `listen` binds asynchronously, so `listening` resolves once bound and rejects on a bind failure (for example `EADDRINUSE`).
+  3. Bind `MediaRouter.handle` behind a **`Host` check**: a request whose `Host` header is not a loopback name (`127.0.0.1`, `[::1]`, `localhost`) with the bound port gets `403`, so a DNS-rebinding page cannot reach the server under its own hostname. When `port` is `80`, the bare loopback name (no `:80`, as browsers send it) is accepted too. `Bun.serve` binds synchronously (a bind failure such as `EADDRINUSE` throws here), so `listening` is already resolved; it passes `idleTimeout: 120` (Bun's 10 s default would cut a `<video>` range download that the player has paused).
 
   Passing a stable `signingSecret` keeps signed URLs valid across `bun --watch` restarts. `allowOrigins` is passed through to the `MediaRouter` (wire §8, CORS), e.g. `['http://localhost:5173']` for a page that draws media into a canvas.
 
 ---
 
-## 8. Desktop Shell Seam (`@mrowr/desktop-common-ipc-webview`, M3b)
+## 8. Desktop Shell (`@mrowr/desktop-common-ipc-webview`, M3a + M3b)
 
-Pure TypeScript. It has no `bun:ffi`, no C ABI and no native buffers. A shell runtime (Electron, or the Bun-hosted runtime chosen in M3a) implements `ShellHost` once, usually in ~100–200 lines on top of its own primitives. Under Electron the main process, and therefore the router and `@my-app/core`, runs on **Node**, which the router supports; apps keep Bun-only modules such as `bun:sqlite` behind their repository and driver factories (backend guide §5 Stage 3).
+There is one desktop shell, on our own stack: **`sweetview-webview`** (our C++ fork of `webview/webview` 0.12: WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux), driven through **`@n1h/sweetview-webview-bun`** (`bun:ffi`) by **`@n1h/sweetview`** (window runner, SPSC ring, `src/native`). Desktop apps are real Bun: `bun build --compile ./main.ts ./backend.ts` produces one executable (sweetview's convention for a worker entrypoint), so `bun:sqlite`, `Bun.file` and every other Bun API work in the backend. Windows and macOS ship in v0.1; Linux is deferred (sweetview throws there today), and the C additions below are shaped so WebKitGTK can follow.
 
+### Threads
+| Thread | What it is | What runs there |
+| :--- | :--- | :--- |
+| **UI** | Bun's main thread, blocked in `webview_run` once start-up is done: no timers and no I/O promises after that | `runDesktopShell` (`/main`): every C call except `webview_dispatch`; the engines' synchronous callbacks (IPC envelopes, scheme requests, navigation, permission, lifecycle, close, drop, download, accelerator, open-url); the app-asset table; native windows, menus, pickers and the close confirm; the ring drain |
+| **Worker** | A Bun `Worker` that `runDesktopShell` starts from the `backend` module | `connectDesktopShell` (`/backend`): the `ShellHost`, `mountIpc`, the router and all app code, `MediaRouter.resolve`, `FileGrants`, `DialogResultStore`, `DeepLinkQueue`, the 15 s boot timers and the quit walk |
+| **Page** | The webview's document | The init script (`__mrowrIpcConnect`, wire §8) and the app |
+
+- **UI → Worker:** `worker.postMessage` (a synchronous enqueue that works while the UI thread is blocked), one message per envelope or event, tagged with its view.
+- **Worker → UI:** records in one `SharedArrayBuffer` ring (8 MiB, so it always holds several maximum-size frames) carrying page envelopes, scheme responses and shell commands (show, navigate, open a picker or a confirm, close a window) in one FIFO, plus one coalesced `webview_dispatch(drain)` wakeup. The shell writes with a non-blocking `Ring.tryWrite`, never with `write`'s `Atomics.wait`: while the ring is full it keeps records in an in-memory overflow queue, in order, and flushes it when the drain reports progress (`worker.postMessage({ kind: 'drained' })`), so the Worker's event loop (every other window, the timers, a hybrid cloud WebSocket) never stalls behind a busy UI thread. The shell's transport therefore never returns `false` (wire §1).
+- **Drain:** one drain delivers every record of one wakeup, with all envelopes for one webview in a single `webview_post_ipc` call (a JSON array, wire §8). A `draining` guard makes it non-reentrant, and it re-arms the wakeup when records arrived while it ran. **Modal work never runs inside the drain:** a picker or confirm command runs from its own posted task (`webview_dispatch`), because a modal loop pumps `WM_APP` and the main queue, so the drains it runs keep delivering frames to every other window (M3a probe 3 checks this on both OSes).
+- **Policy without a round trip:** navigation, new-window and permission decisions are synchronous engine callbacks on the UI thread, so the UI half decides them from data fixed at start-up (`appOrigin`, `mediaOrigin`, `permissions`) and forwards what the Worker must act on (a download, a dropped file, a close request) as events. Every other decision is made in the Worker.
+
+### C ABI additions (`sweetview-webview`, M3a)
+Hooks on engine objects go in C++; OS-shell work stays in sweetview's TypeScript FFI, where its infrastructure already lives (wry's and tao's split). Every function follows the existing conventions (`webview_*`, a `webview_error_t` result, callbacks taking `void *arg`), and each item names its wry precedent.
+
+| # | C API | WebView2 | WKWebView | WebKitGTK | wry precedent |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| C1 | `webview_create_with_options(const webview_options_t *)`: `debug`, `window`, `start_hidden`, `user_data_dir`, `served_origins` (the app and media origins), `browser_accelerators`, `context_menus` | User-data folder from the option (`appDataDir(appId)/WebView2`, never `%APPDATA%\<exe name>`, which every app run with `bun` shares); one request filter per served origin; packaged builds turn off `AreBrowserAcceleratorKeysEnabled` (F5, Ctrl+R) and `AreDefaultContextMenusEnabled` (its Reload item); `start_hidden` skips `window_show` | `setURLSchemeHandler:forURLScheme:` for `app` and `media`, which must run before the `WKWebView` exists; no `makeKeyAndOrderFront:` while hidden | `webkit_web_context_register_uri_scheme` plus `webkit_security_manager_register_uri_scheme_as_secure` / `_as_cors_enabled`; data dir through `WebKitWebsiteDataManager` | `WebViewBuilder`, `WebContext::new(data_dir)`, `with_visible(false)`, `with_https_scheme` |
+| C2 | `webview_set_ipc_handler(w, fn(msg, len, source_url, is_main_frame, arg), arg)` and `webview_post_ipc(w, msg, len)`: the raw channel of wire §8, outside the `webview_bind` JSON/Promise/eval path | Handler: `WebMessageReceived` (`TryGetWebMessageAsString`, `get_Source`); a message that is not a `webview_bind` call (those start with `{`) goes here. Post: `PostWebMessageAsString` | Handler: a second script-message handler, `__mrowr_ipc`, reading `frameInfo.isMainFrame` and `frameInfo.request.URL`. Post: `evaluateJavaScript` of the init script's receiver | Handler: `script-message-received::__mrowr_ipc` (no frame info: `is_main_frame` is reported unknown). Post: `webkit_web_view_evaluate_javascript` | `with_ipc_handler(Request<String>)`, whose URL drives the origin check |
+| C3 | `webview_set_request_handler(w, fn(req_id, method, url, headers, arg), arg)`, `webview_request_respond(w, req_id, status, headers, data, len)` and `webview_request_respond_file(w, req_id, status, headers, path, offset, length)` | `WebResourceRequested` with `GetDeferral`, completed later; a file body is a bounded `IStream` over the slice | Keeps each `WKURLSchemeTask` until it is answered; **tracks `stopURLSchemeTask:` and never touches a stopped task** (that raises an `NSException`); sends a slice in 256 KiB `didReceiveData:` chunks | `webkit_uri_scheme_request_finish_with_response` over a `GInputStream` of the slice | `with_asynchronous_custom_protocol(name, fn(req, responder))` |
+| C4 | `webview_set_asset_headers(w, headers)` and `webview_set_asset_fallback(w, "index.html")` on the existing asset table (`webview_set_asset`): extra headers on every asset response, and the SPA fallback with the dot rule (below) | The existing table, extended | The existing handler, extended | Serve the table (today Linux stores it but serves nothing) | Tauri's asset resolver |
+| C5 | `webview_set_event_handler(w, fn(kind, json, arg) → int, arg)`: one callback for every engine and window event below; for a decision event the return value allows (`1`) or denies (`0`) | See the table below | | | `with_navigation_handler`, `with_new_window_req_handler`, `with_on_page_load_handler`, `with_drag_drop_handler`, `with_download_started_handler`, tao `CloseRequested` |
+| C6 | Bump the pinned WebView2 SDK (`cmake/webview.cmake`, `1.0.1150.38` today) to one that declares `ICoreWebView2WebMessageReceivedEventArgs2` / `ICoreWebView2File` (drop paths) and `DownloadStarting`; M3a pins the exact version | ✓ | — | — | — |
+| C7 | No default grants: remove the unconditional `CLIPBOARD_READ` allow (WebView2, any origin today) and `DOMPasteAllowed` / `javaScriptCanAccessClipboard` (WKWebView); every permission goes through C5 | ✓ | ✓ | — | `with_clipboard` |
+
+| C5 event | WebView2 | WKWebView | WebKitGTK |
+| :--- | :--- | :--- | :--- |
+| `navigation` `{ url, main_frame }` (decision) | `NavigationStarting` (also fires on redirects) | a new `WKNavigationDelegate`'s `decidePolicyForNavigationAction:` (the library sets none today) | `decide-policy` (navigation action) |
+| `new-window` `{ url }` (decision) | `NewWindowRequested`, `put_Handled(TRUE)` | `createWebViewWithConfiguration:` returning nil | `create` returning `NULL` |
+| `permission` `{ origin, kind }` (decision) | `PermissionRequested` | `requestMediaCapturePermissionForOrigin:` (macOS 12+) | `permission-request` |
+| `committed` | `ContentLoading` | `didCommitNavigation:` | `load-changed` `COMMITTED` |
+| `load-failed` `{ url, code }` | `NavigationCompleted` with `IsSuccess` false | `didFailProvisionalNavigation:` | `load-failed` |
+| `process-gone` | `ProcessFailed` | `webViewWebContentProcessDidTerminate:` | `web-process-terminated` |
+| `close-requested` (decision) | the library's own `WM_CLOSE` | `windowShouldClose:`, and `applicationShouldTerminate:` answered `NSTerminateLater` | `close-request` / `delete-event` |
+| `drop` `{ paths, x, y }` | the init script's `chrome.webview.postMessageWithAdditionalObjects` → `ICoreWebView2File::get_Path` | `performDragOperation:` on the `WKWebView` (file URLs; `y` flipped to the viewport's top-left), which still calls `super`, so DOM drop events fire | `drag-data-received` / `GtkDropTarget` |
+| `download` `{ url }` (decision) | `DownloadStarting` | `navigationAction.shouldPerformDownload` / `WKDownload` | `download-started` |
+| `accelerator` `{ key, mods }` | `AcceleratorKeyPressed` (WebView2 sees keys before the window's menu) | not needed: `NSMenu` key equivalents | `GtkShortcutController` |
+| `fullscreen` `{ on }` | `ContainsFullScreenElementChanged` (the shell resizes the window itself) | not needed (`fullScreenEnabled` is already set) | `enter-fullscreen` / `leave-fullscreen` |
+| `open-url` `{ url }` | — (argv and single instance, below) | `application:openURLs:` on the app delegate, buffered in C++ until a handler is set | — (argv) |
+
+C++ unit tests join the existing `core/tests/src/unit_tests.cc`: the asset header and SPA-fallback rules, the request lifecycle (a respond after a stop is a no-op) and the navigation decision table.
+
+### Bun FFI additions (`@n1h/sweetview-webview-bun`, M3a)
+- Bind C1–C5 through the existing lazy fork-library pattern, with real `i32` returns (today every `webview_error_t` symbol is declared `void`, so errors are dropped), and add a typed `Webview.create(options)`.
+- Bind `webview_dispatch` and `webview_get_native_handle` (sweetview's worker `dlopen`s them separately today).
+- `Webview.destroy()` stops calling `webview_terminate`: closing a dialog or a second window must not end the app's event loop (the library already ends it when the last window it owns closes).
+- Pass owned buffers to C instead of `ptr()` of a temporary encoding.
+- One non-threadsafe `JSCallback` per handler, which is safe because every engine callback fires on the UI thread (as `bindRaw` does today).
+
+### sweetview additions (`@n1h/sweetview`, TypeScript only)
+- `Ring.tryWrite` (non-blocking) and a reentrancy guard on `drain`.
+- `src/native`, Windows and macOS:
+  - **Pickers:** `pickFiles` (`IFileOpenDialog` without `FOS_PICKFOLDERS`, with `FOS_ALLOWMULTISELECT` and `SetFileTypes`; `NSOpenPanel`) and `pickSavePath` (`IFileSaveDialog`; `NSSavePanel`), modal to the window on Windows and app-modal on macOS, next to today's `pickFolder`.
+  - **Native confirm:** `MessageBoxW` owned by the window (`TaskDialogIndirect` needs comctl32 v6, which `bun.exe`'s manifest does not declare); `NSAlert`.
+  - **Menus:** macOS: the app menu plus File → Save, Edit and Window, with key equivalents; Windows: an `HMENU` menu bar handled through `WM_COMMAND`, whose shortcuts come from the C5 `accelerator` event, because WebView2 sees keys first.
+  - **App state:** `WM_ACTIVATEAPP`; `NSApplicationDidBecomeActive` / `DidResignActive` (a desktop app never reports `'suspended'`).
+  - **External links:** `ShellExecuteW`; `NSWorkspace openURL:`.
+  - **Deep links and single instance:** on Windows the shell registers `HKCU\Software\Classes\<urlScheme>` for the executable, a named mutex keyed on `appId` makes a second launch forward its argv with `WM_COPYDATA` to the first instance's message-only window and exit (tauri-plugin-single-instance's pattern), and a cold-start link comes from argv; on macOS `makeMacApp({ urlSchemes })` writes `CFBundleURLTypes`, and links arrive as the C5 `open-url` event. No TCP anywhere.
+- Close interception moves from `nativeWindow().onCloseRequest` (which on macOS only retargets the red close button) to C5 `close-requested`, which also covers Cmd+W, `performClose:`, `window.close()` and Cmd+Q.
+
+### `ShellHost` and `mountIpc` (Worker, pure TypeScript)
+`ShellHost` is the seam between the shell and the router. The Worker half of the shell implements it over the ring; tests implement it in memory.
 ```ts
 export interface ShellHost {
   readonly appOrigin: string;
   readonly viewTracker: ShellViewTracker;
-  onConnection(cb: (c: { view: TrackedView; transport: Transport }) => void): () => void; // one per connect() call (TrackedView, §6)
+  onConnection(cb: (c: { view: TrackedView; transport: Transport }) => void): () => void; // one per `o` envelope (connect() call; TrackedView, §6)
   /** 'crashed' only for a dialog: a crashed primary view stays open with the error screen (wire §8, requirement 4). */
   onViewClosed(cb: (viewId: string, reason: 'app' | 'dismissed' | 'crashed') => void): () => void;
-  onDeepLink(cb: (route: AppRoute) => void): () => void; // with no view open (macOS), the adapter opens the main window first (§6, Deep links)
+  onDeepLink(cb: (route: AppRoute) => void): () => void; // with no view open (macOS), the shell opens the main window first (§6, Deep links)
   onAppStateChange(cb: (state: 'active' | 'background' | 'suspended') => void): () => void;
   /** position: the drop point in the view's CSS pixels (relative to its viewport). */
   onFilesDropped?(cb: (viewId: string, paths: readonly string[], position: { x: number; y: number }) => void): () => void;
-  revealView(viewId: string, docId: string): void; // first ready per document: show window / hide splash / dismiss any error screen (idempotent per docId)
-  // The adapter itself shows a document's view with its error screen if no ready arrives within 15 s of its navigation
-  // commit, at once on a main-frame load failure, and on a renderer crash (wire §8); a later ready still calls
-  // revealView, which dismisses that screen. ui: { devUrl } windows are shown at once and have no boot timeout.
+  revealView(viewId: string, docId: string): void; // first ready per document: show the window (idempotent per docId)
+  // The shell itself shows a document's window with its error screen if no ready arrives within 15 s of its navigation
+  // commit, at once on a main-frame load failure, and on a web-content process crash (wire §8). The error screen
+  // replaces the document; its Reload link loads the app URL again. ui: { devUrl } windows are shown at once and have
+  // no boot timeout.
 }
 export function mountIpc(router: Router, host: ShellHost, opts: {
   dialogs: DialogResultStore; deepLinks?: DeepLinkQueue; fileGrants?: FileGrants;
   logger?: IpcLogger; // default: console (e.g. a failed drop mint or emit)
 }): () => void;
+```
+**`mountIpc` wiring** (through `const seam = shellSeamOf(router)`):
+- `seam.setViewTracker(host.viewTracker)`.
+- `onConnection` → `router.attachConnection(transport, { origin: view.origin, cookies: {}, endpoint: view }, { handshakeTimeoutMs: 10_000 })`. `view.docId` (the document's token, wire §8) is authoritative over `hello.docId`.
+- Control hooks: `onReady` calls `host.revealView(viewId, docId)` (idempotent per `docId`) and `deepLinks.onReady(viewId)`.
+- Host events:
+  - `onDeepLink` → `deepLinks.push`.
+  - `onAppStateChange` → `seam.sendAppState`.
+  - `onViewClosed` → `dialogs.complete(viewId, { closedBy: reason })` (first completion wins), `dialogs.forgetOpener(viewId)` and `deepLinks.forgetView(viewId)`. File grants are owner-bound for the process lifetime (§6), so nothing is released.
+  - `onFilesDropped(viewId, paths, position)` → `const p = seam.principalOf(viewId)`. If `p?.userId` is null (the view is unknown, closed, not yet connected, or anonymous), the drop is ignored and logged. Otherwise `fileGrants.mint(paths, { tenantId: p.tenantId, userId: p.userId })`, then `router.emitTo(Target.view(p.userId, viewId, { tenantId: p.tenantId }), hostService, 'filesDropped', {}, { handles, position })`. A throwing `mint` (for example `PAYLOAD_TOO_LARGE` for a drop above `max`) or a rejected `emitTo` is caught and logged with `logger.error`, never unhandled.
 
-/** The guide-facing shell object: what createDesktopShell from @mrowr/desktop-common-ipc-webview/shell returns (backend guide §5 Stage 3). */
+### The two entry points
+An app has two modules, as every sweetview app does: `main.ts` on the UI thread and `backend.ts` in the Worker. `/main` never loads the router, and `/backend` never loads `bun:ffi`.
+```ts
+// @mrowr/desktop-common-ipc-webview/main (UI thread)
+import type { HTMLBundle } from 'bun';
+import type { MenuTemplate, NativeWindow } from '@n1h/sweetview/native';
+import type { TrackedView } from '@mrowr/desktop-common-ipc/host';
+
+/** Web permissions an app may grant to appOrigin; everything is denied by default, and no other kind is ever granted. */
+export type WebPermission = 'camera' | 'microphone' | 'geolocation' | 'notifications' | 'clipboard-read';
+
+/** Sources an app adds to the default CSP's directives. Each entry is one origin, valid iff originOf(o) === o (§1: an
+ *  http:, https:, ws: or wss: origin, or a custom-scheme origin such as app://<appId>); anything else (keywords, paths,
+ *  wildcards, whitespace, ';') makes runDesktopShell throw a TypeError. script-src takes no origins: its only
+ *  loosening is wasmUnsafeEval, which adds 'wasm-unsafe-eval' (WebAssembly compilation, never JS eval). */
+export interface CspAdditions {
+  readonly connectSrc?: readonly string[]; readonly frameSrc?: readonly string[];
+  readonly imgSrc?: readonly string[];     readonly mediaSrc?: readonly string[];
+  readonly fontSrc?: readonly string[];    readonly styleSrc?: readonly string[];
+  readonly objectSrc?: readonly string[];  readonly wasmUnsafeEval?: boolean;
+}
+
+/** Starts the shell on this (the main) thread, starts the backend Worker, creates the main window hidden and runs the
+ *  OS event loop. Resolves after the app has quit. Throws (TypeError) for an invalid option, and on an OS the shell
+ *  does not support. */
+export function runDesktopShell(opts: {
+  /** Reverse-DNS app ID matching /^[a-z0-9-]+(\.[a-z0-9-]+)*$/ (e.g. 'com.example.myapp'); otherwise a TypeError.
+   *  It fixes both origins (wire §8, requirement 6), the WebView2 user-data folder, shell.paths.appData and the
+   *  single-instance lock. */
+  appId: string;
+  /** Deep-link scheme, e.g. 'my-app'; must match /^[a-z][a-z0-9+.-]*$/ and must not be one of the shell's own schemes
+   *  ('app', 'media') or a built-in web or OS scheme ('http', 'https', 'ws', 'wss', 'file', 'ftp', 'data', 'javascript',
+   *  'blob', 'about'); otherwise a TypeError. A link u = new URL(link) on this scheme becomes the AppRoute
+   *  { path: '/' + u.host + u.pathname, query: u.search, hash: u.hash } when u.host is non-empty (the host is folded into
+   *  the path: 'my-app://workspace/42#s' → { path: '/workspace/42', query: '', hash: '#s' }), else { path: u.pathname, … };
+   *  a link that does not parse, is on another scheme or has a part over 4096 UTF-8 bytes is dropped and logged. */
+  urlScheme: string;
+  /** The Worker module (it calls connectDesktopShell and mounts the router). A relative path resolves against this
+   *  entry module, as sweetview's `worker` option does; pass it to `bun build --compile` as a second entrypoint. */
+  backend: string | URL;
+  /** { dir }: a built UI folder (a Vite `dist`), loaded into the app-asset table at start-up. A relative dir resolves
+   *  against the folder of the compiled executable (under `bun run`, of this entry module), never the working
+   *  directory, which for an app launched from Finder or Explorer is not the install folder.
+   *  { page }: an HTML import (`import index from './index.html'`), bundled by Bun and embedded in the executable.
+   *  csp adds sources to the default CSP below.
+   *  { devUrl }: a loopback http: dev server (Vite), loaded directly so HMR works inside the shell (shown at once, no
+   *  app-asset CSP, DevTools on). devUrl must parse as an http: URL whose hostname is 127.0.0.1, [::1] or localhost;
+   *  anything else is a TypeError, so a remote or https: page can never become appOrigin and receive the native factory. */
+  ui: { dir: string; csp?: CspAdditions } | { page: HTMLBundle; csp?: CspAdditions } | { devUrl: string };
+  /** The main window: CSS-pixel size and title (default: 1100 × 800, the document's <title>). */
+  window?: { title?: string; width?: number; height?: number; minWidth?: number; minHeight?: number };
+  /** Granted to appOrigin only; every other request, and any request from another origin, is denied. */
+  permissions?: readonly WebPermission[];
+  /** Builds the application menu from the shell's default one (its File → Save item calls the backend's onMenuSave).
+   *  Items run on the UI thread: give a custom item `click: menuCommand('export-pdf')` to reach the backend's
+   *  shell.onMenuCommand. */
+  menu?(defaults: MenuTemplate): MenuTemplate;
+  /** Each native window (the main window, openView windows) right after it is created, before it is shown. */
+  onWindowCreated?(win: NativeWindow, view: TrackedView): void;
+}): Promise<void>;
+/** A menu item's click handler that forwards `id` to the backend's shell.onMenuCommand. */
+export function menuCommand(id: string): () => void;
+```
+```ts
+// @mrowr/desktop-common-ipc-webview/backend (Worker)
+/** Resolves once the UI thread's start-up message arrives; rejects outside a Worker started by runDesktopShell. */
+export function connectDesktopShell(): Promise<DesktopShell>;
+
+/** The guide-facing shell object (backend guide §5 Stage 3), on the Worker. */
 export interface DesktopShell {
-  readonly appOrigin: string;                   // follows the selected UI: `app://${appId}` for { dir }, new URL(devUrl).origin for { devUrl }
-  readonly mediaOrigin: MediaOrigin;            // origin `media://${appId}`; served through the runtime's protocol handler → MediaRouter.handle (grants: the shell's FileGrants)
+  readonly appOrigin: string;                   // packaged: `https://${appId}.app.localhost` (Windows), `app://${appId}` (macOS); new URL(devUrl).origin for { devUrl }
+  readonly mediaOrigin: MediaOrigin;            // origin `https://${appId}.media.localhost` (Windows), `media://${appId}` (macOS); answered through MediaRouter.resolve (grants: the shell's FileGrants)
   readonly dialogs: ShellDialogs;               // native pickers + FileGrants.mint/resolve
-  readonly paths: { appData(name: string): string };
+  readonly paths: { appData(name: string): string }; // join(appDataDir(appId), name), sweetview's per-user app folder
   readonly logger: { warn(obj: object, msg: string): void; error(obj: object, msg: string): void; info(obj: object, msg: string): void };
   /** createHostService(deps) pre-wired to this shell: filesDropped: true, supportedClientCalls: ['saveRequested', 'beforeClose'],
-   *  logger: this shell's logger. The reference shell therefore always advertises beforeClose. */
+   *  logger: this shell's logger. The shell therefore always advertises beforeClose. */
   createHostService(): RegisteredService;
   mountIpc(router: Router): () => void;         // mountIpc(router, host, { dialogs, deepLinks, fileGrants, logger })
   /** Asked before a window closes. On { allow: false, reasons } the shell shows a native confirm, modal to that window
@@ -722,10 +872,12 @@ export interface DesktopShell {
    *  One request per window at a time: a close click (or quit) while that window's check or confirm is still open is
    *  ignored, so a double click never stacks two confirms. */
   onCloseRequested(cb: (windowId: string) => Promise<{ allow: boolean; reasons: readonly string[] }>): void;
-  /** The one built-in menu hook: the File → Save item (CmdOrCtrl+S) of the adapter's default application menu.
-   *  Other menu items are added through the runtime subpath's menuTemplateOf (below) and call router.callClient
-   *  with an app-defined client call (backend guide §4). */
+  /** The default menu's File → Save item (CmdOrCtrl+S). */
   onMenuSave(cb: () => unknown): void;
+  /** Custom menu items built with menuCommand(id) on the UI thread (runDesktopShell's `menu`). */
+  onMenuCommand(cb: (id: string) => unknown): void;
+  /** Call after mountIpc and the callbacks: only now does the main window load the UI, so no page connects before
+   *  the router is mounted. */
   start(): void;
 }
 export interface ShellDialogs {
@@ -736,67 +888,29 @@ export interface ShellDialogs {
   resolve(handle: ResourceHandle, owner: GrantOwner): string | null;
 }
 ```
-**`mountIpc` wiring** (through `const seam = shellSeamOf(router)`):
-- `seam.setViewTracker(host.viewTracker)`.
-- `onConnection` → `router.attachConnection(transport, { origin: view.origin, cookies: {}, endpoint: view }, { handshakeTimeoutMs: 10_000 })`. `view.docId` is authoritative over `hello.docId`.
-- Control hooks: `onReady` calls `host.revealView(viewId, docId)` (idempotent per `docId`) and `deepLinks.onReady(viewId)`.
-- Host events:
-  - `onDeepLink` → `deepLinks.push`.
-  - `onAppStateChange` → `seam.sendAppState`.
-  - `onViewClosed` → `dialogs.complete(viewId, { closedBy: reason })` (first completion wins), `dialogs.forgetOpener(viewId)` and `deepLinks.forgetView(viewId)`. File grants are owner-bound for the process lifetime (§6), so nothing is released.
-  - `onFilesDropped(viewId, paths, position)` → `const p = seam.principalOf(viewId)`. If `p?.userId` is null (the view is unknown, closed, not yet connected, or anonymous), the drop is ignored and logged. Otherwise `fileGrants.mint(paths, { tenantId: p.tenantId, userId: p.userId })`, then `router.emitTo(Target.view(p.userId, viewId, { tenantId: p.tenantId }), hostService, 'filesDropped', {}, { handles, position })`. A throwing `mint` (for example `PAYLOAD_TOO_LARGE` for a drop above `max`) or a rejected `emitTo` is caught and logged with `logger.error`, never unhandled.
+The package's internal test-hooks entry (`@mrowr/desktop-common-ipc-webview/testing`, never re-exported) scripts what CI cannot click: native picker results, the save path of a download, the answer to the "Close anyway?" confirm (`'closeAnyway' | 'cancel'`), OS file drops, app-state changes, and a report of the listening sockets of the app's whole process tree for the zero-TCP audit (conformance §4, M3b).
 
-**Preload (`/preload`):** `installPreload({ appOrigin, filesDropped, openChannel })` implements the shell-channel requirements of `wire §8`. It captures no page errors (wire §8, requirement 5) and never parses wire frames:
-- Only on the top-level frame of `appOrigin`, it registers `globalThis.__mrowrIpcConnect`. Each call opens a new, independent channel via `openChannel()`, which carries strings and `Uint8Array`s directly.
-- **OS file drops** (only when `filesDropped` is `true`, i.e. the shell advertises `filesDropped`): a capture-phase `dragover`/`drop` listener on `window` calls `preventDefault()` for drags that carry files (so the page never navigates to the file; app `onDrop` handlers still run) and, on `drop`, reports the dropped files' native paths and `{ x: event.clientX, y: event.clientY }` to the host, which fires `ShellHost.onFilesDropped` for that view. Files without a native path (dragged from another page) are skipped.
+### Init script
+The shell builds one self-contained script string at package build time (it imports nothing at runtime), writes `appOrigin` and the `filesDropped` flag into it, and installs it with `webview_init` before the window's first navigation. It implements wire §8: the top-frame and origin gate, the document token, the non-writable `__mrowrIpcConnect`, the envelope codec (it parses only the outer array and the envelope header), the receiver for host → page messages, and the back-forward-cache close. It captures no page errors.
+- **OS file drops on WebView2** (only when the shell advertises `filesDropped`): a capture-phase `dragover`/`drop` listener on `window` calls `preventDefault()` for drags that carry files (so the page never navigates to the file; app `onDrop` handlers still run) and, on `drop`, sends the dropped `File`s with `chrome.webview.postMessageWithAdditionalObjects` together with `{ x: event.clientX, y: event.clientY }`, so C++ reads their native paths (`ICoreWebView2File::get_Path`) and raises the C5 `drop` event. On macOS the drop is read natively (C5). Either way the UI thread checks the payload (`paths` a non-empty array of non-empty strings without `\0`, `x` and `y` finite numbers; anything else is ignored and logged) and forwards it to the Worker, which fires `ShellHost.onFilesDropped` for that view. Files without a native path (dragged from another page) are skipped.
 
-**Electron (`openChannel`):** for each `connect()`, the preload creates a `MessageChannel` in the isolated world and transfers one port to the main process with `ipcRenderer.postMessage`, where it arrives as a `MessagePortMain`. The other port stays in the isolated world: `contextBridge.exposeInMainWorld('__mrowrIpcConnect', …)` exposes `connect()`, which returns a plain object of bridged functions implementing `Transport`. Ports never cross the context bridge, and `Uint8Array`s are copied across it, which satisfies the ownership invariant. **Close:** the renderer's `MessagePort` has no `close` event, so both ends implement `close(reason)` as `port.postMessage({ __close: true, reason }); port.close()`, and each end's message handler turns that sentinel into `onClose(reason)` plus closing its own port, before any wire-frame handling (wire §8, requirement 3). Main also maps `MessagePortMain`'s `close` event to `onClose`. Any other non-string, non-`Uint8Array` message is a protocol error. **Packaging:** the adapter ships this preload as one pre-bundled, self-contained CommonJS file (`preload.cjs`, §1) that imports nothing at runtime except the `electron` module, because a sandboxed preload can load neither ESM nor npm packages; the adapter creates every app window with `webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false, additionalArguments }` and `show: false` (wire §8, requirement 5). **Configuration:** the static preload learns `appOrigin` and `filesDropped` from `additionalArguments` (`--mrowr-app-origin=<appOrigin>`, plus `--mrowr-files-dropped` when the shell advertises drops), which a sandboxed preload reads from `process.argv`; M3a probe 2 verifies this on the pinned Electron. **Sender validation** (Electron security checklist, "validate the sender of all IPC messages"): on every port arrival, main checks `event.senderFrame` before attaching anything: it must be non-null (the frame has not already navigated away or been destroyed), be the top frame (`senderFrame.parent === null`), and `senderFrame.origin` (Chromium's computed origin, which is concrete for a privileged standard `app://` scheme, where Node's `new URL()` would report `'null'`) must equal `appOrigin`. Otherwise main closes the port and logs it. **Drops:** the preload reads each dropped `File`'s path with `webUtils.getPathForFile(file)` (an empty string means no native path) and sends `{ paths, position }` to main with `ipcRenderer.send`, where the same sender check applies, and main then validates the payload before firing `onFilesDropped`: `paths` must be a non-empty array of non-empty strings without `\0`, and `position.x` and `position.y` finite numbers; anything else is ignored and logged. **Version:** the adapter requires current stable Electron (**≥ 45**); it reads drop paths with `webUtils.getPathForFile` (Electron no longer exposes `File.path`).
+### Engine policy and hardening (UI thread)
+Every origin comparison goes through `originOf` (§1).
+- **Navigation** (C5 `navigation`, main frame only; a subframe navigation or redirect, such as a plugin's, is governed by the page's CSP `frame-src`, §4): a URL with `originOf(url) === appOrigin` proceeds (an in-app full navigation such as `location.href = '/settings'` or a plain `<a href="/settings">`, served through the SPA fallback), and so does the shell's own error page. A full navigation or `location.reload()` replaces the document without closing the window, so it runs neither `onCloseRequested` nor the page's `beforeClose` guard; the frontend guide therefore has desktop apps navigate client-side only. A URL with `originOf(url) === mediaOrigin.origin` is denied and handed to the Worker as a **download** (below), so `<a href={url} download>` on a media-origin download URL (which the engine navigates to, because `download` is ignored cross-origin) saves the file through the native Save dialog while the page stays put. Every other URL, and a malformed one, is denied (a clicked external link, `location.href = …`, a dropped file), so the privileged top frame never leaves the app. WebView2's `NavigationStarting` also fires for server redirects, which the same rule covers.
+- **New windows:** every `window.open` and `target="_blank"` link is denied; an `https:` URL is handed to the OS (`ShellExecuteW`, `NSWorkspace openURL:`) from a posted task, and any other scheme is dropped. App views open only through `hostService.openView`.
+- **Permissions:** a request is granted only when `originOf(origin) === appOrigin` and its kind is one the app lists in `permissions` (`camera`, `microphone`, `geolocation`, `notifications`, `clipboard-read`); everything else is denied. Fullscreen is not a permission: WebKit allows it already, and on WebView2 the C5 `fullscreen` event makes the shell toggle the window's fullscreen state (a `<video>`'s fullscreen button). Clipboard writes need no grant; clipboard reads are no longer open to every page (C7).
+- **Downloads:** the C5 `download` event is always denied, so the engines' download machinery is never used. A media-origin URL from a denied navigation goes to the Worker, which runs `media.resolve(new Request(url))` with the shell's `MediaRouter`; a `200` with a file and `Content-Disposition: attachment` makes the shell ask for a native Save dialog (modal to the window, named from the header's filename) and copy that file to the chosen path (`Bun.write`). Anything else is logged and dropped.
+- **No Reload in packaged builds:** C1 turns off WebView2's browser accelerator keys (F5, Ctrl+R) and its default context menu (its Reload item), and the default application menu has no Reload or Force Reload item. Reloading a document is not a window close, so it would bypass `onCloseRequested` and the `beforeClose` guard and silently drop unsaved changes. `ui: { devUrl }` keeps all of them for development, and the error screen's Reload link (wire §8, requirement 4) appears only when there is no live page left to lose.
+- **PDF:** an inline PDF is shown in an `<iframe src>` (the default `frame-src` allows the media origin) by the engine's own viewer, Chromium's on WebView2 and PDFKit on WKWebView (M3a probe 4 records both); `<object>`/`<embed>` need `ui.csp.objectSrc` (below). WebKitGTK has no inline PDF viewer, which is one more reason Linux is deferred.
 
-**Electron hardening** (Electron security checklist), applied by the adapter to every window and session it creates. Every origin comparison uses `originOf` (§1), because Node's `new URL('app://…').origin` is `'null'`:
-- **Navigation:** `will-navigate` (main frame only), and `will-redirect` for a server redirect of a top-frame navigation, let a URL with `originOf(url) === appOrigin` proceed (an in-app full navigation such as `location.href = '/settings'` or a plain `<a href="/settings">`, served through the SPA fallback). `will-redirect` also fires for subframes, so its handler first does `if (!details.isMainFrame) return;`: a redirect inside an `<iframe>` (a plugin's) is governed by the page's CSP `frame-src` (§4), never turned into a download or blocked here. A full navigation or `location.reload()` replaces the document without closing the window, so it runs neither `onCloseRequested` nor the page's `beforeClose` guard; the frontend guide therefore has desktop apps navigate client-side only. A URL with `originOf(url) === mediaOrigin.origin` is turned into a **download**: `preventDefault()` and `webContents.downloadURL(url)`, so `<a href={url} download>` on a media-origin download URL (which Chromium navigates to, because `download` is ignored cross-origin) saves the file through the native Save dialog, while the page stays put. Every other URL, and a malformed one, gets `preventDefault()` (a clicked external link, `location.href = …`, a dropped file), so the privileged top frame never leaves the app.
-- **New windows:** `webContents.setWindowOpenHandler` returns `{ action: 'deny' }` for every `window.open` and `target="_blank"` link, and hands an `https:` URL to `shell.openExternal` (any other scheme is dropped). App views open only through `hostService.openView`.
-- **Permissions:** `session.setPermissionRequestHandler` and `setPermissionCheckHandler` grant a request only when its requesting origin is `appOrigin` (through `originOf`) and the permission is one of `fullscreen` (a `<video>`'s fullscreen button, the Fullscreen API), `clipboard-sanitized-write` (`navigator.clipboard.writeText`) or a name the app lists in `createDesktopShell({ permissions })`; everything else (camera, microphone, notifications, geolocation, …, and any request from another origin) is denied.
-- **PDF viewer:** M3a probe 4 records whether the built-in PDF viewer needs `webPreferences.plugins: true` on the pinned Electron; if it does, the adapter sets it. An inline PDF is shown in an `<iframe src>` (the default `frame-src` allows the media origin); `<object>`/`<embed>` need `ui.csp.objectSrc` (below).
+### App assets, media and the default CSP
+**Origins are deterministic** (wire §8, requirement 6): a packaged build's `appOrigin` is `https://<appId>.app.localhost` on Windows and `app://<appId>` on macOS, and its media origin `https://<appId>.media.localhost` and `media://<appId>`, so a cloud server's `allowedOrigins` (backend guide §5 Stage 2) and a plugin's `parentOrigins` (frontend guide §8) can list them ahead of time. `appOrigin` follows the selected UI, so `authCtx.origin === shell.appOrigin` and the init script's gate work unchanged against the Vite dev server. Views opened with `hostService.openView` take their `width`, `height` and `title` from the call; the shell has no native tab bar, so it opens `target: 'tab'` as a window (`viewKind: 'window'`).
 
-**Reference adapter:** `@mrowr/desktop-common-ipc-webview/<runtime>` for the one runtime selected in M3a, re-exported at the **stable subpath `@mrowr/desktop-common-ipc-webview/shell`**, so app code (the backend guide's Stage 3) never names the runtime. It exports `createDesktopShell({ appId, urlScheme, ui, window?, permissions? })` satisfying `DesktopShell`, which is what `tests/shell-harness` and the guide snippets use. Its public `.d.ts` references no `electron` (or other runtime) types. Its internal test-hooks entry (`-webview/<runtime>/testing`, never re-exported from `/shell`) scripts what CI cannot click: native picker results, the save path of a download, the answer to the "Close anyway?" confirm (`'closeAnyway' | 'cancel'`), OS file drops, app-state changes, and a report of the process's listening sockets for the zero-TCP audit (conformance §4, M3b).
-```ts
-/** Sources an app adds to the default CSP's directives. Each entry is one origin, valid iff originOf(o) === o (§1: an
- *  http:, https:, ws: or wss: origin, or a custom-scheme origin such as app://<appId>); anything else (keywords, paths,
- *  wildcards, whitespace, ';') makes createDesktopShell throw a TypeError. script-src takes no origins: its only
- *  loosening is wasmUnsafeEval, which adds 'wasm-unsafe-eval' (WebAssembly compilation, never JS eval). */
-export interface CspAdditions {
-  readonly connectSrc?: readonly string[]; readonly frameSrc?: readonly string[];
-  readonly imgSrc?: readonly string[];     readonly mediaSrc?: readonly string[];
-  readonly fontSrc?: readonly string[];    readonly styleSrc?: readonly string[];
-  readonly objectSrc?: readonly string[];  readonly wasmUnsafeEval?: boolean;
-}
-export function createDesktopShell(opts: {
-  /** Reverse-DNS app ID matching /^[a-z0-9-]+(\.[a-z0-9-]+)*$/ (e.g. 'com.example.myapp'); otherwise a TypeError.
-   *  It fixes both origins: appOrigin = `app://${appId}` (packaged UI) and mediaOrigin.origin = `media://${appId}`. */
-  appId: string;
-  /** Deep-link scheme, e.g. 'my-app'; must match /^[a-z][a-z0-9+.-]*$/ and must not be one of the shell's own schemes
-   *  ('app', 'media') or a built-in web or OS scheme ('http', 'https', 'ws', 'wss', 'file', 'ftp', 'data', 'javascript',
-   *  'blob', 'about'); otherwise a TypeError. A link u = new URL(link) on this scheme becomes the AppRoute
-   *  { path: '/' + u.host + u.pathname, query: u.search, hash: u.hash } when u.host is non-empty (the host is folded into
-   *  the path: 'my-app://workspace/42#s' → { path: '/workspace/42', query: '', hash: '#s' }), else { path: u.pathname, … };
-   *  a link that does not parse, is on another scheme or has a part over 4096 UTF-8 bytes is dropped and logged. */
-  urlScheme: string;
-  /** { dir }: packaged UI served from the app scheme by the app-asset handler; csp adds sources to the default CSP below.
-   *  A relative dir resolves against the app's root (Electron: app.getAppPath()), never the process working directory,
-   *  which for a packaged app launched from Finder or Explorer is not the install folder.
-   *  { devUrl }: a loopback http: dev server (Vite), loaded directly so HMR works inside the shell (shown at once, no app-asset CSP).
-   *  devUrl must parse as an http: URL whose hostname is 127.0.0.1, [::1] or localhost; anything else is a TypeError, so a
-   *  remote or https: page can never become appOrigin and receive the native binding. */
-  ui: { dir: string; csp?: CspAdditions } | { devUrl: string };
-  /** The main window: CSS-pixel size and title (default: the runtime's default size, the document's <title>). */
-  window?: { title?: string; width?: number; height?: number; minWidth?: number; minHeight?: number };
-  /** Permission names (Electron's, e.g. 'media' for camera and microphone) granted to appOrigin in addition to the
-   *  defaults 'fullscreen' and 'clipboard-sanitized-write'; everything else is denied (Electron hardening, below). */
-  permissions?: readonly string[];
-}): DesktopShell;
-```
-**Origins are deterministic** (wire §8, requirement 6): a packaged build's `appOrigin` is always `app://<appId>` and its media origin `media://<appId>`, so a cloud server's `allowedOrigins` (backend guide §5 Stage 2) and a plugin's `parentOrigins` (frontend guide §8) can list them ahead of time. The shell's `MediaRouter` is created with `allowOrigins: [appOrigin]` (wire §8, CORS), so canvas, WebGL, pdf.js and `fetch` + `Range` work on media-origin URLs. Views opened with `hostService.openView` take their `width`, `height` and `title` from the call, and the reference adapter, which has no native tab bar, opens `target: 'tab'` as a window (`viewKind: 'window'`).
-`appOrigin` follows the selected UI, so `authCtx.origin === shell.appOrigin` and preload injection (top frame of `appOrigin` only) work unchanged against the Vite dev server. The **app-asset handler** (an M3b deliverable) serves `{ dir }` through the runtime's protocol handler: static files with their MIME types, an SPA fallback to `index.html` for paths that do not exist and whose last segment has no `.` (`BrowserRouter`; the same "dot rule" as `connect-history-api-fallback`'s default, so a missing `/assets/app.js` is a `404`, never HTML, and an app route whose last segment contains a dot, such as `/docs/v1.2`, needs a different spelling), and a `Content-Security-Policy` header on every response. It resolves every request path exactly as a `MediaRouter` root URL (§6, steps 2–4): per-segment `decodeURIComponent` (malformed encoding, `\0`, a decoded `/` or `\`, `.` or `..` → `404`), `realpath`, the same containment check against the realpath of `dir` (with the same `win32` normalization) and `isFile()`. An encoded separator (`/..%2f..%2fsecret`, `%5c`) or a symlink therefore never escapes `dir`, and a path that fails containment gets `404`, never the SPA fallback. It never serves user files; those go through `mediaOrigin`. The **default CSP** is
+**App assets** (the UI thread, C4): for `ui: { dir }` the shell walks `dir` at start-up, resolves each entry with `realpath`, keeps only regular files whose realpath is contained in the realpath of `dir` (the containment rule of a `MediaRouter` root URL, §6, step 3, including its `win32` normalization, so a symlink never escapes `dir`) and registers each with `webview_set_asset` under its `/`-separated relative path and MIME type; for `ui: { page }` it registers the bundled outputs, as `@n1h/sweetview` does today. A request is answered synchronously on the UI thread from that in-memory table: the path is decoded per segment (`decodeURIComponent`; malformed encoding, `\0`, a decoded `/` or `\`, `.` or `..` → `404`) and looked up exactly; a path that is not in the table and whose last segment has no `.` gets the SPA fallback to `index.html` (`BrowserRouter`; the same "dot rule" as `connect-history-api-fallback`'s default, so a missing `/assets/app.js` is a `404`, never HTML, and an app route whose last segment contains a dot, such as `/docs/v1.2`, needs a different spelling), while a path that fails decoding gets `404`, never the fallback. So an encoded separator (`/..%2f..%2fsecret`, `%5c`) never escapes, a request never touches the file system, and the UI is served even when the Worker is gone. Every response carries the `Content-Security-Policy` below and `X-Content-Type-Options: nosniff` (C4). It never serves user files; those go through `mediaOrigin`.
+
+**Media** (the Worker, C3): the shell's `MediaRouter` is created with its one `FileGrants` and `allowOrigins: [appOrigin]` (wire §8, CORS), so canvas, WebGL, pdf.js and `fetch` + `Range` work on media-origin URLs. The UI thread forwards each media-origin request (`req_id`, method, URL, headers) to the Worker; the Worker answers with `media.resolve(req)` (§6), and the UI thread completes it with `webview_request_respond_file` (a slice) or `webview_request_respond` (no body). Before resolving, the Worker caps an open-ended single range (`bytes=a-`) at 1 MiB (`bytes=a-(a+1048575)`), because WKWebView's `didReceiveData:` has no backpressure; players request the next range themselves, as with Tauri's asset protocol. A request the engine cancels (a seek, a closed page) stops the C++ read and closes the file; a late answer to it is a no-op.
+
+The **default CSP** is
 
 ```text
 default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: <mediaOrigin>;
@@ -804,19 +918,11 @@ font-src 'self' data:; media-src 'self' blob: <mediaOrigin>; connect-src 'self' 
 frame-src 'self' <mediaOrigin>; object-src 'none'; worker-src 'self' blob:; base-uri 'self'; form-action 'self'
 ```
 
-(one header value; wrapped here for reading) with `<mediaOrigin>` replaced by `shell.mediaOrigin.origin`. `base-uri` and `form-action` stop an injected `<base>` or `<form>` from redirecting relative URLs or submissions off the app. Scripts stay strict (`'self'` only: no inline script, no `eval`), while a **stock Vite build works unchanged**: assets under 4 KiB are inlined as `data:` URLs (images, fonts), CSS-in-JS and Vite's injected `<style>` tags need inline styles, and `blob:` covers `URL.createObjectURL` previews and module workers. `<img>`, `<video>`, inline PDFs, pdf.js and `fetch` + `Range` against the media origin work, and no other origin is reachable. `ui: { devUrl }` pages get no CSP from the shell (the Vite dev server serves them).
+(one header value; wrapped here for reading) with `<mediaOrigin>` replaced by `shell.mediaOrigin.origin`. `base-uri` and `form-action` stop an injected `<base>` or `<form>` from redirecting relative URLs or submissions off the app. Scripts stay strict (`'self'` only: no inline script, no `eval`), while a **stock Vite build works unchanged**: assets under 4 KiB are inlined as `data:` URLs (images, fonts), CSS-in-JS and Vite's injected `<style>` tags need inline styles, and `blob:` covers `URL.createObjectURL` previews and module workers. `<img>`, `<video>`, inline PDFs, pdf.js and `fetch` + `Range` against the media origin work, and no other origin is reachable. The init script and the host's `evaluateJavaScript` deliveries run regardless of the page's CSP (M3a probe 5 verifies it on each engine, because a CSP-blocked delivery would silently stop IPC). `ui: { devUrl }` pages get no CSP from the shell (the Vite dev server serves them).
 
 **`ui.csp` is additive:** each `CspAdditions` list is appended to its directive (`connectSrc` → `connect-src`, `frameSrc` → `frame-src`, `imgSrc` → `img-src`, `mediaSrc` → `media-src`, `fontSrc` → `font-src`, `styleSrc` → `style-src`, `objectSrc` → `object-src`), so an app never has to restate (and can never accidentally drop) the defaults. The one exception is `object-src 'none'`: a non-empty `objectSrc` replaces `'none'` (which may not be combined with sources) with exactly the listed origins. `script-src 'self'` takes no origins; `wasmUnsafeEval: true` appends `'wasm-unsafe-eval'` to it for apps that compile WebAssembly, which still allows no inline script and no JS `eval`. For example `csp: { connectSrc: ['wss://api.example.com'] }` for a hybrid cloud peer (frontend guide §8), or `csp: { frameSrc: ['https://plugins.example.com'] }` for plugin iframes, which the default `frame-src` otherwise blocks.
 
-**Runtime escape hatches and the application menu** (`-webview/<runtime>`, e.g. `-webview/electron`): the reference adapter owns its windows and installs a default application menu (the runtime's standard app, Edit, View and Window roles, plus File → Save wired to `onMenuSave`). **A packaged (`ui: { dir }`) build's View menu has no Reload or Force Reload item** (Electron's `reload`/`forceReload` roles and their CmdOrCtrl+R / Shift+CmdOrCtrl+R accelerators): reloading a document is not a window close, so it would bypass `onCloseRequested` and the `beforeClose` guard and silently drop unsaved changes. `ui: { devUrl }` keeps them for development, and the error screen's Reload button (wire §8, requirement 4) appears only after a crash, when there is no live page left to lose. App code that needs the runtime itself imports these from the runtime subpath, whose `.d.ts` does use that runtime's types; `-webview/shell` never re-exports them:
-```ts
-// @mrowr/desktop-common-ipc-webview/electron (in addition to everything /shell exports)
-export function nativeWindowOf(shell: DesktopShell, windowId: string): BrowserWindow | null;                 // null once closed
-export function onWindowCreated(shell: DesktopShell, cb: (win: BrowserWindow, view: TrackedView) => void): () => void; // main window, openView windows
-/** A fresh copy of the adapter's default menu template. Append items and pass it to Menu.setApplicationMenu(Menu.buildFromTemplate(t)):
- *  its File → Save item keeps calling the onMenuSave callback, so extending the menu never drops Save. */
-export function menuTemplateOf(shell: DesktopShell): MenuItemConstructorOptions[];
-```
+**The application menu and native windows** stay on the UI thread, so their escape hatches are `runDesktopShell` options rather than Worker calls: `menu(defaults)` returns the menu to install (sweetview's `MenuTemplate`; the default has the standard app, Edit and Window menus plus File → Save wired to `onMenuSave`, and a packaged build's has no Reload), a custom item's `click: menuCommand(id)` reaches the backend's `shell.onMenuCommand`, and `onWindowCreated(win, view)` hands over each window's `NativeWindow`.
 
 ---
 

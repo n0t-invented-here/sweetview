@@ -1,8 +1,8 @@
 # Backend Authoring Guide — Bun / TypeScript (`@mrowr/desktop-common-ipc`)
 
-Author your TypeScript backend once (**Bun** primary; **Node.js** compatible). Independent, composable service contracts and pure domain services run unchanged on `localhost` (Bun WebSockets), hosted multi-tenant SaaS (`wss://`), embedded desktop shells (in-process — **zero TCP**), and in-memory `bun test` suites.
+Author your TypeScript backend once, on **Bun** at every stage. Independent, composable service contracts and pure domain services run unchanged on `localhost` (Bun WebSockets), hosted multi-tenant SaaS (`wss://`), embedded desktop shells (in-process — **zero TCP**), and in-memory `bun test` suites.
 
-> **Portability Note:** Keep domain service packages on standard Web APIs (`crypto.subtle`, `AbortSignal`, `Uint8Array`) instead of Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`) so they run under Bun, Node, and embedded JS runtimes. For embedded **mobile (iOS/Android)** backends, use the [Rust Backend Authoring Guide](./backend-authoring-rust.md).
+> **Runtime Note:** Every server-side stage runs on Bun: the dev server, SaaS, and the desktop shell, whose backend is a Bun `Worker` (§5 Stage 3). So repositories and drivers may use Bun APIs directly (`bun:sqlite`, `Bun.file`, `Bun.CryptoHasher`). Contract packages are the exception: the frontend imports them too, so they use only `zod` and `@mrowr/desktop-common-ipc`. For embedded **mobile (iOS/Android)** backends, use the [Rust Backend Authoring Guide](./backend-authoring-rust.md).
 
 ---
 
@@ -21,7 +21,7 @@ packages/
 apps/
   web/             # Vite frontend (depends ONLY on @mrowr/desktop-common-ipc + feature contracts)
   server/          # Bun WS server for localhost & SaaS (@mrowr/desktop-common-ipc-ws)
-  desktop/         # Desktop shell entrypoint (in-process mount; zero TCP)
+  desktop/         # Desktop shell: src/main.ts (UI thread) + src/backend.ts (Bun Worker); in-process mount, zero TCP
 ```
 
 ```bash
@@ -30,7 +30,7 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 bun add @mrowr/desktop-common-ipc-webview              # apps/desktop ONLY
 ```
 
-**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range), Bun **≥ 1.4.2** (type-checked with `@types/bun` or `bun-types` `^1.4`, which declare the `ServerWebSocket.getBufferedAmount()` the `-ws/bun` adapter's drain uses and the `Bun.serve({ idleTimeout })` option the LAN server below passes) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 45** (current stable).
+**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range), Bun **≥ 1.4.2** (type-checked with `@types/bun` or `bun-types` `^1.4`, which declare the `ServerWebSocket.getBufferedAmount()` the `-ws/bun` adapter's drain uses and the `Bun.serve({ idleTimeout })` option the LAN server below passes), and for the desktop shell `@mrowr/desktop-common-ipc-webview` with its `@n1h/sweetview` and `@n1h/sweetview-webview-bun` dependencies, the WebView2 Evergreen Runtime on Windows and macOS 12 or later.
 
 ---
 
@@ -424,7 +424,7 @@ export function makeAssistantService(repo: TodoRepo, llm: TokenSource) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). Outside a handler, a `Target`, `router.emit` or `callClient` without `{ tenantId }` means the desktop's `'local'` tenant, and only inside the desktop shell (a router that `shell.mountIpc` wired up); on any server (dev, SaaS, B2C with tenantless users) omitting it rejects with `INVALID_INPUT` from the first call instead of silently reaching nobody, so servers always pass `{ tenantId }` (`null` for tenantless users). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). Outside a handler, a `Target`, `router.emit` or `callClient` without `{ tenantId }` means the desktop's `'local'` tenant, and only inside the desktop shell (a router that `shell.mountIpc` wired up); on any server (dev, SaaS, B2C with tenantless users) omitting it rejects with `INVALID_INPUT` from the first call instead of silently reaching nobody, so servers always pass `{ tenantId }` (`null` for tenantless users). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like a Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
 
 ```ts
 // packages/core/src/reverse-calls.ts
@@ -473,7 +473,7 @@ export const editorService = defineService('editor', {
 });
 ```
 
-Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' })`, handling `NO_HANDLER` as `onMenuSave` does. The reference desktop shell owns the default application menu (standard app, Edit, View and Window menus, plus File → Save wired to `shell.onMenuSave`). A packaged build's View menu has **no Reload** (CmdOrCtrl+R): a reload is not a window close, so it would skip `onCloseRequested` and every `beforeClose` guard and drop unsaved work; a `ui: { devUrl }` build keeps Reload for development. To add items, take a copy of that template from the runtime subpath (on Electron, `menuTemplateOf(shell)` from `@mrowr/desktop-common-ipc-webview/electron`), append yours and set it with the runtime's menu API, so Save keeps working. The same subpath has `nativeWindowOf(shell, windowId)` and `onWindowCreated(shell, cb)` for anything else that needs the native window.
+Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' })`, handling `NO_HANDLER` as `onMenuSave` does. The desktop shell owns the default application menu (the standard app, Edit and Window menus, plus File → Save wired to `shell.onMenuSave`). A packaged build has **no Reload** anywhere (no menu item, and F5, CmdOrCtrl+R and the context menu's Reload do nothing): a reload is not a window close, so it would skip `onCloseRequested` and every `beforeClose` guard and drop unsaved work; a `ui: { devUrl }` build keeps Reload for development. Menus are native objects on the UI thread, so you add items in `apps/desktop/src/main.ts`: pass `menu: (defaults) => [...defaults, { label: 'Export', submenu: [{ label: 'Export as PDF', click: menuCommand('export-pdf') }] }]` to `runDesktopShell` (`menuCommand` from `@mrowr/desktop-common-ipc-webview/main`; Save keeps working because you extend the defaults), and handle the command in `backend.ts` with `shell.onMenuCommand((id) => …)`, where the router lives. `runDesktopShell({ onWindowCreated(win, view) { … } })` hands you each window's sweetview `NativeWindow` for anything else that needs it.
 
 Each deployment (§5) hands `packages/core` its drivers through one `AppDeps` object. The core declares what it needs and imports nothing deployment-specific:
 
@@ -726,7 +726,6 @@ Bun.serve({
 });
 ```
 
-*(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { httpServer, path: '/_ipc', allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node` so origin rejection returns HTTP `403` pre-upgrade.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
 Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie (the frontend guide's `signInWithCookie`, §6).
@@ -798,8 +797,8 @@ const router = buildAppRouter({
 });
 
 const wsHandler = createBunWsHandler(router, {
-  // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth. A packaged desktop
-  // build's origin is always `app://<appId>`, e.g. DESKTOP_ORIGINS=app://com.example.myapp
+  // For hybrid desktop+cloud apps, also allowlist the packaged desktop origins alongside token auth: one per OS, both
+  // fixed by the appId, e.g. DESKTOP_ORIGINS=https://com.example.myapp.app.localhost,app://com.example.myapp
   allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean)],
   logger: prodLogger, // rejected-Origin warnings; default: console
 });
@@ -918,21 +917,24 @@ Bun.serve({ hostname: '0.0.0.0', port: 8444, tls, idleTimeout: 120, fetch: (req)
 
 The frontend is unchanged: it connects through `fallbackUrl: '/_ipc'` and signs in with a token as in the frontend guide's `AuthGate`.
 
-### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window stays hidden until its page's first `ready`, and shows an error screen after a 15 s boot timeout, a load failure or a renderer crash), and deep-link delivery. To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and permission requests are denied except fullscreen (a `<video>`'s fullscreen button) and clipboard writes; grant more with `permissions` (e.g. `permissions: ['media']` for camera and microphone). A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a download. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
+### Stage 3: Embedded Desktop Shell (`apps/desktop` — Zero TCP)
+The desktop shell is our own stack: `sweetview-webview` (WebView2 on Windows, WKWebView on macOS) driven from Bun by `@n1h/sweetview`. Like every sweetview app it has **two entry files**. `src/main.ts` runs on the main thread, which owns the native windows and spends the app's whole life inside the OS event loop, so nothing asynchronous can run there: it only describes the shell. `src/backend.ts` runs in a Bun `Worker` and holds the router, the storage and every `await`, with all of Bun available (`createSqliteTodoRepo` can use `bun:sqlite` directly). Build both into one executable with `bun build --compile ./src/main.ts ./src/backend.ts` (the Worker is the second entrypoint) and ship the built UI folder next to it.
 
-> **Runtime note:** `apps/desktop` runs on whatever JS runtime the desktop shell provides. If the shell is **Electron**, its main process is **Node**, not Bun, so `@my-app/core` must not import Bun-only modules directly: keep `bun:sqlite` (and similar) behind your repository and driver factories (`createSqliteTodoRepo` can pick `bun:sqlite` under Bun and a Node SQLite driver under Electron). The router itself runs unchanged on both.
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window is created hidden and shown on its page's first `ready`, or with an error screen after a 15 s boot timeout, a load failure or a crash of its web content process) and deep-link delivery. The packaged origins are fixed by `appId`, one per OS: `https://com.example.myapp.app.localhost` on Windows and `app://com.example.myapp` on macOS (media on `https://com.example.myapp.media.localhost` and `media://com.example.myapp`); list both wherever an origin is allowlisted (Stage 2's `DESKTOP_ORIGINS`, a plugin's `parentOrigins`). To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The shell also locks the window down for you: the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and every web permission request is denied unless `main.ts` grants it with `permissions` (`'camera'`, `'microphone'`, `'geolocation'`, `'notifications'`, `'clipboard-read'`); a `<video>`'s fullscreen button and clipboard writes need no grant. A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a save. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
 
 ```ts
 // apps/desktop/src/main.ts
-import { createDesktopShell } from '@mrowr/desktop-common-ipc-webview/shell'; // the reference adapter chosen in M3a
-import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
-import { createLocalStorage } from '@my-app/local-storage';
+// The UI thread: native windows and the OS event loop. Nothing asynchronous runs here once the shell is up, so all
+// app code lives in backend.ts.
+import { runDesktopShell } from '@mrowr/desktop-common-ipc-webview/main';
 
-const shell = createDesktopShell({
-  appId: 'com.example.myapp', // fixes the origins: shell.appOrigin = 'app://com.example.myapp', media on 'media://com.example.myapp'
+await runDesktopShell({
+  // Fixes the origins: shell.appOrigin is 'https://com.example.myapp.app.localhost' on Windows and
+  // 'app://com.example.myapp' on macOS; media is served on '…media.localhost' / 'media://com.example.myapp'.
+  appId: 'com.example.myapp',
   urlScheme: 'my-app',
-  // Packaged: the built UI, served from the app's own scheme with SPA fallback and a default CSP that fits a stock Vite
+  backend: './backend.ts', // the Worker below; resolved against this file, like sweetview's `worker` option
+  // Packaged: the built UI, served from the app origin with SPA fallback and a default CSP that fits a stock Vite
   // build: scripts only from the app ('self', no inline script), inline styles and data:/blob: images, fonts and workers
   // allowed, media, fetch and frames from shell.mediaOrigin, and no other origin reachable. `csp` ADDS sources to the
   // defaults (connectSrc, frameSrc, imgSrc, mediaSrc, fontSrc, styleSrc, objectSrc; script-src stays 'self' apart from an
@@ -940,9 +942,19 @@ const shell = createDesktopShell({
   // shown at once so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
   ui: process.env.DEV_UI_URL
     ? { devUrl: process.env.DEV_UI_URL }
-    : { dir: './ui', csp: { connectSrc: ['wss://api.example.com'], frameSrc: ['https://plugins.example.com'] } }, // dir: relative to the app root, not the working directory
+    : { dir: './ui', csp: { connectSrc: ['wss://api.example.com'], frameSrc: ['https://plugins.example.com'] } }, // dir: next to the executable, not the working directory
   window: { title: 'My App', width: 1200, height: 800, minWidth: 640, minHeight: 480 }, // the main window
 });
+```
+
+```ts
+// apps/desktop/src/backend.ts
+// The Bun Worker that main.ts starts: the router, storage and every await live here.
+import { connectDesktopShell } from '@mrowr/desktop-common-ipc-webview/backend';
+import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
+import { createLocalStorage } from '@my-app/local-storage';
+
+const shell = await connectDesktopShell();
 
 const router = buildAppRouter({
   // Runs on top-level views (attached iframes inherit attenuated grants from their parent session). Every app view is
@@ -951,7 +963,7 @@ const router = buildAppRouter({
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
-  // Picked, dropped and uploaded files share the shell's one FileGrants; mediaOrigin is served by its protocol handler (zero TCP)
+  // Picked, dropped and uploaded files share the shell's one FileGrants; mediaOrigin is served by the shell (zero TCP)
   storage: createLocalStorage({
     grants: shell.dialogs,
     pickers: shell.dialogs,
@@ -962,19 +974,20 @@ const router = buildAppRouter({
   llm: createModelClient(),
 }).register(shell.createHostService());
 
-shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
+shell.mountIpc(router); // native in-process binding into the main frame of shell.appOrigin (zero TCP)
 
 // Wire native window close & menu Save directly to fail-closed reverse calls.
 // On `{ allow: false, reasons }` the shell shows a native "Close anyway?" confirm listing `reasons`: Close anyway closes
 // the window, Cancel keeps it open. A callback that throws or rejects counts as `{ allow: false }` (fail closed).
-// Quitting (macOS Cmd+Q) asks every window in turn, and Cancel on any confirm aborts the quit. A second close click
-// while a window's check or confirm is still open is ignored. A window whose page crashed shows the shell's error
-// screen and has no connection, so `canCloseWindow` reports it NO_HANDLER and lets it close without a prompt.
-// The packaged menu has no Reload (CmdOrCtrl+R), so a reload can never discard a document behind this guard's back.
+// Every way of closing asks (the close button, Alt+F4, Cmd+W), and quitting (Cmd+Q) asks every window in turn, where
+// Cancel on any confirm aborts the quit. A second close click while a window's check or confirm is still open is
+// ignored. A window whose page crashed shows the shell's error screen and has no connection, so `canCloseWindow`
+// reports it NO_HANDLER and lets it close without a prompt. A packaged build cannot reload (no Reload item, and F5,
+// CmdOrCtrl+R and the context menu's Reload do nothing), so a reload can never discard a document behind this guard.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
-shell.start();
+shell.start(); // only now does the main window load the UI, so no page connects before the router is mounted
 ```
 
 ---
@@ -1048,7 +1061,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 ## 7. Rules & Anti-Patterns
 
 - **DO** keep service contracts independent (`defineService(name, { version: 1, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
-- **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
+- **DO** keep contract packages on `zod` and `@mrowr/desktop-common-ipc` only (the frontend imports them), and `@my-app/core` free of WS and desktop-shell APIs; inject storage, databases and model clients through repository/driver factories, so each stage picks its own (`bun:sqlite` on the desktop and the LAN server, Postgres and S3 in SaaS) and tests run on fakes.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** pass `ctx.signal` to every slow `await` in a handler (repository queries, `fetch`, model clients, file I/O) and stop when it aborts. A cancelled operation keeps its client's concurrency permit until the handler settles, so a handler that ignores the signal throttles that client; the router logs a `warn` naming `service.member` when a cancelled handler is still running 30 s later.
 - **DO** read the caller with `ctx.auth.require()` in tenant-scoped handlers (`FORBIDDEN` for a user without a tenant) and with `ctx.auth.requireUser()` in tenantless (B2C) apps; both throw `UNAUTHENTICATED` only for a signed-out caller.
@@ -1060,6 +1073,6 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** report a failed sign-in as a domain error (`INVALID_CREDENTIALS`), never `UNAUTHENTICATED`, which the client treats as "this connection is not signed in", and build domain errors with `ctx.error(code, message, details?)`, which the contract types (a wrong code or wrong `details` does not compile).
 - **DO** run a single server replica in v0.1 (or sticky routing plus your own fan-out), and pass `{ tenantId }` (`null` for tenantless users) to every out-of-handler `router.emit`, `emitTo`, `callClient` and `callClients` on a server; only the desktop shell defaults it to `'local'`.
 - **DO** wait for delivery in tests with `await pair.flush()` (on the subscriber's pair) before asserting on received signals.
-- **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
+- **DO NOT** open a TCP/WebSocket server inside `apps/desktop`, or put async work or app code in `apps/desktop/src/main.ts`: the UI thread lives inside the OS event loop, so the router and everything it awaits belong in `backend.ts` (the Worker).
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
 - **DO NOT** leak raw internal errors across the wire — sanitize in `onInternalError`.

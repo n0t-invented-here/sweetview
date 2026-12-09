@@ -12,7 +12,7 @@ Install **one** IPC package on the frontend, plus its `zod` peer dependency:
 bun add @mrowr/desktop-common-ipc zod
 ```
 
-**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range) and, for the `/react` hooks, React **≥ 19** (`^19`). The desktop shell's own floor (current stable Electron, ≥ 45, if it is Electron) is the backend guide's concern; frontend code never depends on it.
+**Toolchain floors:** TypeScript **≥ 7.0**, `zod` **`^4.6`** (the peer range) and, for the `/react` hooks, React **≥ 19** (`^19`). The desktop shell's own floors (the WebView2 Evergreen Runtime on Windows, macOS 12 or later, Bun ≥ 1.4.2 with `@n1h/sweetview-webview-bun`) are the backend guide's concern; frontend code never depends on them.
 
 > Never install or import a transport or webview package (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code. Desktop/mobile shells inject their native transport automatically before your bundle runs, and the core client uses the browser's built-in `WebSocket` automatically when running standalone in a browser.
 
@@ -373,7 +373,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 }
 ```
 
-On the desktop the guard above covers closing the window and quitting the app, and the packaged shell has no Reload menu item or CmdOrCtrl+R shortcut (a reload is not a window close, so it would skip `beforeClose`; a `ui: { devUrl }` development build keeps Reload). A full-page navigation that your own page makes also replaces the document without closing the window, so it skips the guard too: in a desktop app navigate **client-side only** (your router's `navigate` and links), never with `location.href = …`, a plain `<a href>` that bypasses the router or `location.reload()` (if you really must, save first).
+On the desktop the guard above covers closing the window and quitting the app, and the packaged shell has no Reload: no menu item, and F5, CmdOrCtrl+R and the context menu's Reload do nothing (a reload is not a window close, so it would skip `beforeClose`; a `ui: { devUrl }` development build keeps Reload). A full-page navigation that your own page makes also replaces the document without closing the window, so it skips the guard too: in a desktop app navigate **client-side only** (your router's `navigate` and links), never with `location.href = …`, a plain `<a href>` that bypasses the router or `location.reload()` (if you really must, save first).
 
 `saveNow` writes through the same `writeStream` as an upload. On the desktop, the files service's optional `pickSaveFile` opens the native Save dialog and returns a writable handle for the chosen path (Save As, or the first save of a new document); in a browser, where it is not advertised, a new document is saved to server storage instead. A handle dies with the server process, and a web page outlives every deploy and `bun --watch` restart of its server, so a server-storage save keeps the durable `docId` from `createUploadHandle` and reopens it with `files.openDocument` on each later Save (a desktop handle lives as long as the app, which also runs the router):
 
@@ -418,10 +418,10 @@ export async function saveText(text: string, target: SavedFile | undefined, name
 // idempotent per client; reveals the hidden desktop window / dismisses the splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-A packaged desktop window stays hidden until this document's first `ready` (as Electron's `ready-to-show` does), so users never see a half-rendered page. A window whose app never gets that far (it threw during boot, or its client ended `closed`) is shown with the shell's error screen after 15 s rather than staying hidden, and the error itself is in DevTools; a window whose renderer later crashes shows the same screen with a Reload button (zero error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
+A packaged desktop window is created hidden and shown on this document's first `ready` (as a Tauri app shows its hidden window), so users never see a half-rendered page. A window whose app never gets that far (it threw during boot, or its client ended `closed`) is shown with the shell's error screen after 15 s rather than staying hidden, and the error itself is in DevTools; a window whose web content process later crashes shows the same screen with a Reload link (zero error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when the app has no focused window, the one focused last). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }`, folding the link's host into the path as its first segment (`my-app://<host><path>` → `path: '/<host><path>'`; e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`, and a query keeps its `?`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`. Mount the listener **above `<AuthGate>`**, next to `lifecycle.ready()`: a link such as `/auth/callback` must be handled while the user is still signed out, when `AuthGate` renders only `<LoginScreen />` and nothing below it is mounted:
+Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when the app has no focused window, the one focused last). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }`, folding the link's host into the path as its first segment (`my-app://<host><path>` → `path: '/<host><path>'`; e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`, and a query keeps its `?`). Listeners run one at a time; there is nothing to acknowledge, as with Tauri's `onOpenUrl`. Mount the listener **above `<AuthGate>`**, next to `lifecycle.ready()`: a link such as `/auth/callback` must be handled while the user is still signed out, when `AuthGate` renders only `<LoginScreen />` and nothing below it is mounted:
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
@@ -668,7 +668,9 @@ export const pluginIpc = createIpc({
   parentOrigins: [
     ...(import.meta.env.VITE_HOST_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     'https://app.example.com',
-    'app://com.example.myapp', // the packaged desktop app: always `app://<appId>` (backend guide §5 Stage 3)
+    // The packaged desktop app, one origin per OS, both fixed by its appId (backend guide §5 Stage 3):
+    'https://com.example.myapp.app.localhost', // Windows (WebView2)
+    'app://com.example.myapp',                 // macOS (WKWebView)
   ],
 });
 export const todos = pluginIpc.use(todosService);
@@ -677,7 +679,7 @@ export const todos = pluginIpc.use(todosService);
 > Opaque-origin (sandboxed) iframes fetch `type="module"` scripts in CORS mode with `Origin: null`, so the plugin host must serve its scripts with `Access-Control-Allow-Origin: *`. That includes the plugin's **Vite dev server**: Vite's default `server.cors` admits only loopback origins (`localhost`, `127.0.0.1`, `[::1]`), so `Origin: null` module requests fail and the plugin never starts; set `server: { cors: { origin: '*' } }` in the plugin's `vite.config.ts` (development only: it lets any page read the plugin's dev sources). An opaque origin also has **no `localStorage`, `sessionStorage`, IndexedDB, cookies or service workers** (they throw or are missing), so a plugin keeps its state in memory, or in your app through a granted service.
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
-A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the desktop `shell.appOrigin` (`app://<appId>`) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
+A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the packaged desktop `shell.appOrigin` in both of its forms (`https://<appId>.app.localhost` on Windows, `app://<appId>` on macOS) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
 
 ```ts
 import { createIpc, hostService, type IpcClient } from '@mrowr/desktop-common-ipc';
@@ -699,6 +701,8 @@ if (import.meta.hot) {
 export const host = hostIpc.use(hostService);
 export const cloudTodos = cloudIpc.use(todosService);
 ```
+
+> **Secure-context APIs on the desktop:** the packaged Windows origin is `https:` and a secure context; whether the macOS `app://` origin is one depends on the WebKit version. Feature-detect secure-context-only APIs (`navigator.clipboard`, `crypto.subtle`, `window.isSecureContext`) instead of assuming them. The library itself needs none: it draws its IDs from `crypto.getRandomValues`.
 
 ---
 
