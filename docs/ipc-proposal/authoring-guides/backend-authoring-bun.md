@@ -26,6 +26,7 @@ apps/
 ```bash
 bun add @mrowr/desktop-common-ipc zod                  # contract packages & packages/core
 bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
+bun add @mrowr/desktop-common-ipc-webview              # apps/desktop ONLY
 ```
 
 ---
@@ -331,7 +332,7 @@ export function makeAuthService(driver: AuthDriver) {
 ```
 
 ### Typed Feeds over a Stream (NDJSON)
-Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself: a slow reader pauses the generator at its `yield`, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Many tiny token yields are fine: while the reader has no credit, the library coalesces them into one chunk. `buildAppRouter` (§4) registers it with the model client from `AppDeps`:
+Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Many tiny token yields are fine: while the reader has no credit, the library keeps pulling them into one pending chunk of up to 64 KiB, and a slow reader pauses the generator at its `yield` only once that buffer is full. `buildAppRouter` (§4) registers it with the model client from `AppDeps`:
 
 ```ts
 // packages/core/src/services/assistant.ts
@@ -372,7 +373,8 @@ import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-com
 
 export async function onMenuSave(router: Router, userId: string): Promise<boolean> {
   try {
-    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', {}, { timeoutMs: 2_000 })).handled;
+    // A save handler awaits real I/O (a large document, a slow disk), so give it time before reporting failure
+    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', {}, { timeoutMs: 10_000 })).handled;
   } catch (err) {
     if (isRpcError(err, 'NO_HANDLER')) return false;
     throw err;
@@ -393,6 +395,23 @@ export async function canCloseWindow(router: Router, userId: string, windowId: s
   return { allow: reasons.length === 0, reasons };
 }
 ```
+
+Apps define their own reverse calls the same way `hostService` does, under `clientCalls` (`mode: 'single'` asks one handler, `stack` walks handlers newest-first until one returns `{ handled: true }`, `all` collects every reply):
+
+```ts
+// packages/editor-contract/src/index.ts
+import { defineService } from '@mrowr/desktop-common-ipc';
+import { z } from 'zod';
+
+export const editorService = defineService('editor', {
+  version: 1,
+  clientCalls: {
+    exportRequested: { mode: 'single', input: z.object({ format: z.enum(['md', 'pdf']) }), output: z.object({ exported: z.boolean() }) },
+  },
+});
+```
+
+Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item (through your shell runtime's own menu API) to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' }, { timeoutMs: 10_000 })`, handling `NO_HANDLER` as `onMenuSave` does.
 
 Compose any combination of core services, host adapters, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
 
@@ -470,7 +489,7 @@ Bun.serve({
 *(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { httpServer, path: '/_ipc', allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node` so origin rejection returns HTTP `403` pre-upgrade.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
-Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie.
+Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie (the frontend guide's `signInWithCookie`, §6).
 
 **Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a connection keeps the principal it authenticated with until it closes. Two server-only principal fields cover the rest, and neither is ever sent to the client:
 - **`expiresAt`** (epoch **milliseconds**): the router plainly closes the connection when the credential expires. The client reconnects, re-runs `authProvider()` and `authenticate()`, and keeps every subscription if it is still the same user; it lands signed out (`session.on.revoked`) if not. Use the **session's absolute expiry** (when the user must sign in again), not a short-lived access token's expiry, or every live connection is closed and re-authenticated every few minutes. A principal that is already expired when `authenticate()` returns it is welcomed as anonymous (with a logged warning, which also flags a value that looks like JWT seconds), so a stale credential never causes a reconnect loop.
@@ -558,14 +577,15 @@ Bun.serve({
 
 ```ts
 // apps/desktop/src/main.ts
-import { createDesktopShell } from '@some-shell/runtime';
+import { createDesktopShell } from '@mrowr/desktop-common-ipc-webview/shell'; // the reference adapter chosen in M3a
 import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 
 const shell = createDesktopShell({
   appId: 'com.example.myapp',
   urlScheme: 'my-app',
-  // Packaged: the built UI, served from the app's own scheme (SPA fallback + CSP). Dev: the Vite server on loopback,
-  // so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
+  // Packaged: the built UI, served from the app's own scheme (SPA fallback + a default CSP that allows only the app and
+  // media origins; pass `csp` to replace it, e.g. adding `connect-src 'self' wss://api.example.com` for a hybrid cloud
+  // peer). Dev: the Vite server on loopback, so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
   ui: process.env.DEV_UI_URL ? { devUrl: process.env.DEV_UI_URL } : { dir: './ui' },
 });
 
@@ -663,7 +683,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep service contracts independent (`defineService(name, { version: 1, ... })`) and compose routers via `.register(...)` — never couple unrelated features into one monolithic contract.
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
-- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe` (which must settle within 10 s), keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER`, from a view with no close guard or no live connection, means unguarded).
+- **DO** pass `ctx.signal` to every slow `await` in a handler (repository queries, `fetch`, model clients, file I/O) and stop when it aborts. A cancelled operation keeps its client's concurrency permit until the handler settles, so a handler that ignores the signal throttles that client; the router logs a `warn` naming `service.member` when a cancelled handler is still running 30 s later.
+- **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe` (the whole subscribe, middleware included, must settle within 10 s of the server receiving it), keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER`, from a view with no close guard or no live connection, means unguarded).
 - **DO** return `expiresAt` (epoch ms, the session's absolute expiry) from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.

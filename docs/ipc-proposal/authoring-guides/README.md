@@ -37,7 +37,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 | :--- | :--- | :--- | :--- |
 | **Core IPC + Contracts + `hostService` + Browser Client + Testing** | `@mrowr/desktop-common-ipc` | `desktop-common-ipc` | App frontend & backend |
 | **WebSocket Server Adapter** | `@mrowr/desktop-common-ipc-ws` | `desktop-common-ipc-ws` | **HTTP/WS app server only** (`apps/server`) |
-| **Native Webview Binding** | `@mrowr/desktop-common-ipc-webview` | `desktop-common-ipc-webview` | **Desktop/mobile shell only** (never imported by app code) |
+| **Native Webview Binding** | `@mrowr/desktop-common-ipc-webview` | `desktop-common-ipc-webview` | **Desktop/mobile shell entrypoint only** (`apps/desktop`; never imported by frontend, contract or core code) |
 
 *(v0.1 ships single-replica in-memory routing; multi-replica pub/sub brokers are deferred past v0.1.)*
 
@@ -84,7 +84,7 @@ interface LifecycleBridge {
     deepLink(cb: (route: AppRoute) => void | Promise<void>): () => void; // holds cold-start links until the first listener; listeners run one at a time
     appStateChange(cb: (s: 'active' | 'background' | 'suspended') => void): () => void;
     stateChange(cb: (s: LifecycleBridge['state']) => void): () => void;
-    reconnected(cb: () => void): () => void; // fires after auto-resubscribe completes
+    reconnected(cb: () => void): () => void; // fires after auto-resubscribe completes (failed replays have already closed)
   };
 }
 interface CapabilitiesBridge {

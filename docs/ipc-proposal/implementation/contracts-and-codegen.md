@@ -61,7 +61,7 @@ export interface ServiceDesc {
 ```
 
 ### Shared Core `ResourceHandle` & Canonical `hostService` Contract (`name: 'host', version: 1`)
-Both `@mrowr/desktop-common-ipc` (merged `export const ResourceHandle` / `export type ResourceHandle = z.infer<typeof ResourceHandle>`; at runtime the schema is plain `z.string().brand<'ResourceHandle'>()`, but it is **declared** as `z.ZodType<ResourceHandle, ResourceHandle>` so that `z.input` carries the brand too, and `files.readText({ handle: 'raw-string' })` fails to type-check) and `desktop-common-ipc` (`#[ipc::newtype] pub struct ResourceHandle(pub String)`) export the shared **`ResourceHandle`** newtype, reused by both `hostService` and `filesService`. `hostService` / `desktop_common_ipc::host::HostService` implements the descriptor below. All members are `optionalCapability: true` and appear in `welcome.services.host.members` only when the mounted host service enables them. In TS, optional `clientCalls` are enabled via `HostServiceDeps.supportedClientCalls`. The server only ever talks to top-level views, and the parent-side iframe proxy never exposes `clientCalls` to iframe children:
+Both `@mrowr/desktop-common-ipc` (a merged type and value, declared without circularity: `export type ResourceHandle = string & z.$brand<'ResourceHandle'>;` then `export const ResourceHandle: z.ZodType<ResourceHandle, ResourceHandle> = z.string().brand<'ResourceHandle'>() as unknown as z.ZodType<ResourceHandle, ResourceHandle>;`. At runtime the schema is the plain branded string, and the declared type makes `z.input` carry the brand too, so `files.readText({ handle: 'raw-string' })` fails to type-check) and `desktop-common-ipc` (`#[ipc::newtype] pub struct ResourceHandle(pub String)`) export the shared **`ResourceHandle`** newtype, reused by both `hostService` and `filesService`. `hostService` / `desktop_common_ipc::host::HostService` implements the descriptor below. All members are `optionalCapability: true` and appear in `welcome.services.host.members` only when the mounted host service enables them. In TS, optional `clientCalls` are enabled via `HostServiceDeps.supportedClientCalls`. The server only ever talks to top-level views, and the parent-side iframe proxy never exposes `clientCalls` to iframe children:
 
 | Member | Kind | Optional? | Input / Topic | Output / Payload |
 | :--- | :--- | :---: | :--- | :--- |
@@ -113,7 +113,7 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
 
 ### Exact TS Inference (`z.input` vs `z.output`, Reverse Calls, Errors & Revocation)
 - **Literal inference:** `defineService<const N extends string, const D extends ServiceDef>(name: N, def: D)` uses `const` type parameters, so the service name, member names, `direction` and `mode` infer as literals without `as const`.
-- **Client (`ipc.use(service)`):** Call inputs are typed with `z.input<InputSchema>` (defaulted fields optional; `t.int64()` accepts native `bigint`; zero-input calls allow omitting arg or passing `{}` before options); outputs, signal payloads, and narrowed error `details` (`isRpcError(err, service)`) are typed with `z.output<Schema>`. A contract's own `.brand<T>()` brands only `z.output` (Zod 4's default), so the core `ResourceHandle` is declared with a branded input as well (§1): a handle can only come from an earlier reply, never from a raw string.
+- **Client (`ipc.use(service)`):** Call inputs are typed with `z.input<InputSchema>` (defaulted fields optional; `t.int64()` accepts native `bigint`; zero-input calls take `input?: Record<string, never>`, so the argument may be omitted or `{}` passed before options); unit outputs resolve `Promise<void>`; outputs, signal payloads, and narrowed error `details` (`isRpcError(err, service)`) are typed with `z.output<Schema>`. A contract's own `.brand<T>()` brands only `z.output` (Zod 4's default), so the core `ResourceHandle` is declared with a branded input as well (§1): a handle can only come from an earlier reply, never from a raw string.
 - **`RpcError` & 3-overload `isRpcError` surface (aligned 1:1 with `frontend-authoring.md` §9 `createListWithFeedback` & `backend-authoring-bun.md` §4 `onMenuSave`):**
   ```ts
   export type StandardErrorCode =
@@ -127,7 +127,9 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
   export function isRpcError(err: unknown): err is RpcError;
   export function isRpcError<C extends StandardErrorCode>(err: unknown, code: C): err is StandardRpcError<C>;
   export function isRpcError<S extends AnyServiceContract>(err: unknown, service: S): err is StandardRpcError | ServiceDomainRpcError<S>;
-  // Runtime for service overload: `err instanceof RpcError && (isStandardErrorCode(err.code) || Object.hasOwn(service.errors ?? {}, err.code))`
+  // Every RpcError carries a non-enumerable brand field, `__mrowrRpcError: true`. isRpcError checks that brand, never
+  // `instanceof RpcError`, so an error created by a duplicate copy of the package (two versions in one bundle) still narrows.
+  // Runtime for service overload: `isBranded(err) && (isStandardErrorCode(err.code) || Object.hasOwn(service.errors ?? {}, err.code))`
   // (never throws for services that declare no `errors`)
   // — narrows `err.code` to `StandardErrorCode | keyof S['errors']` with per-domain-code typed `err.details`!
   ```
@@ -137,15 +139,16 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
     - `VERSION_MISMATCH`: service version skew.
     - `INVALID_INPUT`: payload codec failure.
     - `PAYLOAD_TOO_LARGE`: a caller-side frame above `MAX_FRAME_BYTES` (rejected locally, never sent), or `maxBytes` exceeded. A handler result too large to send is `INTERNAL` via `onInternalError` instead (`wire §3`).
-    - `RATE_LIMITED`: cap exceeded. A conforming client never triggers it; the only path is an `onSubscribe` that ignores its aborted `signal` past `SUBSCRIBE_TIMEOUT` (`wire §5–§6`).
+    - `RATE_LIMITED`: cap exceeded. A conforming client never triggers it; the only path is a subscribe attempt (middleware or `onSubscribe`) that ignores its aborted `signal` past `SUBSCRIBE_TIMEOUT` (`wire §5–§6`).
+    - `FORBIDDEN` (parent iframe proxy only): a child op on a member outside the iframe's `allowService` grant (runtime §4).
     - `CANCELLED`, `TIMEOUT`, `DISCONNECTED`: abort, timeout (including the server's 10 s `onSubscribe` deadline, `wire §6`), or connection loss.
     - `NO_HANDLER`: reverse call with zero handlers (including a service the client never bound), or a `callClient` target whose live connections all reply `NO_HANDLER` or that matches none.
     - `INTERNAL`: produced via `onInternalError`.
   - **Middleware:** `UNAUTHENTICATED`, also thrown by `ctx.auth.require()`.
-  - **`onSubscribe` returning `false`:** `FORBIDDEN`.
+  - **`onSubscribe` returning `false`, or `revokeSubscriptions`:** `FORBIDDEN` (plus the iframe proxy's grant check above).
   - **Never emitted by the runtime:** `NOT_FOUND` and `CONFLICT` are reserved for handlers, e.g. `hostService.awaitViewClosed` on an unknown `viewId`.
 - **Backend (`createService(service, impl)` & `Router`):**
-  - Handlers receive `z.output<InputSchema>` (defaults applied, strings trimmed, `bigint` decoded) and return `z.input<OutputSchema>` (or a promise of it; defaulted output fields may be omitted, and the encode variant puts only declared fields on the wire), and they receive `ctx` (`ctx.auth: AuthInfo` with `require(): { userId: string; tenantId: string; roles: readonly string[] }` and the server-only `sessionId?`, `ctx.endpoint`, `ctx.signal`, and `ctx.router`, the dispatching `Router`). All required `calls` and `streams` are compile-time required; only `optionalCapability: true` members may be `undefined`.
+  - Handlers receive `z.output<InputSchema>` (defaults applied, strings trimmed, `bigint` decoded; `Record<string, never> | undefined` for zero-input calls) and return `z.input<OutputSchema>` (or a promise of it; defaulted output fields may be omitted, and the encode variant puts only declared fields on the wire; unit-output handlers return `void | Promise<void>`), and they receive `ctx` (`ctx.auth: AuthInfo` with `require(): { userId: string; tenantId: string; roles: readonly string[] }` and the server-only `sessionId?`, `ctx.endpoint`, `ctx.signal`, and `ctx.router`, the dispatching `Router`). All required `calls` and `streams` are compile-time required; only `optionalCapability: true` members may be `undefined`.
   - If `service` declares any `signals`, `onSubscribe` is **compile-time required** for every signal (default-deny safety).
   - `ctx.emit(signal, topic, payload)`, `ctx.emitTo(target, signal, topic, payload)`, and `ctx.revokeSubscriptions(signal, topic, { userId })` infer exact signal names, topic shapes, and payload shapes directly from `service`. Out of handler, `router.emit(service, signal, topic, payload, { tenantId? })`, `router.emitTo(target, service, signal, topic, payload)` and `router.revokeSubscriptions({ tenantId?, userId?, service?, signal?, topic? })` are generic over `S extends AnyServiceContract` and `N extends SignalName<S>`. `signal` must be one of `service`'s signals, and `topic` is typed as that signal's `z.input` topic.
   - Client reverse-call handlers (`ipc.use(service).handle.<name>(fn)`) are typed `(input: z.output<In>, ctx: { signal: AbortSignal }) => z.input<Out> | Promise<z.input<Out>>`.
