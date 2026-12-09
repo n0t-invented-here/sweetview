@@ -15,7 +15,7 @@ Implementation of `@mrowr/desktop-common-ipc`, `@mrowr/desktop-common-ipc-ws`, a
 | `@mrowr/desktop-common-ipc-ws/{bun,node,dev}` | Servers | `createBunWsHandler`, `mountNodeWsServer`, `startDevMediaServer` |
 | `@mrowr/desktop-common-ipc-webview` | Desktop shell main process | `ShellHost`, `DesktopShell`, `mountIpc`; `/preload` helpers; reference adapter |
 
-The packages are ESM-only. `zod` (`^4.1`) is a peer dependency and `react` an optional one. Every entry point imports its cross-entry state from **one shared internal module** (one chunk in the published package), so bundlers never duplicate it and no `Symbol.for` globals are exposed. It holds three `WeakMap`s: the schema metadata (contracts §2), each router's shell seam (`WeakMap<Router, RouterShellSeam>`, read by `shellSeamOf`, §6) and each `MemoryPair` server transport's flush hook (`WeakMap<Transport, () => Promise<void>>`, read by `router.flushSignals()`, §9). React hooks take the `IpcClient` explicitly (`useSyncedResource(ipc, …)`, `useSession(ipc)`), so the client needs no such entry. A bundled-subpath test verifies that the root, `/host` and `/testing` share that one module.
+The packages are ESM-only. `zod` (`^4.1`) is a peer dependency and `react` an optional one. Every entry point imports its cross-entry state from **one shared internal module** (one chunk in the published package), so bundlers never duplicate it and no `Symbol.for` globals are exposed. It holds four `WeakMap`s: the schema metadata (contracts §2), each router's shell seam (`WeakMap<Router, RouterShellSeam>`, read by `shellSeamOf`, §6), each `MemoryPair` server transport's flush hook (`WeakMap<Transport, () => Promise<void>>`, read by `router.flushSignals()`, §9) and each client's replay epoch (`WeakMap<IpcClient, { readonly replayEpoch: number }>`, read by `useSyncedResource`, §3). React hooks take the `IpcClient` explicitly (`useSyncedResource(ipc, …)`, `useSession(ipc)`). A bundled-subpath test verifies that the root, `/react`, `/host` and `/testing` share that one module.
 
 ---
 
@@ -24,7 +24,7 @@ The packages are ESM-only. `zod` (`^4.1`) is a peer dependency and `react` an op
 JS runs one turn at a time, so every invariant is stated as **"no `await` between X and Y"**:
 1. **Open (client) and chunk pump:** after waiting for writer capacity (wire §5), re-check `signal.aborted` and connection state. Then allocate the ID, register it in the pending map and enqueue the frame in the same turn.
 2. **Handshake:** after `authenticate()` resolves, check `closed`/timed-out state and the revocation fence, enqueue `welcome` and register the connection in the same turn.
-3. **Subscribe:** on receipt of `sub_open`, check `activeEntries + inFlightSubscribes < MAX_SUBS` and increment `inFlightSubscribes` in the same turn; a `finally` decrements it once the attempt settles. After middleware, the capability check and the topic codec, check that the connection is open and the ID has not been unsubscribed, and insert the pending registry entry in the same turn. Then `await onSubscribe`, raced against `SUBSCRIBE_TIMEOUT` (wire §6): on expiry, abort its `signal`, remove the entry and enqueue `sub_ack(ok=false, TIMEOUT)` in one turn. On settle, commit only if the entry is still present.
+3. **Subscribe:** on receipt of `sub_open`, check `activeEntries + inFlightSubscribes < MAX_SUBS` and increment `inFlightSubscribes` in the same turn; a `finally` decrements it once the attempt settles. After middleware, the capability check and the topic codec, check that the connection is open and the ID has not been unsubscribed (if it has, enqueue `sub_ack(ok=false, CANCELLED)` and stop), and insert the pending registry entry in the same turn. Then `await onSubscribe`, raced against `SUBSCRIBE_TIMEOUT` (wire §6): on expiry, abort its `signal`, remove the entry and enqueue `sub_ack(ok=false, TIMEOUT)` in one turn. On settle, commit only if the entry is still present. A client `sub_close` on a pending entry removes it and aborts its `signal`; the attempt's one `sub_ack(ok=false, CANCELLED)` is then enqueued when it settles or at the deadline, whichever is first.
 4. **Revoke:** remove matching registry entries and enqueue `sub_ack(ok=false)` / `sub_close` in the same turn. Abort controllers run afterward. The returned promise resolves after that turn.
 5. **Identity change (client):** reject every queued call and stream, settle every subscription, publish the new principal and fire `session.on.change` listeners synchronously, in one turn. `sessionRevoked` does the same with `current = null`, and in that turn also detaches and closes the transport and clears the continuity baseline. Hooks restart before any stale `closed` handlers run.
 6. **Every resume after `await`** re-checks `signal.aborted` and connection state before touching shared state.
@@ -93,7 +93,8 @@ export interface Subscription { readonly ready: Promise<void>; readonly closed: 
   - A transient disconnect on a reconnectable transport leaves pending and active subscriptions in the replay table (wire §6): a pending `ready` keeps waiting, and both replay on the next `welcome`.
   - `ready` and `closed` have internal no-op rejection handlers attached, so ignoring them never raises an unhandled rejection.
   - A throwing callback is reported via `reportError` and does not end the subscription.
-  - `unsubscribe()` sends `sub_close` (if `sub_open` was sent), removes the entry from the replay table, rejects a pending `ready` with `CANCELLED` and resolves `closed` with `undefined`.
+  - `unsubscribe()` sends `sub_close` (if `sub_open` was sent), removes the entry from the replay table, rejects a pending `ready` with `CANCELLED` and resolves `closed` with `undefined`. An active subscription releases its permit at once; a pending one keeps it until its `sub_ack` arrives (wire §6), so later subscriptions wait in the local queue instead of meeting `RATE_LIMITED`.
+  - A development build logs one `console.warn` the first time a subscription has to queue above `MAX_SUBS` (256 live subscriptions on one client is almost always a leak).
 - **Reverse-call handlers (`handle.<name>`):**
   - Registration is local and always accepted, even when the service isn't advertised: the handler simply never runs.
   - Each handler receives `(input, { signal })`; an inbound `cancel` aborts `signal`, and the client still sends one terminal reply.
@@ -115,10 +116,11 @@ export function abortable<T>(iter: AsyncIterable<T>, signal: AbortSignal): Async
 `lifecycle`, `capabilities`, `session` and `endpoint` are **stable objects per client** (destructuring them, as `src/ipc.ts` does, is safe), and their `state`, `current` and `ready` are **live getters** returning immutable snapshots that work with React 19 `useSyncExternalStore`. All `.on.*` hooks return `() => void`, and attaching any `.on.*` listener triggers lazy connect (wire §7).
 - **`lifecycle`:**
   - `state` follows `wire §7`.
-  - `ready()` is idempotent per client (calls share one promise), resolves on `readyAck`, and is replayed after every reconnect, so it stays pending across transient drops. It rejects only when the client reaches a terminal state: `closed` (`DISCONNECTED`, or the `welcome(ok=false)` error) or `version_mismatch` (`VERSION_MISMATCH`). Like `Subscription.ready`, the returned promise has an internal no-op rejection handler, so `void lifecycle.ready()` never raises `unhandledrejection` (which a shell would otherwise report as boot-fatal); the app sees the terminal state through `state`.
+  - `ready()` is idempotent per client (calls share one promise) and resolves on `readyAck`. Once called, `ctrl ready` is re-sent on **every** `welcome(ok=true)` (same identity, identity change, or the reconnect after `sessionRevoked`; wire §7), so it stays pending across transient drops and the host always learns that the document is mounted. It rejects only when the client reaches a terminal state: `closed` (`DISCONNECTED`, or the `welcome(ok=false)` error) or `version_mismatch` (`VERSION_MISMATCH`). Like `Subscription.ready`, the returned promise has an internal no-op rejection handler, so `void lifecycle.ready()` never raises `unhandledrejection` (which a shell would otherwise report as boot-fatal); the app sees the terminal state through `state`.
   - `on.deepLink`: client side of the deep-link rules in `wire §7` (held until the first listener; listeners run sequentially; a throwing listener is reported and later links still run).
   - `on.appStateChange`, `on.stateChange`.
   - `on.reconnected` fires from a microtask the client queues once the replayed `sub_ack`s have settled, after every failed replay's `closed` has resolved, so reactions attached directly to `closed` always run first (wire §7). In an iframe child it fires the same way on the parent's `port_ctrl reconnected` (§4).
+  - **Replay epoch** (internal, not on the bridge): a counter the client bumps synchronously on every `welcome(ok=true)`, before it sends any replayed `sub_open` (wire §7). An iframe child bumps its own on `port_ctrl replaying` (§4). A subscription closed in the current epoch therefore failed in this reconnect's replay batch. `useSyncedResource` reads it through the shared internal module (§1).
 - **`capabilities`:**
   - `ready` is `false` until the first `welcome(ok=true)` and `true` afterward. Across a transient reconnect it keeps the last-known services, so `has()` does not flicker, and each later `welcome` replaces them.
   - `has(service, member?)` is `false` before the first `welcome`, when the service is absent, or when its version differs.
@@ -145,7 +147,7 @@ export function useSyncedResource<T, E extends { rev: number }>(ipc: IpcClient, 
 **Revision contract:** `rev` is **contiguous per topic**. Each emitted event is `+1`, and the snapshot's `rev` is the revision of the last event it includes. Concurrent writers may emit out of order (rev 5 enqueued before rev 4); the hook self-heals, because 5 is a gap that triggers a reload and the late 4 is then `≤ lastRev` and ignored. Every subscriber must therefore see every `rev`: such topics are published with `emit` / `router.emit`, never `emitTo`, whose subset delivery would leave gaps for the other subscribers.
 
 `load`, `subscribe` and `apply` live in a ref, so the effect is keyed only on `ipc` and `key`. Every `start()` and `reload()` bumps a **generation**; a `load` result, `ready` or `closed` from an older generation or a replaced subscription is ignored. The hook runs two procedures:
-- **`start(mode)`**: `fresh` on mount, `key` change and identity change; `retry` on `refresh()` while the subscription is closed, and on `reconnected` after a closure that did not lose access (see Closure below).
+- **`start(mode)`**: `fresh` on mount, `key` change and identity change; `retry` on `refresh()` while the subscription is closed, and on a **later** reconnect's `reconnected` after a closure that did not lose access (see Closure below).
   1. Abort any in-flight `load` and unsubscribe the previous subscription. `fresh`: clear `data` and `error` and set `loading = true`. `retry`: keep the current `data` and `error` on screen. Record the identity it starts under: `(tenantId, userId)` of `ipc.session.current` if `ipc.session.ready`, otherwise **`unset`**.
   2. **Turn buffering on, then** `sub = subscribe(onEvent)`, so events that arrive before `ready` are kept, and attach the closure reaction directly (`sub.closed.then(…)`). `await sub.ready`. If `ready` rejects, stop: the same error also resolves `sub.closed` (§3, Signals), and that reaction handles it.
   3. Run `reload()`.
@@ -167,12 +169,12 @@ Each event is then handled the same way:
 - Otherwise (a gap) → `reload()`.
 
 Closure, reconnect, errors and identity:
-- **Closure** (`sub.closed` resolves with `e`, for example a failed initial `sub_ack`, a `FORBIDDEN` revocation, a `TIMEOUT` from the server's subscribe deadline or a failed replay; or a `load` refused with `FORBIDDEN` / `UNAUTHENTICATED`), in one turn: bump the generation, abort any in-flight `load` (so a late snapshot can never resurrect revoked data), forget `lastRev`, set `error = e` and `loading = false`. Then by code:
+- **Closure** (`sub.closed` resolves with `e`, for example a failed initial `sub_ack`, a `FORBIDDEN` revocation, a `TIMEOUT` from the server's subscribe deadline or a failed replay; or a `load` refused with `FORBIDDEN` / `UNAUTHENTICATED`), in one turn: bump the generation, abort any in-flight `load` (so a late snapshot can never resurrect revoked data), forget `lastRev`, set `error = e`, set `loading = false`, and record `closedEpoch` = the client's current replay epoch (§3, Bridges). Then by code:
   - **`FORBIDDEN` / `UNAUTHENTICATED`** (access lost): clear `data`, and unsubscribe the subscription if it is still open (a refused `load`). Only `refresh()` (or an identity change) starts it again; `reconnected` does not.
-  - **Anything else** (`RATE_LIMITED`, `TIMEOUT`, `INTERNAL`, `CAPABILITY_UNAVAILABLE`, …): keep the last `data` on screen. The next `reconnected` or `refresh()` runs `start('retry')`.
+  - **Anything else** (`RATE_LIMITED`, `TIMEOUT`, `INTERNAL`, `CAPABILITY_UNAVAILABLE`, …): keep the last `data` on screen. `refresh()`, or the `reconnected` of a reconnect whose replay began **after** this closure (`closedEpoch` older than the current epoch), runs `start('retry')`. A closure from the current reconnect's own replay batch therefore waits for the next `reconnected` or `refresh()`, in a top-level client and an iframe child alike.
 
   The hook never calls `load` on a closed subscription. `closed` resolving `undefined` (the hook's own unsubscribe) is ignored.
-- **Reconnect:** the client fires `reconnected` from a microtask queued after every failed replay's `closed` has resolved (wire §7), so the hook's direct `closed` reaction has always run first and the hook handles `reconnected` directly, with no deferral: an open subscription reloads; a subscription closed by any other error runs `start('retry')`; one closed by lost access waits.
+- **Reconnect:** the client fires `reconnected` from a microtask queued after every failed replay's `closed` has resolved (wire §7), so the hook's direct `closed` reaction has always run first and the hook handles `reconnected` directly, with no deferral: an open subscription reloads; a subscription closed by any other error runs `start('retry')` if its `closedEpoch` is older than the current epoch, and otherwise (it failed in this very replay) waits; one closed by lost access waits. A replay that fails on reconnect therefore never triggers a `load` or a retry from that same reconnect.
 - **Error typing:** `error` is always `RpcError | null`. A non-`RpcError` thrown by `load` is wrapped as `INTERNAL`.
 - **Identity:** the hook listens to `ipc.session.on.change`. If the recorded identity is `unset`, the first published identity is adopted **without** restarting (a hook mounted before the first `welcome` is already subscribed under it). Afterwards, when the published `(tenantId, userId)` differs from the recorded one (a `null` session counts as anonymous), it runs `start('fresh')` (subscribe first, then load). An `alice → bob` switch therefore re-renders Bob's data, not a stuck `UNAUTHENTICATED`. A roles-only change does not restart.
 
@@ -180,7 +182,7 @@ Closure, reconnect, errors and identity:
 
 ## 4. Sandboxed Iframes: Parent-Side Proxy (M4, VS Code Webview Pattern)
 
-The server never learns that iframes exist. `ipc.attachIframe` runs a small proxy on the adopted `MessagePort`. The proxy speaks the normal wire protocol to the child and **re-issues each allowed operation through the parent's own `IpcClient`**. The trust boundary does not change: the parent already holds every capability it grants. The server sees the plugin's operations as the parent view's operations (`ctx.endpoint.frameId === 'main'`), so grant a plugin only what the parent view may do. `allowService`, `attachIframe` and child `createIpc({ mode: 'iframe' })` keep their authoring signatures (`onDetached` is an optional addition).
+The server never learns that iframes exist. `ipc.attachIframe` runs a small proxy on the adopted `MessagePort`. The proxy speaks the normal wire protocol to the child and **re-issues each allowed operation through the parent's own `IpcClient`**. The trust boundary does not change: the parent already holds every capability it grants. The server sees the plugin's operations as the parent view's operations (`ctx.endpoint.frameId === 'main'`), so grant a plugin only what the parent view may do. The whole authoring surface is `allowService`, `ipc.attachIframe(el, { allow, onDetached? })` and the child's `createIpc({ mode: 'iframe', parentOrigins })`.
 
 ```ts
 export interface AllowEntry { readonly service: AnyServiceContract; readonly calls: readonly string[]; readonly streams: readonly string[]; readonly signals: readonly string[] }
@@ -196,6 +198,7 @@ Grants are **member-level**, not per-topic: an allowed signal may be subscribed 
 | :--- | :--- | :--- | :--- |
 | `iframe-hello` | child → parent (`window.postMessage`) | `{ t: 'iframe-hello', proto: 1, nonce }` + transferred port | `nonce`: 128-bit random hex, fixed for the child document |
 | `accepted` | parent → child (port) | `{ t: 'port_ctrl', op: 'accepted' }` | Child adopts this port and closes the other candidates |
+| `replaying` | parent → child (port) | `{ t: 'port_ctrl', op: 'replaying' }` | The parent client received a `welcome(ok=true)` and bumped its replay epoch; the child bumps its own (§3, Bridges). Any `sub_close { e }` for a failed replay follows it |
 | `reconnected` | parent → child (port) | `{ t: 'port_ctrl', op: 'reconnected' }` | The parent client fired `lifecycle.on.reconnected`; the child fires its own, so its `useSyncedResource` reloads |
 | `closing` | child → parent (port) | `{ t: 'port_ctrl', op: 'closing', cause: 'pagehide' \| 'close' }` | Sent on `pagehide` (`cause: 'pagehide'`) or a deliberate `close()` (`cause: 'close'`); parent tears down the grant |
 | `detached` | parent → child (port) | `{ t: 'port_ctrl', op: 'detached' }` | Terminal; child goes `closed` |
@@ -207,7 +210,7 @@ All other port traffic is ordinary wire frames: strings and binary frames. Both 
 2. Post `iframe-hello` with a **fresh `MessageChannel`** to each `parentOrigin` as the explicit target origin (never `'*'`) at once, then after 50, 100, 250, 500 and 1000 ms, then every 1000 ms until accepted or 10 s have passed (about 14 attempts). Keep the candidate ports.
 3. On the first `accepted`, adopt that port, close the others and run the normal client over it (`hello` → `welcome` …) **without `HANDSHAKE_TIMEOUT`**: the parent's own client enforces it on the real connection, and `detached` is the child's terminal signal. If 10 s pass without acceptance, the state becomes `closed` (`DISCONNECTED`).
 4. On `pagehide`, post `closing` with `cause: 'pagehide'`; on `close()`, post it with `cause: 'close'`. `session.reauthenticate()` rejects `CAPABILITY_UNAVAILABLE`.
-5. On `reconnected`, fire `lifecycle.on.reconnected` from a microtask, as a top-level client does (the proxy has already posted any failed subscription's `sub_close`). On `detached`, go `closed`. A plugin is a single-page app: a full navigation inside the iframe sends a new nonce and detaches (parent step 2), and `PluginFrame` remounts it at `src`.
+5. On `replaying`, bump the replay epoch. On `reconnected`, fire `lifecycle.on.reconnected` from a microtask, as a top-level client does (the proxy has already posted any failed subscription's `sub_close`, after `replaying`). On `detached`, go `closed`. A plugin is a single-page app: a full navigation inside the iframe sends a new nonce and detaches (parent step 2), and `PluginFrame` remounts it at `src`.
 
 **Parent (`ipc.attachIframe(el, { allow, onDetached? })` → cleanup):**
 1. Split `el.getAttribute('sandbox')` on ASCII whitespace (ignoring empty tokens). Throw unless it contains `allow-scripts`, or if it contains `allow-same-origin` or any `allow-top-navigation*` token. This is strict opaque-origin sandboxing: without `allow-same-origin` the child's origin is `'null'`, so it can never reach the app origin's cookies, storage or DOM, and without `allow-top-navigation*` it cannot navigate the app away. (VS Code webviews isolate differently, with a distinct `vscode-webview://` origin plus `allow-same-origin`; this library has no such per-plugin origin, so it requires the opaque one.) Other tokens (`allow-forms`, `allow-popups`, `allow-modals`, `allow-downloads`, …) are the app's choice.
@@ -224,14 +227,15 @@ All other port traffic is ordinary wire frames: strings and binary frames. Both 
      - `services` is every `allow` entry whose pinned `version` equals the parent's advertised version, with members intersected with the parent's advertised members. `clientCalls` are never included.
 
      If the parent ends in `closed`/`version_mismatch`, the proxy detaches with `'parentClosed'`. `ctrl ready` is answered with `readyAck` locally.
+   - **Frame size:** a child frame above `MAX_FRAME_BYTES` (text or binary) is a protocol error, exactly as on a server: the proxy detaches with `'protocolError'`.
    - **Ops:** each `call`/`stream_open`/`sub_open` is checked against the grant (`FORBIDDEN` / `VERSION_MISMATCH`). Its payload is decoded with the contract's strict wire schema (`INVALID_INPUT`) and re-issued on the parent client with a per-op `AbortController`.
-     - **Fair share:** the proxy forwards at most **32 calls, 4 streams and 64 subscriptions per iframe** into the parent client at once. Further opens wait in a proxy-local FIFO and are never answered `RATE_LIMITED`, so an honest plugin simply waits and a busy one can never take the parent's whole budget and starve the host app. A child `cancel` of a waiting op gets its terminal `CANCELLED` at once; a child `sub_close` of a waiting subscription removes it silently. Only an open above the normal `MAX_CALLS`/`MAX_STREAMS`/`MAX_SUBS`, which a conforming child client never sends because it queues first, is answered `RATE_LIMITED`, as a server would.
+     - **Fair share:** the proxy forwards at most **32 calls, 4 streams and 64 subscriptions per iframe** into the parent client at once. Further opens wait in a proxy-local FIFO and are never answered `RATE_LIMITED`, so an honest plugin simply waits and a busy one can never take the parent's whole budget and starve the host app. A forwarded op keeps its fair-share slot **until the parent client releases that op's permit**, i.e. when the parent operation receives its own terminal frame (wire §6) or the parent connection closes; a child `cancel` or `sub_close` never frees the slot early, so cancel churn cannot push more than the fair share into the parent. A child `cancel` of a waiting (not yet forwarded) op gets its terminal `CANCELLED` at once; a child `sub_close` of a waiting subscription removes it and answers `sub_ack(ok=false, CANCELLED)` at once. Only an open above the normal `MAX_CALLS`/`MAX_STREAMS`/`MAX_SUBS`, which a conforming child client never sends because it queues first, is answered `RATE_LIMITED`, as a server would.
      - **Outbound encoding:** the parent client hands the proxy decoded values (`bigint`s, applied defaults), so the proxy encodes `reply.o`, `sub_event.p` and domain-error `e.details` with the contract's encode wire schema before posting them, exactly as a server does (wire §3). A reply that exceeds `MAX_FRAME_BYTES` after encoding is replaced by `INTERNAL` (the callee-side rule); an event that does is dropped and logged, as a client drops an undecodable one.
      - Results map back to the child's ID as `reply`, `stream_end`, `sub_ack`, `sub_event` or `sub_close`. A parent-side `TIMEOUT` maps to the same code on the child's op.
      - **Subscription ordering:** the proxy posts the child's `sub_ack(ok)` on whichever comes first, the parent subscription's `ready` resolving or its first `onEvent` (the parent client delivers events only after its own `sub_ack(ok)`), and never twice. A `sub_ack` and `sub_event` arriving in the same tick therefore reach the child in wire order.
      - `s2c` chunks are forwarded within the **child's** `stream_credit`. For a child `c2s`, the proxy passes the parent call an `AsyncIterable` and sends the child its first `stream_credit(16)` only when the parent's pump first pulls from it (that is, after the server's own first credit), so a 0-byte child upload still waits for the server. Later child credit is granted as the parent pump consumes chunks.
-     - Child `cancel` and `sub_close` abort or unsubscribe the parent-side op, and the terminal-frame rule still applies on the port.
-   - **Parent reconnect:** forwarded in-flight calls fail with retryable `DISCONNECTED`, forwarded subscriptions replay inside the parent client, and new child calls queue in the parent client. When the parent fires `lifecycle.on.reconnected`, the proxy posts `port_ctrl reconnected`, so the child's live views reload exactly as top-level ones do. Because the parent fires `reconnected` only after reactions on failed replays' `closed` have run (wire §7), the proxy has already posted those subscriptions' `sub_close { e }`, so the child sees each failure **before** `reconnected`, as a top-level view does.
+     - Child `cancel` and `sub_close` abort or unsubscribe the parent-side op, and the terminal-frame rule still applies on the port: the proxy posts the child's terminal frame (normally `CANCELLED`; nothing for an unsubscribed active subscription, as on the wire) when the parent op reaches its terminal frame, at the same moment it frees the fair-share slot. The proxy is part of the client, so it learns of each forwarded op's permit release internally, not through the public promise (which rejects `CANCELLED` at once).
+   - **Parent reconnect:** forwarded in-flight calls fail with retryable `DISCONNECTED`, forwarded subscriptions replay inside the parent client, and new child calls queue in the parent client. When the parent client bumps its replay epoch on `welcome(ok=true)`, the proxy posts `port_ctrl replaying` before any `sub_close` it forwards from that replay. When the parent fires `lifecycle.on.reconnected`, the proxy posts `port_ctrl reconnected`, so the child's live views reload exactly as top-level ones do. Because the parent fires `reconnected` only after reactions on failed replays' `closed` have run (wire §7), the proxy has already posted those subscriptions' `sub_close { e }`, so the child sees each failure **before** `reconnected`, as a top-level view does.
    - **Identity baseline:** at `attachIframe`, the proxy records the parent's `(tenantId, userId)` if `ipc.session.ready`, otherwise **`unset`**. An `unset` baseline adopts the first published identity without detaching (as `useSyncedResource` does), so attaching before the parent's first `welcome` is safe; any later `(tenantId, userId)` change detaches.
    - **Teardown:** a parent **identity change** (`'identityChanged'`) or `sessionRevoked` (`'revoked'`) detaches, because the grant was issued under the old principal. So do child `closing` (`'pagehide'` or `'childClosed'`, from its `cause`; but if `el.contentWindow === null` when it arrives, the `<iframe>` was removed from the document, as on a React unmount or key change, and the reason is `'removed'`, which `PluginFrame` does not remount), a child protocol error or an unexpected non-wire object on the port (`'protocolError'`), and the cleanup function. Teardown posts `detached`, closes the port, aborts every forwarded op, unsubscribes and removes the window listener, then calls `onDetached(reason)`. The cleanup function detaches without calling `onDetached`.
    - **Never forwarded:** reverse calls, deep links and `appState`.
@@ -287,6 +291,8 @@ export interface RouterOptions {
   onInternalError?(err: unknown, meta: OpMeta, ctx: Ctx<AnyServiceContract>): RpcError;  // default: log + INTERNAL with ref
   serviceMiddleware?: readonly Middleware[];
   logger?: IpcLogger; // default: console
+  /** Fires once when a welcomed connection closes, for any reason, after its subscriptions are removed (Socket.IO `disconnect`). Use it to emit presence departures. A throw is logged. */
+  onConnectionClosed?(session: SessionInfo): void;
 }
 
 /** undefined → ctx.auth.tenantId inside handlers, 'local' outside; null → anonymous (tenantless) connections. */
@@ -321,7 +327,7 @@ export interface Router {
 }
 ```
 The public `Router` stays this small. The shell-only seam (view tracker, `ready` hooks, deep-link and app-state delivery, `principalOf`) is reached through `shellSeamOf(router)` from `/host` (§6), never through `Router` itself.
-- `createRouter` wraps the `PrincipalInit` returned by `authenticate` into an `AuthInfo` (adding `require()`); `sessionId` and `expiresAt` stay on the server (`ctx.auth.sessionId`). The `MemoryPair` `bypassAuth` principal is wrapped the same way.
+- `createRouter` wraps the `PrincipalInit` returned by `authenticate` into an `AuthInfo` (adding `require()`); `sessionId` and `expiresAt` stay on the server (`ctx.auth.sessionId`). The `MemoryPair` `bypassAuth` principal is wrapped the same way. A principal whose `expiresAt` has already passed is replaced by `Principal.anonymous()` with one logged `warn` (wire §7, credential expiry).
 - Everything the router logs goes to `logger`: a throwing `authenticate()`, the default `onInternalError`, the `'local'`-tenant warning, slow-consumer closes, and protocol-error closes.
 - On `ctrl ready`, the router **always**, in one turn, marks the connection readied (it becomes the view's most recently readied connection for `sendDeepLink`) and enqueues `readyAck`; only **then** does it call the seam's `onReady` hook with the authoritative `docId`, if one is installed. A deep link that `onReady` sends therefore lands on this connection, after its `readyAck`.
 - **Reverse calls are router-initiated** in v0.1: handlers have no `ctx.callClient`. To ask the calling view from inside a handler, use `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)` with the handler's own `ctx.auth`. `Target.caller()` addresses the caller only for `ctx.emitTo`.
@@ -329,7 +335,7 @@ The public `Router` stays this small. The shell-only seam (view tracker, `ready`
 - **`callClient` targets a view, not a connection** (use `callClients` to fan out). It tries the target's matching live connections **newest first** and moves to the next only when one replies `NO_HANDLER`, so a second `createIpc()` client or a stale HMR client in the same document never hides the real handler. It rejects **`NO_HANDLER`** when every match replies `NO_HANDLER` or the target matches no live connection. `timeoutMs` bounds the whole `callClient`, fall-through included, not each attempt.
 - **`callClients` never rejects for a per-connection failure.** Every target connection yields one entry: a veto, a handler error, `DISCONNECTED`, or `TIMEOUT` once `timeoutMs` passes (which bounds the whole fan-out; still-pending entries settle as `TIMEOUT` and their calls are cancelled). It rejects only for a caller-side error such as invalid or oversize input.
 - `router.emit` is the out-of-handler publish for webhooks, cron jobs and change feeds: it delivers to every subscriber of that topic in the tenant (`'local'` when omitted) that `onSubscribe` authorized. `router.emitTo` narrows delivery to a `Target`.
-- `revokeSubscriptions` takes the object form because outside a handler there is no bound service. Its fields carry the same information as the in-handler `ctx.revokeSubscriptions(signal, topic, { userId })` and run through the same `TopicKey` canonicalizer. Unlike `emit`, an omitted `tenantId` matches **every** tenant (revocation errs on the side of dropping more), and `tenantId: null` matches anonymous connections only. An invalid topic, or an empty filter (`{}`; use `revokeSessions` to drop everything of a user), rejects with `INVALID_INPUT`.
+- `revokeSubscriptions` takes the object form because outside a handler there is no bound service. Its fields carry the same information as the in-handler `ctx.revokeSubscriptions(signal, topic, { userId })` and run through the same `TopicKey` canonicalizer (its TS-domain entry point, wire §3). Unlike `emit`, an omitted `tenantId` matches **every** tenant (revocation errs on the side of dropping more), and `tenantId: null` matches anonymous connections only. An invalid topic, or an empty filter (`{}`; use `revokeSessions` to drop everything of a user), rejects with `INVALID_INPUT`.
 
 ### Dispatch pipeline (calls, streams, subscriptions)
 1. **Receipt & caps** (synchronous, on receipt; wire §5): over `MAX_CALLS`/`MAX_STREAMS`/`MAX_SUBS` (subscriptions count `activeEntries + inFlightSubscribes`) → `RATE_LIMITED`. Otherwise the open counts toward its cap from here, and a subscription increments `inFlightSubscribes` (decremented in `finally`).
@@ -337,7 +343,10 @@ The public `Router` stays this small. The shell-only seam (view tracker, `ready`
    - Unregistered service, or unknown member → `CAPABILITY_UNAVAILABLE`.
    - `v !== svc.version` → `VERSION_MISMATCH`.
    - The dispatcher never emits `NOT_FOUND`, which stays a domain code for handlers.
-3. **`serviceMiddleware`** runs across all three kinds and owns `UNAUTHENTICATED`.
+3. **`serviceMiddleware`** runs across all three kinds and owns `UNAUTHENTICATED`. It wraps steps 4–6 of the **open**; what `next()` resolves with depends on the kind:
+   - **Calls and `c2s` streams:** the handler's result (for `c2s`, after the upload has been read). A rejection becomes the terminal `reply(ok=false, e)`.
+   - **`s2c` streams:** the handler's `AsyncIterable`, before any chunk is pumped. A rejection in middleware, the capability check, the codec or the synchronous handler call ends the open with `reply(ok=false, e)`. Errors thrown later by the generator body (including before its first yield) never pass through middleware: they go straight to step 7 and end the stream with `stream_end { e }` (wire §6).
+   - **Subscriptions:** `onSubscribe`'s boolean. A rejection becomes `sub_ack(ok=false, e)`.
 4. **Capability:** an omitted optional handler, or `canAccess(member, sessionInfo) === false` → `CAPABILITY_UNAVAILABLE`.
 5. **Input / topic codec** → `INVALID_INPUT`. A subscription then inserts its pending `TopicRegistry` entry in the same turn (§2, invariant 3).
 6. **Handler:**
@@ -353,14 +362,14 @@ The public `Router` stays this small. The shell-only seam (view tracker, `ready`
    - **Anything else** goes through `onInternalError(err, meta, ctx)`: a non-`RpcError` throw, an undeclared code, `details` that fail their schema, or a reply too large to send (wire §3). The returned `RpcError` is sent.
 
 ### `TopicRegistry`
-Entries are keyed by `JSON.stringify([tenantId, service, signal, topicKey])`, and each holds its pending and active subscriptions (`connId`, `subId`, `userId`). Emit walks the matching key and filters by `Target`. Emit, revocation and pending commits follow the invariants in §2. `emit`/`emitTo`/`router.emit` validate and encode the payload once per call: an invalid payload rejects `INVALID_INPUT`, and an oversize one rejects `PAYLOAD_TOO_LARGE`, before anything is enqueued.
+Entries are keyed by `JSON.stringify([tenantId, service, signal, topicKey])`, where `topicKey` is the `TopicKey` of wire §3 (the wire entry point for `sub_open`, the TS-domain entry point for `emit`, `emitTo` and `revokeSubscriptions`), and each holds its pending and active subscriptions (`connId`, `subId`, `userId`). Emit walks the matching key and filters by `Target`. Emit, revocation and pending commits follow the invariants in §2. `emit`/`emitTo`/`router.emit` validate and encode the payload once per call: an invalid payload rejects `INVALID_INPUT`, and an oversize one rejects `PAYLOAD_TOO_LARGE`, before anything is enqueued.
 
 ### `Target`
 - **Inside handlers** (`ctx.emitTo`), the target is always intersected with `ctx.auth.tenantId`. An explicit different tenant matches nobody.
-- **Outside handlers** (`router.emit`, `router.emitTo`, `callClient`, `callClients`), an omitted `tenantId` defaults to `'local'` for single-tenant desktops, and an explicit `null` matches anonymous connections. In every environment, production included, the router logs a warning once if the `'local'` default is used while any connected principal has a non-`'local'` tenant (in SaaS that call silently reaches nobody). Multi-tenant SaaS passes `{ tenantId }`. `Target.caller()` outside a handler matches nothing.
+- **Outside handlers** (`router.emit`, `router.emitTo`, `callClient`, `callClients`), an omitted `tenantId` defaults to `'local'` for single-tenant desktops, and an explicit `null` matches anonymous connections. In every environment, production included, the router logs a warning once if the `'local'` default is used while any connected principal has a non-`'local'` tenant (in SaaS that call silently reaches nobody). Multi-tenant SaaS passes `{ tenantId }`. `Target.caller()` means something only inside a handler (`ctx.emitTo`): passed to `router.emitTo`, `callClient` or `callClients` it throws, as a rejected promise with `INVALID_INPUT`, instead of silently matching nothing.
 - **Ownership comes from connections.** A connection's `(tenantId, userId)` is the principal its handshake produced. Shells never report owners; the tracker only says which views exist.
 - **`view`** matches every live connection of that view owned by `(tenantId, userId)`.
-- **`activePrimary`** uses the tracker's `activePrimaryView()` when that view has a live connection owned by `(tenantId, userId)`, otherwise the most recently connected top-level view of `(tenantId, userId)`.
+- **`activePrimary`** uses the tracker's `activePrimaryView()` when that view has a live connection owned by `(tenantId, userId)`, otherwise the most recently connected **primary** view of `(tenantId, userId)`. Everywhere in this document, a **primary view** is a top-level view whose `viewKind !== 'dialog'`.
 - **`window`** (for `callClients`) walks every tracked view in the window. A view with live connections owned by `(tenantId, userId)` yields one entry per connection. A view whose live connections belong to someone else is skipped. A view with **no** live connection (loading, disconnected or crashed) has no handler to ask, so it yields `{ ok: false, endpoint, error: NO_HANDLER }` (unguarded, as a loading Electron or Tauri window has no `beforeunload` handler), with `endpoint` synthesized from `TrackedView`; a loading window therefore never triggers a spurious "Close anyway?". With no tracker installed the result is `[]`.
 - **Reverse calls** go to top-level connections only. Iframes have no server connection.
 
@@ -390,10 +399,10 @@ export function createMediaRouter(opts: {
 ```
 **Stable IDs:** `registerRoot` resolves the realpath first. Re-registering a root ID with the **same** realpath is a no-op; a **different** realpath throws (register under a fresh ID). Grant handles are random and bound to one path at `mint`. A signed URL therefore always means the file it was signed for, with no generation counter.
 
-**One grant registry:** there is no media-side copy of a grant. A `{ grant }` URL names a `FileGrants` handle, and the `MediaRouter` looks the handle up in the `FileGrants` it was created with, through an internal owner-free lookup (the HMAC already proves that the app signed this URL for this handle, like a presigned URL). Releasing the grant (`releaseView`, TTL or eviction) therefore makes its URLs return `403` with no second release step, as Tauri's asset protocol reads its single asset scope.
+**One grant registry:** there is no media-side copy of a grant. A `{ grant }` URL names a `FileGrants` handle, and the `MediaRouter` looks the handle up in the `FileGrants` it was created with, through an internal owner-free lookup (the HMAC already proves that the app signed this URL for this handle, like a presigned URL). A grant that ends (its `ttlMs` or eviction) therefore makes its URLs return `403` with no second release step, as Tauri's asset protocol reads its single asset scope.
 
 Per request:
-1. Verify the HMAC and the expiry, if the URL has one. A grant URL also requires the grant to be live in `grants`.
+1. Verify the HMAC over the canonical signing input of `wire §8` and the expiry, if the URL has one. A grant URL also requires the grant to be live in `grants`.
 2. **Resolve the path:**
    - Grants: `real = await fs.realpath(grantPath)` for the path bound at `mint`. There is no root, so no containment check.
    - Root URLs: decode path segments with `decodeURIComponent` (a `URIError` on malformed percent-encoding → `404`; reject `\0`), then `real = await fs.realpath(join(rootReal, path))`.
@@ -409,15 +418,15 @@ HTTP semantics, including URL lifetime, are in `wire §8`.
 ```ts
 export interface GrantOwner { readonly tenantId: string | null; readonly userId: string }
 export interface FileGrants {
-  mint(paths: readonly string[], owner: GrantOwner & { readonly viewId: string }): ResourceHandle[]; // random 128-bit opaque handles
-  resolve(handle: ResourceHandle, owner: GrantOwner): string | null; // null if unknown, released, expired, or foreign owner
-  releaseView(viewId: string): void;                                 // drops every grant minted for the view
+  /** Random 128-bit opaque handles. Throws RpcError('PAYLOAD_TOO_LARGE') and mints nothing when paths.length > max. */
+  mint(paths: readonly string[], owner: GrantOwner): ResourceHandle[];
+  resolve(handle: ResourceHandle, owner: GrantOwner): string | null; // null if unknown, expired, evicted, or foreign owner
 }
-export function createFileGrants(opts?: { ttlMs?: number; max?: number }): FileGrants; // no TTL by default; max default 1024 (oldest evicted)
+export function createFileGrants(opts?: { ttlMs?: number; max?: number }): FileGrants; // no TTL by default; max default 16_384 (oldest evicted)
 ```
-**Lifetime:** a grant lives as long as the view it was minted for, as a picked path does in an Electron or Tauri window, so a long editing session never loses its open file. When the view closes, `mountIpc` calls `releaseView`, and the grant's media URLs stop working with it (the `MediaRouter` reads the same registry). `ttlMs` is optional for hosts that want a shorter bound.
+**Lifetime:** a grant is bound to its **owner** `(tenantId, userId)` for the **process lifetime**, like Tauri's app-lifetime asset scope, so a long editing session never loses its open file and a handle passed from one window to another (a dialog that picks a file for its opener) keeps working. Nothing is released when a view closes. Memory stays bounded by `max` (default `16_384`): minting beyond it evicts the oldest grants, and a single `mint` batch larger than `max` is rejected whole, so a batch never evicts its own handles. `ttlMs` is optional for hosts that want a shorter bound. The grant's media URLs end with it (the `MediaRouter` reads the same registry).
 
-**Provenance:** handles for native pickers (`shell.dialogs.pickFiles`, `pickSavePath`), app-known paths (`shell.dialogs.mint`, e.g. Open Recent) and OS drops (`filesDropped`) are minted by **one** shell-owned `FileGrants`, which is also the `grants` of the shell's `MediaRouter`. The app's storage driver gets `shell.dialogs`, which exposes `resolve`, and resolves `files.readText({ handle })` and `getResourceUrl({ handle })` through it: after `resolve` confirms the caller owns the handle, `getResourceUrl` returns `shell.mediaOrigin.signUrl({ grant: handle }, …)`, which stays valid for the grant's (that is, the view's) lifetime.
+**Provenance:** handles for native pickers (`shell.dialogs.pickFiles`, `pickSavePath`), app-known paths (`shell.dialogs.mint`, e.g. Open Recent) and OS drops (`filesDropped`) are minted by **one** shell-owned `FileGrants`, which is also the `grants` of the shell's `MediaRouter`. The app's storage driver gets `shell.dialogs`, which exposes `resolve`, and resolves `files.readText({ handle })` and `getResourceUrl({ handle })` through it: after `resolve` confirms the caller owns the handle, `getResourceUrl` returns `shell.mediaOrigin.signUrl({ grant: handle }, …)`, which stays valid for the grant's lifetime.
 
 ### Router shell seam (M1; used by `mountIpc`, `DeepLinkQueue` and tests)
 ```ts
@@ -433,7 +442,9 @@ export function shellSeamOf(router: Router): RouterShellSeam; // throws for an o
 export interface RouterControlHooks {
   onReady?(view: { viewId: string; docId: string; connId: string; principal: PrincipalInit }): void;
 }
-/** What a shell knows: views that exist and have not closed. Ownership and liveness come from the router's own connections. */
+/** What a shell knows: views that exist and have not closed. Ownership and liveness come from the router's own connections.
+ *  The one view type for trackers and ShellHost connections. docId: host-assigned per document load (authoritative).
+ *  A *primary* view is one whose viewKind !== 'dialog'. */
 export interface TrackedView {
   readonly viewId: string; readonly windowId: string; readonly docId: string;
   readonly viewKind: 'window' | 'tab' | 'dialog'; readonly origin: string;
@@ -441,11 +452,22 @@ export interface TrackedView {
 export interface ShellViewTracker {
   view(viewId: string): TrackedView | null;                // null once the view has closed
   viewsInWindow(windowId: string): readonly TrackedView[]; // every not-yet-closed top-level view in the window
-  activePrimaryView(): TrackedView | null;                 // the focused primary view, if any
+  activePrimaryView(): TrackedView | null;                 // the focused primary (viewKind !== 'dialog') view, if any
 }
 ```
 
-### Dialogs, deep links & `hostService` (M3b)
+### Deep links (M1)
+```ts
+export interface DeepLinkQueue {
+  push(route: AppRoute): void;      // warm: send now to the focused (else most recently readied) primary view; otherwise hold until the next `ready`
+  onReady(viewId: string): void;    // primary views only: records the most recently readied view; sends held links to it in order
+  forgetView(viewId: string): void;
+}
+export function createDeepLinkQueue(router: Router, tracker: ShellViewTracker): DeepLinkQueue; // sends via shellSeamOf(router).sendDeepLink
+```
+`DeepLinkQueue` depends only on the M1 seam and tracker, so it ships and is tested in M1 with `FakeShellViewTracker`; `mountIpc` (M3b) wires it to the shell. It implements `wire §7`: `push` tries `sendDeepLink` on `tracker.activePrimaryView()`, then on the most recently readied primary view that is still open, and otherwise holds the link (max 64, oldest dropped and logged) for the next `onReady`. `onReady(viewId)` ignores views whose `tracker.view(viewId)?.viewKind === 'dialog'`: they neither become "most recently readied" nor receive held links. `forgetView` clears the view from the "most recently readied" record. A link that arrives while no view is open (macOS keeps the app running with zero windows) is held the same way: the shell adapter's `onDeepLink` opens the main window first, and the link is delivered after that window's `ready`.
+
+### Dialogs & `hostService` (M3b)
 ```ts
 export interface DialogResultStore {
   reserve(viewId: string, owner: { tenantId: string | null; userId: string; openerViewId: string }): void;
@@ -457,13 +479,6 @@ export interface DialogResultStore {
 }
 export function createDialogResultStore(): DialogResultStore;
 
-export interface DeepLinkQueue {
-  push(route: AppRoute): void;      // warm: send now to the focused (else most recently readied) view; cold: hold until the first `ready`
-  onReady(viewId: string): void;    // non-dialog views only: records the most recently readied view; sends held cold-start links to it in order
-  forgetView(viewId: string): void;
-}
-export function createDeepLinkQueue(router: Router, tracker: ShellViewTracker): DeepLinkQueue; // sends via shellSeamOf(router).sendDeepLink
-
 export interface HostServiceDeps {
   reserveViewId(): string;                           // allocated before the dialog slot, so an instant close is never lost
   launchView(viewId: string, req: { route: string; target: 'dialog' | 'window' | 'tab' }, opener: EndpointId): Promise<void>;
@@ -471,11 +486,11 @@ export interface HostServiceDeps {
   dialogs: DialogResultStore;
   filesDropped?: boolean;
   supportedClientCalls?: readonly ('saveRequested' | 'beforeClose' | 'backRequested')[];
+  logger?: IpcLogger;                                // default: console (e.g. a failing deps.closeView)
 }
 export function createHostService(deps: HostServiceDeps): RegisteredService;
 ```
 - **`DialogResultStore` slots exist only for `target: 'dialog'`.** `awaitViewClosed` on a window, tab or unknown view returns `NOT_FOUND`. A completed result is kept **until the opener view closes** (`mountIpc` calls `forgetOpener`), so the opener can read it idempotently across reconnects and retries. Any number of concurrent waiters receive the same result. There is deliberately no single-read deletion (a retry after a reply lost to a disconnect must still succeed); retention is bounded by the opener's lifetime, one result of at most one frame per dialog it opened.
-- **`DeepLinkQueue`** implements `wire §7`: `push` tries `sendDeepLink` on `tracker.activePrimaryView()`, then on the most recently readied non-dialog view that is still open, and otherwise holds the link (max 64, oldest dropped and logged) for the next `onReady`. `onReady(viewId)` ignores views whose `tracker.view(viewId)?.viewKind === 'dialog'`: they neither become "most recently readied" nor receive held links. `forgetView` clears the view from the "most recently readied" record.
 - **Principal:** `openView` and `awaitViewClosed` reject `UNAUTHENTICATED` when `ctx.auth.userId === null` (an anonymous view never opens or awaits dialogs). `tenantId` may still be `null`, which the `DialogResultStore` owner types keep as `string | null`.
 - **`openView`:**
   1. Validate `route` as a same-origin path: it starts with `/`, does not start with `//` or `/\`, and `new URL(route, 'http://x.invalid').origin === 'http://x.invalid'`. Anything else (absolute URLs, protocol-relative paths) → `INVALID_INPUT`.
@@ -483,7 +498,7 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
   3. For dialogs, `reserve` a slot.
   4. `await launchView(...)`. If it rejects, `release` the slot and rethrow.
   5. Return `{ viewId }`.
-- **`closeView({ result })`** (Electron `event.reply` + `win.close()`): record `complete(viewId, { closedBy: 'app', result })` if a slot exists, schedule `setTimeout(() => { Promise.resolve().then(() => deps.closeView(viewId)).catch(logError); })` (a synchronous throw or a rejection from `deps.closeView` is logged, never unhandled), and return. `deps.closeView` closes the view directly, without running the shell's `onCloseRequested` guard: the view itself asked to close. The reply is enqueued when the handler's promise resolves, before that macrotask runs. Even if teardown wins the race, nothing is lost: the opener reads the result from the store, and a dialog page that is already gone never observes its own `DISCONNECTED`. No transport delivery hook is needed.
+- **`closeView({ result })`** (Electron `event.reply` + `win.close()`): record `complete(viewId, { closedBy: 'app', result })` if a slot exists, schedule `setTimeout(() => { Promise.resolve().then(() => deps.closeView(viewId)).catch((err) => logger.error({ err, viewId }, 'closeView failed')); })` with `logger = deps.logger ?? console` (a synchronous throw or a rejection from `deps.closeView` is logged, never unhandled), and return. `deps.closeView` closes the view directly, without running the shell's `onCloseRequested` guard: the view itself asked to close. The reply is enqueued when the handler's promise resolves, before that macrotask runs. Even if teardown wins the race, nothing is lost: the opener reads the result from the store, and a dialog page that is already gone never observes its own `DISCONNECTED`. No transport delivery hook is needed.
 - **`awaitViewClosed`** → `dialogs.wait(viewId, requester, ctx.signal)`.
 - **Advertising:** `canAccess` advertises only members enabled by `deps`. `filesDropped` is advertised when `deps.filesDropped` is set, and client calls when listed in `supportedClientCalls`. `onSubscribe.filesDropped` allows any non-anonymous principal; delivery is always `Target.view`, so only the drop-target view receives it.
 
@@ -508,7 +523,7 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
   Bun allows **one** `websocket` handler per `Bun.serve`. Apps with other WebSocket endpoints tag their own upgrades with a different `data.kind` and delegate. The IPC handler ignores sockets whose `data.kind !== 'mrowr-ipc'`.
 - **Node (`/node`):** `mountNodeWsServer(router, { httpServer, path = '/_ipc', allowedOrigins, logger? }): { close(): Promise<void> }` uses `new WebSocketServer({ noServer: true, maxPayload: 1 MiB })` on `httpServer.on('upgrade')`. It handles only `path`, rejects with `403` before `handleUpgrade`, and runs the `ws` ping/pong heartbeat.
 - **Dev media (`/dev`):** `startDevMediaServer(rootDir, { hostname = '127.0.0.1', port = 3001, signingSecret?: string | Uint8Array }): DevMediaServer` (`MediaOrigin & { readonly listening: Promise<void>; close(): Promise<void> }`) **returns synchronously**:
-  1. Assert a loopback hostname (`127.0.0.1`, `::1`, `localhost`); anything else throws.
+  1. Assert a loopback hostname (`127.0.0.1`, `::1`, `localhost`) and a fixed `port` in `1..=65535`; anything else, including `port: 0`, throws, so `origin` is known synchronously on Bun and Node alike.
   2. `registerRoot('workspace', rootDir)` with `realpathSync`, so the root is pinned before any socket exists.
   3. Bind `MediaRouter.handle` behind a **`Host` check**: a request whose `Host` header is not a loopback name (`127.0.0.1`, `[::1]`, `localhost`) with the bound port gets `403`, so a DNS-rebinding page cannot reach the server under its own hostname. On Bun, `Bun.serve` binds synchronously (a bind failure throws here) and `listening` is already resolved. On Node, `node:http` `listen` binds asynchronously, so `listening` resolves once bound and rejects on a bind failure (for example `EADDRINUSE`).
 
@@ -521,13 +536,12 @@ export function createHostService(deps: HostServiceDeps): RegisteredService;
 Pure TypeScript. It has no `bun:ffi`, no C ABI and no native buffers. A shell runtime (Electron, or the Bun-hosted runtime chosen in M3a) implements `ShellHost` once, usually in ~100–200 lines on top of its own primitives. Under Electron the main process, and therefore the router and `@my-app/core`, runs on **Node**, which the router supports; apps keep Bun-only modules such as `bun:sqlite` behind their repository and driver factories (backend guide §5 Stage 3).
 
 ```ts
-export interface ShellView { readonly viewId: string; readonly windowId: string; readonly docId: string; readonly origin: string; readonly viewKind: 'window' | 'tab' | 'dialog' } // docId: host-assigned per document load (authoritative)
 export interface ShellHost {
   readonly appOrigin: string;
   readonly viewTracker: ShellViewTracker;
-  onConnection(cb: (c: { view: ShellView; transport: Transport }) => void): () => void; // one per connect() call
+  onConnection(cb: (c: { view: TrackedView; transport: Transport }) => void): () => void; // one per connect() call (TrackedView, §6)
   onViewClosed(cb: (viewId: string, reason: 'app' | 'dismissed' | 'crashed') => void): () => void;
-  onDeepLink(cb: (route: AppRoute) => void): () => void;
+  onDeepLink(cb: (route: AppRoute) => void): () => void; // with no view open (macOS), the adapter opens the main window first (§6, Deep links)
   onAppStateChange(cb: (state: 'active' | 'background' | 'suspended') => void): () => void;
   onFilesDropped?(cb: (viewId: string, paths: readonly string[]) => void): () => void;
   revealView(viewId: string, docId: string): void; // first ready per document: show window / hide splash / stop honoring bootFatal
@@ -537,12 +551,12 @@ export function mountIpc(router: Router, host: ShellHost, opts: { dialogs: Dialo
 
 /** The guide-facing shell object (`@some-shell/runtime` in backend-authoring-bun.md §5 is any wrapper exposing this). */
 export interface DesktopShell {
-  readonly appOrigin: string;
+  readonly appOrigin: string;                   // follows the selected UI: the app scheme's origin for { dir }, new URL(devUrl).origin for { devUrl }
   readonly mediaOrigin: MediaOrigin;            // served through the runtime's protocol handler → MediaRouter.handle (grants: the shell's FileGrants)
   readonly dialogs: ShellDialogs;               // native pickers + FileGrants.mint/resolve
   readonly paths: { appData(name: string): string };
   readonly logger: { warn(obj: object, msg: string): void; error(obj: object, msg: string): void; info(obj: object, msg: string): void };
-  createHostService(): RegisteredService;      // createHostService(deps) pre-wired to this shell
+  createHostService(): RegisteredService;      // createHostService(deps) pre-wired to this shell (logger: this shell's logger)
   mountIpc(router: Router): () => void;         // mountIpc(router, host, { dialogs, deepLinks, fileGrants })
   /** A callback that throws or rejects counts as { allow: false } (fail closed); the error is logged. */
   onCloseRequested(cb: (windowId: string) => Promise<{ allow: boolean; reasons: readonly string[] }>): void;
@@ -550,10 +564,10 @@ export interface DesktopShell {
   start(): void;
 }
 export interface ShellDialogs {
-  /** Native pickers are modal to windowId. The storage driver passes ctx.endpoint.{windowId, viewId} and ctx.auth. */
-  pickFiles(opts: { accept?: readonly string[]; multiple: boolean; windowId: string }, owner: GrantOwner & { viewId: string }): Promise<{ cancelled: boolean; handles: ResourceHandle[] }>;
-  pickSavePath(opts: { suggestedName?: string; windowId: string }, owner: GrantOwner & { viewId: string }): Promise<{ cancelled: boolean; handle?: ResourceHandle }>;
-  mint(paths: readonly string[], owner: GrantOwner & { viewId: string }): ResourceHandle[]; // app-known paths (Open Recent, CLI args)
+  /** Native pickers are modal to windowId. The storage driver passes ctx.endpoint.windowId and the owner from ctx.auth. */
+  pickFiles(opts: { accept?: readonly string[]; multiple: boolean; windowId: string }, owner: GrantOwner): Promise<{ cancelled: boolean; handles: ResourceHandle[] }>;
+  pickSavePath(opts: { suggestedName?: string; windowId: string }, owner: GrantOwner): Promise<{ cancelled: boolean; handle?: ResourceHandle }>;
+  mint(paths: readonly string[], owner: GrantOwner): ResourceHandle[]; // app-known paths (Open Recent, CLI args)
   resolve(handle: ResourceHandle, owner: GrantOwner): string | null;
 }
 ```
@@ -564,16 +578,26 @@ export interface ShellDialogs {
 - Host events:
   - `onDeepLink` → `deepLinks.push`.
   - `onAppStateChange` → `seam.sendAppState`.
-  - `onViewClosed` → `dialogs.complete(viewId, { closedBy: reason })` (first completion wins), `dialogs.forgetOpener(viewId)`, `deepLinks.forgetView(viewId)`, and `fileGrants.releaseView(viewId)` (which also ends the grants' media URLs).
-  - `onFilesDropped(viewId, paths)` → `const p = seam.principalOf(viewId)`. If `p?.userId` is null (the view is unknown, closed, not yet connected, or anonymous), the drop is ignored and logged. Otherwise `fileGrants.mint(paths, { tenantId: p.tenantId, userId: p.userId, viewId })`, then `router.emitTo(Target.view(p.userId, viewId, { tenantId: p.tenantId }), hostService, 'filesDropped', {}, { handles })`.
+  - `onViewClosed` → `dialogs.complete(viewId, { closedBy: reason })` (first completion wins), `dialogs.forgetOpener(viewId)` and `deepLinks.forgetView(viewId)`. File grants are owner-bound for the process lifetime (§6), so nothing is released.
+  - `onFilesDropped(viewId, paths)` → `const p = seam.principalOf(viewId)`. If `p?.userId` is null (the view is unknown, closed, not yet connected, or anonymous), the drop is ignored and logged. Otherwise `fileGrants.mint(paths, { tenantId: p.tenantId, userId: p.userId })`, then `router.emitTo(Target.view(p.userId, viewId, { tenantId: p.tenantId }), hostService, 'filesDropped', {}, { handles })`.
 
 **Preload (`/preload`):** `installPreload({ openChannel, reportBootFatal })` implements the shell-channel requirements of `wire §8`:
 - Only on the top-level frame of `appOrigin`, it registers `globalThis.__mrowrIpcConnect`. Each call opens a new, independent channel via `openChannel()`, which carries strings and `Uint8Array`s directly (a text-only runtime's `openChannel` wraps binary frames itself, `wire §8`).
-- It forwards `error` and `unhandledrejection` events (via `window.addEventListener`) to `reportBootFatal`. The host ignores these after `revealView`, so the preload never parses wire frames.
+- It captures `error` and `unhandledrejection` in the **page's main world** (wire §8): it installs the two listeners there before page scripts run, and they pass `{ message, stack }` as plain strings (never `Error` objects) to `reportBootFatal`. A listener added with the preload's own `window.addEventListener` would see only preload errors under context isolation. The host ignores reports after `revealView`, so the preload never parses wire frames.
 
-**Electron (`openChannel`):** for each `connect()`, the preload creates a `MessageChannel` in the isolated world and transfers one port to the main process with `ipcRenderer.postMessage`, where it arrives as a `MessagePortMain`. The other port stays in the isolated world: `contextBridge.exposeInMainWorld('__mrowrIpcConnect', …)` exposes `connect()`, which returns a plain object of bridged functions implementing `Transport`. Ports never cross the context bridge, and `Uint8Array`s are copied across it, which satisfies the ownership invariant. **Sender validation** (Electron security checklist, "validate the sender of all IPC messages"): on every port arrival, main checks `event.senderFrame` before attaching anything: it must be non-null (the frame has not already navigated away or been destroyed), be the top frame (`senderFrame.parent === null`), and `new URL(senderFrame.url).origin` must equal `appOrigin`. Otherwise main closes the port and logs it.
+**Electron (`openChannel`):** for each `connect()`, the preload creates a `MessageChannel` in the isolated world and transfers one port to the main process with `ipcRenderer.postMessage`, where it arrives as a `MessagePortMain`. The other port stays in the isolated world: `contextBridge.exposeInMainWorld('__mrowrIpcConnect', …)` exposes `connect()`, which returns a plain object of bridged functions implementing `Transport`. Ports never cross the context bridge, and `Uint8Array`s are copied across it, which satisfies the ownership invariant. **Boot-fatal:** the preload runs `contextBridge.executeInMainWorld` (`webFrame.executeJavaScript` on older Electron) to add the main-world `error` / `unhandledrejection` listeners before page scripts, and exposes a string-keyed `__mrowrReportBootFatal(message: string, stack: string)` through `contextBridge.exposeInMainWorld` for them to call. **Sender validation** (Electron security checklist, "validate the sender of all IPC messages"): on every port arrival, main checks `event.senderFrame` before attaching anything: it must be non-null (the frame has not already navigated away or been destroyed), be the top frame (`senderFrame.parent === null`), and `senderFrame.origin` (Chromium's computed origin, which is concrete for a privileged standard `app://` scheme, where Node's `new URL()` would report `'null'`) must equal `appOrigin`. Otherwise main closes the port and logs it.
 
-**Reference adapter:** `@mrowr/desktop-common-ipc-webview/<runtime>` for the runtime selected in M3a. It exports a `createDesktopShell({ appId, urlScheme })` satisfying `DesktopShell`, which is what `tests/shell-harness` and the guide-snippet stub of `@some-shell/runtime` use.
+**Reference adapter:** `@mrowr/desktop-common-ipc-webview/<runtime>` for the one runtime selected in M3a. It exports `createDesktopShell({ appId, urlScheme, ui })` satisfying `DesktopShell`, which is what `tests/shell-harness` and the guide-snippet stub of `@some-shell/runtime` use:
+```ts
+export function createDesktopShell(opts: {
+  appId: string;
+  urlScheme: string;                              // deep-link scheme, e.g. 'my-app'
+  /** { dir }: packaged UI served from the app scheme by the app-asset handler.
+   *  { devUrl }: a loopback http: dev server (Vite), loaded directly so HMR works inside the shell. */
+  ui: { dir: string } | { devUrl: string };
+}): DesktopShell;
+```
+`appOrigin` follows the selected UI, so `authCtx.origin === shell.appOrigin` and preload injection (top frame of `appOrigin` only) work unchanged against the Vite dev server. The **app-asset handler** (an M3b deliverable) serves `{ dir }` through the runtime's protocol handler: static files with their MIME types, an SPA fallback to `index.html` for extension-less paths (`BrowserRouter`), and a `Content-Security-Policy` header the app can override. It never serves user files; those go through `mediaOrigin`.
 
 ---
 
@@ -591,10 +615,13 @@ export interface ShellDialogs {
     mountServer(router: Router): void;
     readonly clientTransport: Transport; // single-shot: one connection; reauthenticate() rejects DISCONNECTED
     readonly connect: () => Transport;   // pre-bound factory: `createIpc({ transport: pair.connect })` for reconnect, reauthenticate and revokeSessions tests
-    close(reason?: string): void;        // closes every connection of the pair
+    disconnect(reason?: string): void;   // simulates a network drop: closes every live connection; factory clients reconnect
+    setOffline(offline: boolean): void;  // while true, connect() returns a transport that closes at once (a refused socket)
+    close(reason?: string): void;        // terminal: closes every connection, and later connect() calls return closed transports
     pauseServerTx(): void; resumeServerTx(): void;
   }
   ```
+  - `disconnect()` and `setOffline()` are the drop tools: "server down for 30 s, then up" is `setOffline(true)`, `disconnect()`, advance the test clock 30 s, `setOffline(false)`. `close()` ends the pair for good.
   - The default `origin` is `'http://memory.test'`. The default `endpoint` is `{ viewId: 'test-view-N', docId: 'test-doc-N', windowId: 'test-window-N', viewKind: 'window', origin }`, where `N` is unique per pair, so separate pairs are separate windows. It is shared by every connection of the pair (one view), and its `docId` is authoritative, as on shells.
   - It attaches with no handshake timeout and delivers frames asynchronously in FIFO order.
   - `send()` returns `false` only while the test has called `pauseServerTx()`; `resumeServerTx()` delivers the held frames and fires `onDrain`.

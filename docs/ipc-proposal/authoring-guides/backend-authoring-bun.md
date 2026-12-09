@@ -12,9 +12,10 @@ Each domain feature or plugin can own its own contract package — frontend and 
 
 ```text
 packages/
-  auth-contract/   # @my-app/auth-contract  — independent auth service contract (no I/O)
-  todos-contract/  # @my-app/todos-contract — independent todos service contract (no I/O)
-  files-contract/  # @my-app/files-contract — independent files service contract (no I/O)
+  auth-contract/      # @my-app/auth-contract      — independent auth service contract (no I/O)
+  todos-contract/     # @my-app/todos-contract     — independent todos service contract (no I/O)
+  files-contract/     # @my-app/files-contract     — independent files service contract (no I/O)
+  assistant-contract/ # @my-app/assistant-contract — independent assistant (LLM summary) contract (no I/O)
   core/            # @my-app/core — pure domain services & router composition (no WS, no shell)
 apps/
   web/             # Vite frontend (depends ONLY on @mrowr/desktop-common-ipc + feature contracts)
@@ -31,7 +32,21 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 
 ## 2. Defining Independent Service Contracts
 
-Each service contract is self-contained with its own namespace and integer major version (`defineService(name, { version, ... })`), using the portable Zod 4 subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.string(...)`, `t.trimmedString(...)`, `t.json()`). `defineService` makes request objects strict/closed, measures `t.string` / `t.trimmedString` lengths in Unicode scalars (matching Rust), and throws immediately on non-portable `.refine()`/`.transform()`/`z.date()` nodes:
+Each service contract is self-contained with its own namespace and integer major version (`defineService(name, { version, ... })`), using the portable Zod 4 subset (`t.bytes()`, `t.int53()`, `t.int64()`, `t.string(...)`, `t.trimmedString(...)`, `t.json()`). `defineService` makes request objects strict/closed, measures `t.string` / `t.trimmedString` lengths in Unicode scalars (matching Rust), and throws at startup on anything outside the subset. Use the `t.*` helper instead:
+
+| Rejected Zod | Use instead |
+| :--- | :--- |
+| `z.string().min(n)` / `.max(n)` / `.length(n)` | `t.string({ minChars, maxChars })` or `t.trimmedString({ minChars, maxChars })` |
+| `z.string().email()` / `.uuid()` / `.url()` / `.regex(...)` and other string formats | plain `z.string()`, validated in the handler |
+| `z.number().int()` / `.min()` / `.max()` / `.positive()` | `t.int53({ min, max })` (or `t.int64(...)` for 64-bit `bigint`) |
+| `z.bigint()`, `z.date()` | `t.int64()`; an ISO string or `t.int53()` epoch ms |
+| `z.array(T).min()` / `.max()` / `.nonempty()` | plain `z.array(T)`, length checked in the handler |
+| `z.union([...])` | `z.discriminatedUnion(tag, [...])` with a `z.literal('…')` tag |
+| standalone `z.literal(...)` (outside a discriminated-union tag) | `z.enum([...])` |
+| `.refine()` / `.superRefine()` / `.transform()` / `z.coerce.*` | checks in the handler; `t.trimmedString()` for trimming |
+| `.passthrough()` / `.catchall()` / `z.looseObject`, `z.any()` / `z.unknown()`, `z.map()` / `z.set()` | `z.object(...)`, `t.json()` for arbitrary JSON, `z.record(z.string(), T)` |
+
+Array lengths and float (`z.number()`) bounds have no portable helper: validate them in the handler and throw `RpcError('INVALID_INPUT', …)`.
 
 ```ts
 // packages/todos-contract/src/index.ts
@@ -316,7 +331,7 @@ export function makeAuthService(driver: AuthDriver) {
 ```
 
 ### Typed Feeds over a Stream (NDJSON)
-Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself: a slow reader pauses the generator at its `yield`, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Register it like any other service, with your model client:
+Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself: a slow reader pauses the generator at its `yield`, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Many tiny token yields are fine: while the reader has no credit, the library coalesces them into one chunk. `buildAppRouter` (§4) registers it with the model client from `AppDeps`:
 
 ```ts
 // packages/core/src/services/assistant.ts
@@ -384,7 +399,8 @@ Compose any combination of core services, host adapters, or dynamic plugins via 
 ```ts
 // packages/core/src/router.ts
 import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
-import type { AppDeps } from './deps'; // { authenticate, authDriver, todoRepo, storage, logger }
+import type { AppDeps } from './deps'; // { authenticate, authDriver, todoRepo, storage, logger, llm: TokenSource }
+import { makeAssistantService } from './services/assistant';
 import { makeAuthService } from './services/auth';
 import { makeFilesService } from './services/files';
 import { makeTodosService } from './services/todos';
@@ -408,7 +424,8 @@ export function buildAppRouter(deps: AppDeps) {
   })
     .register(makeAuthService(deps.authDriver))
     .register(makeTodosService(deps.todoRepo, deps.logger))
-    .register(makeFilesService(deps.storage));
+    .register(makeFilesService(deps.storage))
+    .register(makeAssistantService(deps.todoRepo, deps.llm));
 }
 ```
 
@@ -437,6 +454,7 @@ const router = buildAppRouter({
   todoRepo: createSqliteTodoRepo('./dev.db'),
   storage: createScopedLocalStorage('./dev-workspace', mediaServer),
   logger: console,
+  llm: createModelClient(),
 });
 
 const wsHandler = createBunWsHandler(router, { allowedOrigins: ['http://localhost:5173'] });
@@ -455,7 +473,7 @@ Bun.serve({
 Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie.
 
 **Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a connection keeps the principal it authenticated with until it closes. Two server-only principal fields cover the rest, and neither is ever sent to the client:
-- **`expiresAt`** (epoch ms): the router plainly closes the connection when the credential expires. The client reconnects, re-runs `authProvider()` and `authenticate()`, and keeps every subscription if it is still the same user; it lands signed out (`session.on.revoked`) if not.
+- **`expiresAt`** (epoch **milliseconds**): the router plainly closes the connection when the credential expires. The client reconnects, re-runs `authProvider()` and `authenticate()`, and keeps every subscription if it is still the same user; it lands signed out (`session.on.revoked`) if not. Use the **session's absolute expiry** (when the user must sign in again), not a short-lived access token's expiry, or every live connection is closed and re-authenticated every few minutes. A principal that is already expired when `authenticate()` returns it is welcomed as anonymous (with a logged warning, which also flags a value that looks like JWT seconds), so a stale credential never causes a reconnect loop.
 - **`sessionId`**: `router.revokeSessions({ userId, sessionId }, reason)` closes just that session's connections (Socket.IO's `session:<id>` room), so signing out one browser leaves the user's other devices signed in. Omit `sessionId` to drop every session of the user (password change, account lock). Call it wherever a credential dies early: the logout route below and admin/webhook revocations.
 
 ```ts
@@ -478,6 +496,7 @@ const router = buildAppRouter({
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
   storage: createS3Storage(process.env.S3_BUCKET!, 'https://media.example.com'), // isolated media origin
   logger: prodLogger,
+  llm: createModelClient(),
 });
 
 const wsHandler = createBunWsHandler(router, {
@@ -542,7 +561,13 @@ Bun.serve({
 import { createDesktopShell } from '@some-shell/runtime';
 import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
 
-const shell = createDesktopShell({ appId: 'com.example.myapp', urlScheme: 'my-app' });
+const shell = createDesktopShell({
+  appId: 'com.example.myapp',
+  urlScheme: 'my-app',
+  // Packaged: the built UI, served from the app's own scheme (SPA fallback + CSP). Dev: the Vite server on loopback,
+  // so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
+  ui: process.env.DEV_UI_URL ? { devUrl: process.env.DEV_UI_URL } : { dir: './ui' },
+});
 
 const router = buildAppRouter({
   // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
@@ -552,6 +577,7 @@ const router = buildAppRouter({
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
   storage: createLocalStorageWithNativePickers(shell.dialogs, shell.mediaOrigin), // shell serves mediaOrigin via native custom protocol (zero TCP)
   logger: shell.logger,
+  llm: createModelClient(),
 }).register(shell.createHostService());
 
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
@@ -579,7 +605,7 @@ import { createMemoryPair } from '@mrowr/desktop-common-ipc/testing';
 import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
 // Your in-memory fakes; the repo enforces the same (tenantId, userId) ACLs as production
-import { createInMemoryTodoRepo, fakeAuthDriver, fakeStorage, silentLogger } from './test-fixtures';
+import { createInMemoryTodoRepo, fakeAuthDriver, fakeLlm, fakeStorage, silentLogger } from './test-fixtures';
 
 test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-tenant Bob do not', async () => {
   const router = buildAppRouter({
@@ -588,6 +614,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
     todoRepo: createInMemoryTodoRepo(),
     storage: fakeStorage,
     logger: silentLogger,
+    llm: fakeLlm,
   });
 
   const alice1  = createMemoryPair({ auth: { userId: 'alice',   tenantId: 't1', roles: ['owner'] } });
@@ -637,7 +664,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe` (which must settle within 10 s), keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER`, from a view with no close guard or no live connection, means unguarded).
-- **DO** return `expiresAt` from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
+- **DO** return `expiresAt` (epoch ms, the session's absolute expiry) from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
