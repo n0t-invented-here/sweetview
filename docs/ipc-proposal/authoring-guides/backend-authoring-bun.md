@@ -187,7 +187,8 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
         const { tenantId, userId } = ctx.auth.require();
         const res = await repo.addItemAtomic(tenantId, userId, listId, text);
         if (res.kind === 'forbidden') throw new RpcError('FORBIDDEN', 'No access to this list.');
-        // Scoped to ctx.auth.tenantId and delivered ONLY to subscribers authorized by `onSubscribe.listChanged`
+        // Scoped to ctx.auth.tenantId and delivered ONLY to subscribers authorized by `onSubscribe.listChanged`.
+        // Use `emit` (never `emitTo`) for topics read by `useSyncedResource`: every subscriber must see every `rev`.
         await ctx
           .emit('listChanged', { listId }, { kind: 'added', rev: res.rev, item: res.item })
           .catch((err) => logger.warn({ err }, 'Signal publish failed'));
@@ -208,7 +209,7 @@ Omitted optional handlers (`pickFile: undefined`) automatically report unavailab
 
 ```ts
 // packages/core/src/services/files.ts
-import { createService, abortable, RpcError } from '@mrowr/desktop-common-ipc';
+import { createService, abortable } from '@mrowr/desktop-common-ipc';
 import { filesService } from '@my-app/files-contract';
 import type { StorageDriver } from '../storage';
 
@@ -224,7 +225,12 @@ export function makeFilesService(storage: StorageDriver) {
       createUploadHandle: async ({ filename, contentType }, ctx) => ({
         handle: await storage.createUploadHandle(ctx.auth, filename, contentType),
       }),
-      readText: async ({ handle }, ctx) => ({ text: await storage.readText(ctx.auth, handle, { signal: ctx.signal }) }),
+      // A reply must fit one 1 MiB frame, and JSON escaping can grow text up to 6×. The driver checks the file size
+      // BEFORE reading and throws PAYLOAD_TOO_LARGE above `maxBytes`, so large files fail clearly (use `readStream`)
+      // instead of as an opaque INTERNAL "reply too large".
+      readText: async ({ handle }, ctx) => ({
+        text: await storage.readText(ctx.auth, handle, { maxBytes: 128 * 1024, signal: ctx.signal }),
+      }),
       getResourceUrl: ({ handle }, ctx) => storage.issueIsolatedResourceUrl(ctx.auth, handle),
     },
 
@@ -240,13 +246,11 @@ export function makeFilesService(storage: StorageDriver) {
 
       async writeStream({ handle }, chunks, ctx) {
         // Library guarantees: `chunks` ends cleanly ONLY on explicit EOF; disconnect/cancel throws!
+        // The contract's `maxBytes` (100 MiB) already ends oversize uploads with PAYLOAD_TOO_LARGE.
         const writer = await storage.openStagedWrite(ctx.auth, handle);
         let bytesWritten = 0;
         try {
           for await (const chunk of chunks) {
-            if (!Number.isSafeInteger(bytesWritten + chunk.byteLength)) {
-              throw new RpcError('PAYLOAD_TOO_LARGE', 'Upload exceeds int53 limit.');
-            }
             await writer.write(chunk, { signal: ctx.signal });
             bytesWritten += chunk.byteLength;
           }
@@ -267,7 +271,7 @@ export function makeFilesService(storage: StorageDriver) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls are started by the router (from shell events, menus, jobs), not from inside a handler; to ask the view that is calling you, target `Target.view(userId, ctx.endpoint.viewId, { tenantId })`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the same router call with its own `ctx.auth`: `router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `Target.window` resolves an outcome for **every** top-level view the shell expects to close (including loading, disconnected, and crashed views as fail-closed errors; excluding iframes), and `NO_HANDLER` applies only to a reachable view with no close guard:
 
 ```ts
 // packages/core/src/reverse-calls.ts
@@ -310,6 +314,7 @@ import { makeTodosService } from './services/todos';
 export function buildAppRouter(deps: AppDeps) {
   return createRouter({
     authenticate: deps.authenticate, // returns a principal object, Principal.anonymous(), or null (reject)
+    logger: deps.logger, // router warnings/errors (failed authenticate, 'local'-tenant warning); default: console
     onInternalError(err, meta, ctx) {
       const ref = crypto.randomUUID();
       deps.logger.error({ err, meta, ref, endpoint: ctx.endpoint }, 'Unhandled IPC error');
@@ -368,7 +373,9 @@ Bun.serve({
 *(Node.js: swap `createBunWsHandler` for `mountNodeWsServer(router, { httpServer, path: '/_ipc', allowedOrigins })` from `@mrowr/desktop-common-ipc-ws/node` so origin rejection returns HTTP `403` pre-upgrade.)*
 
 ### Stage 2: Hosted SaaS (`apps/server/src/prod.ts`)
-Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie:
+Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6) or with an `HttpOnly` session cookie set by a plain HTTP route, after which the frontend calls `session.reauthenticate()` so the new WebSocket carries the cookie.
+
+**Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a session or JWT that **expires or is revoked mid-connection stays accepted on that connection** until you close it. Call `router.revokeSessions({ userId }, reason)` wherever a credential dies: the logout route below, your session-expiry job, and admin/webhook revocations. The affected clients reconnect, which re-runs `authProvider()` and `authenticate()`:
 
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
@@ -393,6 +400,7 @@ const router = buildAppRouter({
 const wsHandler = createBunWsHandler(router, {
   // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth
   allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
+  logger: prodLogger, // rejected-Origin warnings; default: console
 });
 
 // POST /login → HttpOnly session cookie (then the frontend calls `session.reauthenticate()`)
@@ -403,6 +411,16 @@ async function login(req: Request): Promise<Response> {
   if (!s) return new Response(null, { status: 401 });
   const cookie = `sid=${s.sessionId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${s.maxAgeSeconds}`;
   return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie } });
+}
+
+// POST /logout → invalidate the session FIRST, then drop the user's live connections in every tab
+// (they reconnect without the cookie and land anonymous); the frontend's `signOut()` then reauthenticates
+async function logout(req: Request): Promise<Response> {
+  if (req.headers.get('Origin') !== APP_ORIGIN) return new Response(null, { status: 403 }); // logout CSRF guard
+  const ended = await authDriver.endSession(req.headers.get('Cookie') ?? '');
+  if (ended) await router.revokeSessions({ userId: ended.userId }, 'Signed out');
+  const cleared = 'sid=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0';
+  return new Response(null, { status: 204, headers: { 'Set-Cookie': cleared } });
 }
 
 // Out-of-band revocations from webhooks/admin tools (v0.1 is single-replica; in-request ACL mutations also call `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` inline)
@@ -421,6 +439,7 @@ Bun.serve({
     const { pathname } = new URL(req.url);
     if (pathname === '/_ipc') return wsHandler.upgrade(req, server);
     if (pathname === '/login' && req.method === 'POST') return login(req);
+    if (pathname === '/logout' && req.method === 'POST') return logout(req);
     return serveStaticFrontend(req);
   },
   websocket: wsHandler.websocket,
@@ -531,7 +550,9 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe`, keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER` from a reachable view means unguarded).
-- **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit, and avoid tight unbounded `emit` loops exceeding the `4 MiB` slow-consumer disconnect budget.
+- **DO** call `router.revokeSessions(...)` wherever a credential dies (logout, expiry, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
+- **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), and avoid tight unbounded `emit` loops exceeding the `4 MiB` slow-consumer disconnect budget.
+- **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
 - **DO NOT** leak raw internal errors across the wire — sanitize in `onInternalError`.

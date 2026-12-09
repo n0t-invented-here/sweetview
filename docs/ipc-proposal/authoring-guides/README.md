@@ -66,7 +66,7 @@ Every connected view receives an `EndpointId` (`viewId`, `docId`, `windowId`, `f
 
 - **User & tenant-scoped targeting:** All view-level `Target` helpers scope to a `userId` (`'local'` on desktop): `Target.caller()`, `Target.activePrimary(userId)`, `Target.view(userId, viewId)`, `Target.window(userId, windowId)` *(every top-level view in the window, including loading/disconnected/crashed views, excluding iframes)*, and `Target.user(userId)`. Inside handlers, `ctx.emit` and `ctx.emitTo` always intersect with `ctx.auth.tenantId` (multi-org users never receive cross-tenant events), topic signals deliver only to subscribers authorized by `onSubscribe`, and `ctx.revokeSubscriptions('listChanged', { listId }, { userId })` / `router.revokeSubscriptions(...)` drops matching live subscriptions and cancels in-flight subscribe grants before resolving (invoke immediately after committing an ACL revocation so zero newly enqueued private events are emitted to the revoked subscriber).
 - **Dialogs:** `host.awaitViewClosed({ viewId })` returns the dialog's terminal result retained by the host for its authorized opener, preventing lost-wakeup races if the dialog closes immediately after `openView`.
-- **Iframes:** Parent validates distinct origin during render, waits for `session.ready`, mounts `<iframe key={frameKey} sandbox="allow-scripts" />` (keyed by URL, current principal and a remount counter bumped by `onDetached` when the plugin reloads itself), and calls `ipc.attachIframe(el, { allow: [allowService(todosService, ...)], onDetached })` (`allow-scripts` is required; `allow-same-origin` and `allow-top-navigation*` are rejected; other sandbox tokens are the app's choice; `hostService` is never grantable). The child declares `createIpc({ mode: 'iframe', parentOrigins })` and binds only the services it uses via `pluginIpc.use(todosService)`. The library accepts a one-time `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated child's new nonce detaches the grant (pair with parent CSP `frame-src` wherever pre-handshake redirect/provenance matters), tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed calls, streams, and signals are re-issued through the parent's own connection, so the plugin never holds its own server session.
+- **Iframes:** Parent validates distinct origin during render, waits for `session.ready`, mounts `<iframe key={frameKey} sandbox="allow-scripts" />` (keyed by URL, current principal and a remount counter bumped by `onDetached` when the plugin reloads or navigates itself, but not when it deliberately closes), and calls `ipc.attachIframe(el, { allow: [allowService(todosService, ...)], onDetached })` (`allow-scripts` is required; `allow-same-origin` and `allow-top-navigation*` are rejected; other sandbox tokens are the app's choice; `hostService` is never grantable). The child declares `createIpc({ mode: 'iframe', parentOrigins })` and binds only the services it uses via `pluginIpc.use(todosService)`. The library accepts a one-time `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated child's new nonce detaches the grant (pair with parent CSP `frame-src` wherever pre-handshake redirect/provenance matters), tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed calls, streams, and signals are re-issued through the parent's own connection, so the plugin never holds its own server session.
 
 ---
 
@@ -79,7 +79,7 @@ interface AppRoute { path: string; query: string; hash: string } // `query` star
 
 interface LifecycleBridge {
   readonly state: 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'version_mismatch';
-  ready(): Promise<void>; // mount handshake (idempotent per docId)
+  ready(): Promise<void>; // mount handshake (idempotent per client; waits across reconnects; rejects, pre-handled, only on closed/version_mismatch)
   readonly on: {
     deepLink(cb: (route: AppRoute) => void | Promise<void>): () => void; // holds cold-start links until the first listener; listeners run one at a time
     appStateChange(cb: (s: 'active' | 'background' | 'suspended') => void): () => void;
@@ -88,9 +88,9 @@ interface LifecycleBridge {
   };
 }
 interface CapabilitiesBridge {
-  readonly ready: boolean;
+  readonly ready: boolean; // false until the first welcome; keeps the last-known services across transient reconnects
   has<S extends AnyServiceContract>(service: S, member?: ServiceMemberName<S>): boolean;
-  readonly on: { change(cb: () => void): () => void };
+  readonly on: { change(cb: () => void): () => void }; // fires when `ready` or the advertised services change
 }
 interface SessionBridge {
   readonly ready: boolean;

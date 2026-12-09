@@ -41,7 +41,7 @@ export const { lifecycle, capabilities, session, endpoint } = ipc;
 Any app feature, standalone npm UI package, or lazy-loaded plugin binds only the service contract(s) it owns. `ipc.use(service)` is synchronous, cached, and idempotent — no central `appContract` bag, no React Context providers, no `if (!todos) return` null guards:
 
 ```ts
-// Inside an app feature (src/features/todos/ipc.ts):
+// src/features/todos/ipc.ts
 import { todosService } from '@my-app/todos-contract';
 import { ipc } from '@/ipc';
 
@@ -57,12 +57,18 @@ export const bindTodos = (client: IpcClient) => client.use(todosService);
 ```
 
 ```ts
-// src/features/files/ipc.ts & src/features/auth/ipc.ts
+// src/features/files/ipc.ts
 import { filesService } from '@my-app/files-contract';
-import { authService } from '@my-app/auth-contract';
 import { ipc } from '@/ipc';
 
 export const files = ipc.use(filesService);
+```
+
+```ts
+// src/features/auth/ipc.ts
+import { authService } from '@my-app/auth-contract';
+import { ipc } from '@/ipc';
+
 export const auth = ipc.use(authService);
 ```
 
@@ -126,21 +132,29 @@ Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized,
 
 ```tsx
 import { useEffect, useRef, useState } from 'react';
-import type { ResourceHandle } from '@mrowr/desktop-common-ipc';
+import { isRpcError, type ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { files } from '@/features/files/ipc';
 
 export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
   const [resolved, setResolved] = useState<{ handle: ResourceHandle; url: string } | null>(null);
+  const [failed, setFailed] = useState<{ handle: ResourceHandle; message: string } | null>(null);
   const [refreshes, setRefreshes] = useState(0);
   const resume = useRef({ at: 0, failures: 0 });
+  useEffect(() => {
+    resume.current = { at: 0, failures: 0 }; // a new file starts with a fresh retry budget
+  }, [handle]);
   useEffect(() => {
     const ac = new AbortController();
     files
       .getResourceUrl({ handle }, { signal: ac.signal })
       .then((r) => { if (!ac.signal.aborted) setResolved({ handle, url: r.url }); })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        // Surface the failure (FORBIDDEN, NOT_FOUND, offline...) instead of rendering nothing forever
+        if (!ac.signal.aborted) setFailed({ handle, message: isRpcError(err) ? err.message : 'Could not load the video.' });
+      });
     return () => ac.abort();
   }, [handle, refreshes]);
+  if (failed?.handle === handle) return <p role="alert">{failed.message}</p>;
   const url = resolved?.handle === handle ? resolved.url : null;
   if (!url) return null;
   return (
@@ -152,7 +166,10 @@ export function VideoPlayer({ handle }: { handle: ResourceHandle }) {
         resume.current = { at: 0, failures: 0 };
       }}
       onError={(e) => {
-        if (resume.current.failures++ >= 2) return; // a file that is really gone stops retrying
+        if (resume.current.failures++ >= 2) {
+          setFailed({ handle, message: 'This video is no longer available.' }); // a file that is really gone stops retrying
+          return;
+        }
         resume.current.at = e.currentTarget.currentTime;
         setRefreshes((n) => n + 1); // fresh signed URL
       }}
@@ -178,17 +195,39 @@ const sub = todos.on.listAdded({}, ({ list }) => toast(`Created ${list.name}`));
 sub.unsubscribe();
 ```
 
+Subscriptions survive transient reconnects (they are replayed automatically), but never an **account switch**: when the connection comes back as a different `(tenantId, userId)` (Alice → Bob, signed-in ↔ anonymous, `reauthenticate()` into another account), every plain subscription closes with `UNAUTHENTICATED` and is not replayed. Re-subscribe under the new principal, in React by keying the effect on the account (outside React, from a `session.on.change` listener that compares `(tenantId, userId)`), or use `useSyncedResource` below, which does it for you:
+
+```tsx
+import { useEffect } from 'react';
+import { useSession } from '@mrowr/desktop-common-ipc/react';
+import { ipc } from '@/ipc';
+import { todos } from '@/features/todos/ipc';
+
+export function ListAddedToasts() {
+  const { ready, current } = useSession(ipc);
+  useEffect(() => {
+    if (!ready) return;
+    const sub = todos.on.listAdded({}, ({ list }) => toast(`Created ${list.name}`));
+    return () => sub.unsubscribe();
+  }, [ready, current?.tenantId, current?.userId]); // a roles-only change keeps the subscription
+  return null;
+}
+```
+
 ### Snapshot + Live Feed (Zero Boilerplate with `useSyncedResource`)
-For live-synced lists/documents whose events carry a `rev: number` that is **contiguous per topic** (`Event extends { rev: number }`; each emitted event is `+1`, and the snapshot's `rev` is the last event it includes), use `useSyncedResource`. It handles:
+For live-synced lists/documents whose events carry a `rev: number` that is **contiguous per topic** (`Event extends { rev: number }`; each emitted event is `+1`, and the snapshot's `rev` is the last event it includes), use `useSyncedResource(ipc, { ... })`, passing the client explicitly like `useSession(ipc)`. It handles:
 - subscribing first (`await sub.ready`) and buffering events during the fetch;
 - resyncing after a revision gap, a reconnect, or an account switch;
-- post-`ready` revocation (`sub.closed`).
+- post-`ready` revocation and other closures (`sub.closed`).
 
-It returns `{ data, error, loading, refresh }`, where `loading` is `true` only until the first snapshot arrives (later resyncs keep the current `data` on screen), `error` is an `RpcError | null`, and `refresh()` also reopens a closed subscription:
+It returns `{ data, error, loading, refresh }`, where `loading` is `true` only until the first snapshot arrives (later resyncs keep the current `data` on screen), `error` is an `RpcError | null`, and `refresh()` also reopens a closed subscription. Lost access (`FORBIDDEN`, `UNAUTHENTICATED`) clears `data`; any other failure keeps the last `data` on screen, sets `error`, and retries on the next reconnect or `refresh()`.
+
+> The backend must publish these topics with `ctx.emit` / `router.emit`, which reach every authorized subscriber, **never `emitTo`**: a targeted subset would leave `rev` gaps for every other subscriber, forcing a reload on each event.
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
 import type { ListChangeEvent, TodoItem } from '@my-app/todos-contract';
+import { ipc } from '@/ipc';
 import { todos } from '@/features/todos/ipc';
 
 function applyListChange(items: TodoItem[], ev: ListChangeEvent): TodoItem[] {
@@ -200,7 +239,7 @@ function applyListChange(items: TodoItem[], ev: ListChangeEvent): TodoItem[] {
 }
 
 export function TodoListView({ listId }: { listId: string }) {
-  const { data: items = [], error, refresh } = useSyncedResource({
+  const { data: items, error, loading, refresh } = useSyncedResource(ipc, {
     key: listId,
     load: async (signal) => {
       const { rev, items } = await todos.listItems({ listId }, { signal });
@@ -211,7 +250,22 @@ export function TodoListView({ listId }: { listId: string }) {
   });
 
   if (error?.code === 'FORBIDDEN') return <AccessDenied />;
-  // render items (or wire a button to `refresh()` to force reload)...
+  if (loading) return <Spinner />;
+  return (
+    <>
+      {error && (
+        <p role="alert">
+          Could not sync this list: {error.message} <button onClick={refresh}>Retry</button>
+        </p>
+      )}
+      {/* `items` is undefined when nothing has loaded yet: never render a failed load as an empty list */}
+      {items && (
+        <ul>
+          {items.map((item) => <li key={item.id}>{item.done ? '✓ ' : ''}{item.text}</li>)}
+        </ul>
+      )}
+    </>
+  );
 }
 ```
 
@@ -266,10 +320,10 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 // src/App.tsx — idempotent per document load; reveals hidden desktop window / dismisses splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code).
+Uncaught crashes occurring before `lifecycle.ready()` completes are surfaced to the shell's boot-fatal screen automatically (zero manual error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Links that launch the app (cold start) are held until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused window (or the most recently active one). The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`:
+Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when no view is focused, the most recently readied one). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`:
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
@@ -351,6 +405,21 @@ export function AuthGate({ children }: { children: ReactNode }) {
 }
 ```
 
+Sign out by invalidating the credential on the server first, then dropping it locally and reconnecting. The next `welcome` is anonymous, so `AuthGate` shows `<LoginScreen />`, queued work fails `UNAUTHENTICATED`, and subscriptions close (`useSyncedResource` restarts itself):
+
+```ts
+import { session } from '@/ipc';
+import { auth } from '@/features/auth/ipc';
+
+export async function signOut() {
+  // Token flow: the server invalidates the token. Cookie flow: `await fetch('/logout', { method: 'POST' })`
+  // instead, which clears the HttpOnly cookie and calls `router.revokeSessions` for all of the user's tabs.
+  await auth.signOut();
+  setInMemoryAccessToken(null);
+  await session.reauthenticate(); // reconnects with the cleared `authProvider` result / cookies
+}
+```
+
 ---
 
 ## 7. Reactive Capabilities & Browser User Activation
@@ -411,7 +480,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change and reports why through `onDetached`, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable). Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
+Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the `<iframe>` by `resolved.href`, the current principal and a remount counter so URL changes, account switches and plugin self-navigation each perform an explicit remount. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant (enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters). It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached` (`'pagehide'` and `'navigated'` mean the plugin reloaded or navigated itself; `'childClosed'` means it closed on purpose), and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable). Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
 
 ```tsx
 import { useEffect, useRef, useState } from 'react';
@@ -435,9 +504,10 @@ export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: 
     if (!ready || !iframeRef.current) return;
     return ipc.attachIframe(iframeRef.current, {
       allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
-      // The plugin reloaded or navigated itself: remount so it gets a fresh grant instead of dying silently
+      // The plugin reloaded or navigated itself: remount so it gets a fresh grant instead of dying silently.
+      // A deliberate `pluginIpc.close()` reports 'childClosed' and stays closed (no remount loop).
       onDetached: (reason) => {
-        if (reason === 'navigated' || reason === 'closing') setRemounts((n) => n + 1);
+        if (reason === 'navigated' || reason === 'pagehide') setRemounts((n) => n + 1);
       },
     });
   }, [ready, frameKey]);
@@ -547,7 +617,8 @@ test('creates a list and receives signal', async () => {
 ## 10. Rules & Anti-Patterns
 
 - **DO** keep `createIpc(...)` in `src/ipc.ts` and bind services per feature/package via `ipc.use(serviceContract)`.
-- **DO** use `useSyncedResource` for live snapshot+signal views, `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
+- **DO** use `useSyncedResource(ipc, …)` for live snapshot+signal views (render its `loading` and `error`, never a failed load as empty data), `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
+- **DO** re-subscribe plain `.on.*` subscriptions on an account switch (they close with `UNAUTHENTICATED`); `useSyncedResource` does this itself.
 - **DO** call `lifecycle.ready()` on root mount, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO NOT** pass `allow-same-origin` or `allow-top-navigation*` on plugin `<iframe>` sandboxes (`ipc.attachIframe` requires `allow-scripts` and rejects both), and never grant `hostService` to a plugin.
