@@ -148,6 +148,13 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
   // Handler side (runtime §5, Ctx<S>): the one typed constructor for this service's domain errors, to `throw`.
   // DomainErrorDetailsArgs<S, C> is [] for a unit error and [details: z.input<S['errors'][C]>] otherwise, so a wrong
   // code, missing details or extra details fail to compile. It returns `new RpcError(code, message, { details })`.
+  // "Unit" is read from the schema's shape, never from its output type: Zod 4 types z.output<z.object({})> as
+  // Record<string, never>, whose keyof is `string`, so a `[keyof z.output<E>] extends [never]` test would miss it.
+  // ServiceDomainRpcError<S> (above) uses the same test.
+  //   type DomainErrorDetailsArgs<S extends AnyServiceContract, C extends keyof NonNullable<S['errors']> & string> =
+  //     NonNullable<S['errors']>[C] extends z.ZodObject<infer Shape, infer _Config>
+  //       ? [keyof Shape] extends [never] ? [] : [details: z.input<NonNullable<S['errors']>[C]>]
+  //       : never;
   //   ctx.error<C extends keyof S['errors'] & string>(code: C, message: string, ...details: DomainErrorDetailsArgs<S, C>): RpcError;
   //   throw ctx.error('LIST_LIMIT_REACHED', 'Maximum of 100 lists.', { max: 100 });
   //   throw ctx.error('INVALID_CREDENTIALS', 'Wrong email or password.');

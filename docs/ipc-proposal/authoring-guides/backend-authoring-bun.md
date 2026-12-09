@@ -30,7 +30,7 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 bun add @mrowr/desktop-common-ipc-webview              # apps/desktop ONLY
 ```
 
-**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`), `zod` **`^4.1`** (the peer range; the first release with `z.codec` and top-level `z.decode`/`z.encode`), Bun **≥ 1.1** (the `-ws/bun` adapter supports `bun-types` `>=1.1.0 <2`) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 32**.
+**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`), `zod` **`^4.1`** (the peer range; the first release with `z.codec` and top-level `z.decode`/`z.encode`), Bun **≥ 1.1.39** (the first release whose `ServerWebSocket` declares `getBufferedAmount()`, which the `-ws/bun` adapter's drain uses; `-ws` supports `bun-types` `>=1.1.39 <2`, which also covers the `Bun.serve({ idleTimeout })` option the LAN server below passes) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 32**.
 
 ---
 
@@ -661,6 +661,9 @@ export function createLocalStorage(opts: {
     openStagedWrite: async (auth, handle) => openStagedFile(pathOf(auth, handle)),
     async issueIsolatedResourceUrl(auth, handle) {
       const path = pathOf(auth, handle);
+      // Signing never touches the file, so check it is there: a deleted file fails here, not later as a media 404
+      const info = await stat(path).catch(() => null);
+      if (!info?.isFile()) throw new RpcError('NOT_FOUND', 'File not found.');
       const contentType = mediaContentTypeForPath(path); // an allowlisted inline type, or null: serve it as a download
       return { url: signUrl(handle, path, contentType ? { contentType } : { download: { filename: basename(path) } }) };
     },
@@ -736,22 +739,24 @@ A third server-only field, **`claims`** (any JSON values), carries app-defined f
 
 > **Run one replica (v0.1).** The router keeps connections, subscriptions and revocations in memory, so `emit`, `emitTo`, `revokeSessions`, `revokeSubscriptions` and `callClient` reach only the connections on the replica that runs them. Deploy a single server replica, or sticky routing plus your own cross-replica fan-out of those calls; a multi-replica broker is deferred past v0.1.
 
-> **Cap connections per client.** Each connection's memory is bounded by its concurrency caps, but the worst case is large (up to about 150 MiB of answers a client asked for but has not read yet, 16 MiB of events, its inputs and 16 MiB of upload windows), so a public server limits concurrent WebSocket connections per IP and per signed-in user at its reverse proxy or load balancer, as for any WebSocket server. Keep inputs small with `t.string({ maxChars })` and paged calls.
+> **Cap connections per client.** Each connection's memory is bounded by its concurrency caps, but the worst case is large: a client that sends crafted 1 MiB frames and then stops reading can pin **about 340 MiB** on one connection (requests waiting to run, answers it asked for but has not read, 16 MiB of events and 16 MiB of upload windows; wire §5), plus whatever your contracts let its decoded inputs and subscription topics grow to. Every connection that `authenticate()` admits gets the same caps, anonymous ones included, so a public server limits concurrent WebSocket connections per IP and per signed-in user at its reverse proxy or load balancer, sized against that bound, as for any WebSocket server. Keep inputs and topic strings small with `t.string({ maxChars })` and paged calls.
 
 The page's **Content-Security-Policy** belongs to the server that serves it (the desktop shell sets its own, Stage 3). `frame-src` must list exactly your approved plugin origins (frontend guide §8: it is what keeps any other origin out of a plugin `<iframe>`), and media comes only from the isolated media origin. One helper serves Stage 2 and the LAN server below:
 
 ```ts
 // apps/server/src/csp.ts
 /** The page's CSP: scripts only from the page's own origin, media from the isolated media origin, and frames only
- *  from the media origin (inline PDFs) and exactly the approved plugin origins. */
+ *  from the media origin (inline PDFs) and exactly the approved plugin origins. Like the desktop shell's default CSP,
+ *  it fits a stock Vite build: inline styles, data: images and fonts (small assets Vite inlines), blob: previews
+ *  and module workers. */
 export function pageCsp(opts: { mediaOrigin: string; pluginOrigins: readonly string[] }): string {
   const { mediaOrigin, pluginOrigins } = opts;
   return [
     "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob: ${mediaOrigin}`, `media-src 'self' blob: ${mediaOrigin}`,
+    `img-src 'self' data: blob: ${mediaOrigin}`, "font-src 'self' data:", `media-src 'self' blob: ${mediaOrigin}`,
     `connect-src 'self' ${mediaOrigin}`, // 'self' also covers this origin's wss://…/_ipc
     `frame-src ${[mediaOrigin, ...pluginOrigins].join(' ')}`,
-    "object-src 'none'", "base-uri 'self'", "form-action 'self'",
+    "object-src 'none'", "worker-src 'self' blob:", "base-uri 'self'", "form-action 'self'",
   ].join('; ');
 }
 
@@ -766,6 +771,7 @@ export async function withCsp(res: Response | Promise<Response>, csp: string): P
 
 ```ts
 // apps/server/src/prod.ts
+import { z } from 'zod';
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { todosService } from '@my-app/todos-contract';
@@ -794,14 +800,18 @@ const router = buildAppRouter({
 const wsHandler = createBunWsHandler(router, {
   // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth. A packaged desktop
   // build's origin is always `app://<appId>`, e.g. DESKTOP_ORIGINS=app://com.example.myapp
-  allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
+  allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean)],
   logger: prodLogger, // rejected-Origin warnings; default: console
 });
 
 // POST /login → HttpOnly session cookie (then the frontend calls `session.reauthenticate()`)
+const LoginBody = z.object({ email: z.string().max(320), password: z.string().max(1024) });
 async function login(req: Request): Promise<Response> {
   if (req.headers.get('Origin') !== APP_ORIGIN) return new Response(null, { status: 403 }); // login CSRF guard
-  const { email, password } = (await req.json()) as { email: string; password: string };
+  // A malformed or non-JSON body is the client's mistake: 400, never an unhandled 500
+  const body = LoginBody.safeParse(await req.json().catch(() => null));
+  if (!body.success) return new Response(null, { status: 400 });
+  const { email, password } = body.data;
   const s = await authDriver.createSession(email, password);
   if (!s) return new Response(null, { status: 401 });
   const cookie = `sid=${s.sessionId}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${s.maxAgeSeconds}`;
