@@ -30,6 +30,8 @@ bun add @mrowr/desktop-common-ipc-ws                   # apps/server ONLY
 bun add @mrowr/desktop-common-ipc-webview              # apps/desktop ONLY
 ```
 
+**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`), `zod` **`^4.1`** (the peer range; the first release with `z.codec` and top-level `z.decode`/`z.encode`), Bun **≥ 1.1** (the `-ws/bun` adapter supports `bun-types` `>=1.1.0 <2`) or Node's current LTS, and, if the desktop shell is Electron, **Electron ≥ 32**.
+
 ---
 
 ## 2. Defining Independent Service Contracts
@@ -120,8 +122,11 @@ export const filesService = defineService('files', {
     },
     createUploadHandle: {
       input: z.object({ filename: t.string({ minChars: 1 }), contentType: z.string().optional() }),
-      output: z.object({ handle: ResourceHandle }),
+      // `docId` is durable: the client keeps it and reopens the file with `openDocument` after the server restarts
+      output: z.object({ handle: ResourceHandle, docId: z.string() }),
     },
+    // A fresh handle for a `docId` from `createUploadHandle` (handles end with the server process; a docId does not)
+    openDocument: { input: z.object({ docId: z.string() }), output: z.object({ handle: ResourceHandle }) },
     readText:       { input: z.object({ handle: ResourceHandle }), output: z.object({ text: z.string() }) },
     getResourceUrl: { input: z.object({ handle: ResourceHandle }), output: z.object({ url: z.string(), expiresAt: t.int53({ min: 0 }).optional() }) },
   },
@@ -172,7 +177,7 @@ export const assistantService = defineService('assistant', {
 });
 ```
 
-A `ResourceHandle` is an opaque, owner-bound grant that lives only as long as the host process: storage drivers resolve it for its owner on every call, and nothing (client or server) should persist it. Persist paths or your own document IDs instead, and mint a fresh handle when the file is reopened.
+A `ResourceHandle` is an opaque, owner-bound grant that lives only as long as the host process: storage drivers resolve it for its owner on every call, and nothing (client or server) should persist it. Persist paths or document IDs instead, and mint a fresh handle when the file is reopened: on server storage that is `createUploadHandle`'s durable `docId` and `openDocument` (a web page outlives every deploy and `bun --watch` restart of its server, so it reopens by `docId`, frontend guide §5); on the desktop, where the router lives and dies with the app, the host keeps the path and calls `shell.dialogs.mint` (§5 Stage 3). Grants are also capped at 16,384 per process (oldest evicted), so even a very long session may meet `NOT_FOUND` for an old handle and reopens it the same way.
 
 *(Framework-owned `hostService` is imported directly from `@mrowr/desktop-common-ipc` as an independent optional service defining `openView`, `closeView`, `awaitViewClosed`, `filesDropped`, `saveRequested` [`stack`], `beforeClose` [`all` → `BeforeCloseRes[]`], and `backRequested` [`stack`]. No central `appContract` wrapper is needed anywhere.)*
 
@@ -180,7 +185,9 @@ A `ResourceHandle` is an opaque, owner-bound grant that lives only as long as th
 
 ## 3. Implementing Pure Domain Services (`packages/core`)
 
-Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs (when mutating an entity ACL, invoke `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` — tenant implied from `ctx.auth.tenantId` — immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves):
+Handlers receive `(input, ctx)` — zero WebSocket or desktop-shell imports. Enforce both `tenantId` and `userId` atomically inside repository methods so desktop single-user and multi-tenant SaaS share identical ACLs (when mutating an entity ACL, invoke `await ctx.revokeSubscriptions('listChanged', { listId }, { userId })` — tenant implied from `ctx.auth.tenantId` — immediately after committing the access change so live and pending grants stop delivering on this replica before the call resolves).
+
+Read the caller with one of two helpers. **`ctx.auth.require()`** is for tenant-scoped data like these todos: it returns `{ tenantId, userId, roles }` with both IDs non-null, and throws `UNAUTHENTICATED` when the caller is signed out and `FORBIDDEN` when a signed-in user has no tenant (this feature needs an organization they do not have; never "sign in again"). A **tenantless (B2C) app**, whose `authenticate()` returns `tenantId: null` for its users, uses **`ctx.auth.requireUser()`** instead, which returns `{ userId, tenantId: string | null, roles }` and throws only `UNAUTHENTICATED`, and keys its repositories by `userId` (with `tenantId` `null`, as `createLocalStorage` does in §5):
 
 ```ts
 // packages/core/src/services/todos.ts
@@ -254,6 +261,43 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
 ```
 
 ### Streams, Handles & Capability Filtering
+The files service keeps all I/O behind one storage seam, so the same service runs on local files (`createLocalStorage`, §5) and on object storage in SaaS:
+
+```ts
+// packages/core/src/storage.ts
+import type { AuthInfo, EndpointId, ResourceHandle } from '@mrowr/desktop-common-ipc';
+
+/** What a native picker needs from the calling op: who asks, and from which window (its dialog is modal to it). */
+export interface PickerCtx { readonly auth: AuthInfo; readonly endpoint: EndpointId }
+
+/** A file being read: iterate its bytes, then close it. */
+export interface FileReadStream extends AsyncIterable<Uint8Array> { close(): Promise<void> }
+
+/** A write staged beside its target: `commit` publishes it atomically, `abort` discards it. */
+export interface StagedWrite {
+  write(chunk: Uint8Array, opts: { signal: AbortSignal }): Promise<void>;
+  commit(opts: { signal: AbortSignal }): Promise<{ sha256: string }>;
+  abort(): Promise<void>;
+}
+
+/** Every method resolves handles for `auth`'s user, so another user's handle (or docId) is NOT_FOUND. */
+export interface StorageDriver {
+  /** Native pickers (desktop only). A driver without them leaves pickFile / pickSaveFile unadvertised. */
+  pickFile?(input: { accept?: string[]; multiple: boolean }, ctx: PickerCtx): Promise<{ cancelled: boolean; handles: ResourceHandle[] }>;
+  pickSaveFile?(input: { suggestedName?: string }, ctx: PickerCtx): Promise<{ cancelled: boolean; handle?: ResourceHandle }>;
+  /** A writable handle for a new file, plus the durable docId that reopens it after a restart. */
+  createUploadHandle(auth: AuthInfo, filename: string, contentType?: string): Promise<{ handle: ResourceHandle; docId: string }>;
+  /** A fresh handle for a docId this user got from createUploadHandle and saved to; NOT_FOUND otherwise. */
+  openDocument(auth: AuthInfo, docId: string): Promise<ResourceHandle>;
+  /** Throws PAYLOAD_TOO_LARGE above maxBytes, checking the size BEFORE reading. */
+  readText(auth: AuthInfo, handle: ResourceHandle, opts: { maxBytes: number; signal: AbortSignal }): Promise<string>;
+  openReadStream(auth: AuthInfo, handle: ResourceHandle, opts: { signal: AbortSignal }): Promise<FileReadStream>;
+  openStagedWrite(auth: AuthInfo, handle: ResourceHandle): Promise<StagedWrite>;
+  /** A URL on an isolated media origin: inline for allowlisted media types, a download otherwise. */
+  issueIsolatedResourceUrl(auth: AuthInfo, handle: ResourceHandle): Promise<{ url: string; expiresAt?: number }>;
+}
+```
+
 Omitted optional handlers (`pickFile: undefined`) automatically report unavailable — `canAccess` expresses runtime capability policy only, while `serviceMiddleware` owns `UNAUTHENTICATED`:
 
 ```ts
@@ -274,9 +318,8 @@ export function makeFilesService(storage: StorageDriver) {
       // Native pickers exist only where the driver has them (the desktop shell); elsewhere they are not advertised
       pickFile: storage.pickFile ? (input, ctx) => storage.pickFile!(input, ctx) : undefined,
       pickSaveFile: storage.pickSaveFile ? (input, ctx) => storage.pickSaveFile!(input, ctx) : undefined,
-      createUploadHandle: async ({ filename, contentType }, ctx) => ({
-        handle: await storage.createUploadHandle(ctx.auth, filename, contentType),
-      }),
+      createUploadHandle: ({ filename, contentType }, ctx) => storage.createUploadHandle(ctx.auth, filename, contentType),
+      openDocument: async ({ docId }, ctx) => ({ handle: await storage.openDocument(ctx.auth, docId) }),
       // A reply must fit one 1 MiB frame, and JSON escaping can grow text up to 6×. The driver checks the file size
       // BEFORE reading and throws PAYLOAD_TOO_LARGE above `maxBytes`, so large files fail clearly (use `readStream`)
       // instead of as an opaque INTERNAL "reply too large".
@@ -389,8 +432,9 @@ import { hostService, isRpcError, Target, type Router } from '@mrowr/desktop-com
 
 export async function onMenuSave(router: Router, userId: string): Promise<boolean> {
   try {
-    // A save handler awaits real I/O (a large document, a slow disk), so give it time before reporting failure
-    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', {}, { timeoutMs: 10_000 })).handled;
+    // No timeout: a first save opens the native Save dialog and waits for the user, however long they take. A view
+    // that closes or crashes meanwhile settles the call with DISCONNECTED, so nothing waits forever on a dead view.
+    return (await router.callClient(Target.activePrimary(userId), hostService, 'saveRequested', {})).handled;
   } catch (err) {
     if (isRpcError(err, 'NO_HANDLER')) return false;
     throw err;
@@ -429,14 +473,72 @@ export const editorService = defineService('editor', {
 });
 ```
 
-Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' }, { timeoutMs: 10_000 })`, handling `NO_HANDLER` as `onMenuSave` does. The reference desktop shell owns the default application menu (standard app, Edit, View and Window menus, plus File → Save wired to `shell.onMenuSave`). To add items, take a copy of that template from the runtime subpath (on Electron, `menuTemplateOf(shell)` from `@mrowr/desktop-common-ipc-webview/electron`), append yours and set it with the runtime's menu API, so Save keeps working. The same subpath has `nativeWindowOf(shell, windowId)` and `onWindowCreated(shell, cb)` for anything else that needs the native window.
+Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' })`, handling `NO_HANDLER` as `onMenuSave` does. The reference desktop shell owns the default application menu (standard app, Edit, View and Window menus, plus File → Save wired to `shell.onMenuSave`). A packaged build's View menu has **no Reload** (CmdOrCtrl+R): a reload is not a window close, so it would skip `onCloseRequested` and every `beforeClose` guard and drop unsaved work; a `ui: { devUrl }` build keeps Reload for development. To add items, take a copy of that template from the runtime subpath (on Electron, `menuTemplateOf(shell)` from `@mrowr/desktop-common-ipc-webview/electron`), append yours and set it with the runtime's menu API, so Save keeps working. The same subpath has `nativeWindowOf(shell, windowId)` and `onWindowCreated(shell, cb)` for anything else that needs the native window.
+
+Each deployment (§5) hands `packages/core` its drivers through one `AppDeps` object. The core declares what it needs and imports nothing deployment-specific:
+
+```ts
+// packages/core/src/logger.ts
+import type { IpcLogger } from '@mrowr/desktop-common-ipc';
+
+/** Pino-style `(obj, msg)` logging; `console`, pino and the desktop shell's `shell.logger` all satisfy it. */
+export type Logger = IpcLogger;
+```
+
+```ts
+// packages/core/src/repos/todo-repo.ts
+import type { TodoItem, TodoList } from '@my-app/todos-contract';
+
+/** Every method enforces (tenantId, userId) itself, so the desktop and SaaS share one ACL. Mutations that emit
+ *  `listChanged` return the list's next contiguous `rev` (useSyncedResource's revision contract, frontend guide §4). */
+export interface TodoRepo {
+  listLists(tenantId: string, userId: string, opts: { signal: AbortSignal }): Promise<TodoList[]>;
+  createListAtomic(tenantId: string, userId: string, name: string, max: number):
+    Promise<{ kind: 'ok'; list: TodoList } | { kind: 'limit_reached' }>;
+  renameListAtomic(tenantId: string, userId: string, listId: string, name: string):
+    Promise<{ kind: 'ok'; list: TodoList } | { kind: 'forbidden' } | { kind: 'conflict' }>;
+  /** null when this user cannot see the list; `rev` is the revision of the last change the snapshot includes. */
+  listItemsWithRev(tenantId: string, userId: string, listId: string, opts: { signal: AbortSignal }):
+    Promise<{ rev: number; items: TodoItem[] } | null>;
+  addItemAtomic(tenantId: string, userId: string, listId: string, text: string):
+    Promise<{ kind: 'ok'; rev: number; item: TodoItem } | { kind: 'forbidden' }>;
+  search(tenantId: string, userId: string, query: string, limit: number, opts: { signal: AbortSignal }): Promise<TodoItem[]>;
+  canAccessList(tenantId: string, userId: string, listId: string): Promise<boolean>;
+}
+```
+
+```ts
+// packages/core/src/deps.ts
+import type { RouterOptions } from '@mrowr/desktop-common-ipc';
+import type { Logger } from './logger';
+import type { TodoRepo } from './repos/todo-repo';
+import type { TokenSource } from './services/assistant';
+import type { StorageDriver } from './storage';
+
+/** The account store behind `auth.signIn` / `auth.signOut` (§3). */
+export interface AuthDriver {
+  /** A session token for valid credentials, or null for a wrong email or password. */
+  signIn(email: string, password: string): Promise<{ token: string } | null>;
+  /** Ends the token's session: the session it ended, or null if the token was unknown or already ended. */
+  signOut(token: string): Promise<{ userId: string; sessionId: string } | null>;
+}
+
+export interface AppDeps {
+  authenticate: RouterOptions['authenticate']; // a principal object, Principal.anonymous(), or null (reject)
+  authDriver: AuthDriver;
+  todoRepo: TodoRepo;
+  storage: StorageDriver;
+  logger: Logger;
+  llm: TokenSource;
+}
+```
 
 Compose any combination of core services, host adapters, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
 
 ```ts
 // packages/core/src/router.ts
 import { createRouter, RpcError } from '@mrowr/desktop-common-ipc';
-import type { AppDeps } from './deps'; // { authenticate, authDriver, todoRepo, storage, logger, llm: TokenSource }
+import type { AppDeps } from './deps';
 import { makeAssistantService } from './services/assistant';
 import { makeAuthService } from './services/auth';
 import { makeFilesService } from './services/files';
@@ -466,6 +568,22 @@ export function buildAppRouter(deps: AppDeps) {
 }
 ```
 
+`@my-app/core` exports the router, the reverse-call helpers and the types its drivers implement from one entry point:
+
+```ts
+// packages/core/src/index.ts
+export { buildAppRouter } from './router';
+export { canCloseWindow, onMenuSave } from './reverse-calls';
+export { makeAssistantService, type TokenSource } from './services/assistant';
+export { makeAuthService } from './services/auth';
+export { makeFilesService } from './services/files';
+export { makeTodosService } from './services/todos';
+export type { AppDeps, AuthDriver } from './deps';
+export type { Logger } from './logger';
+export type { TodoRepo } from './repos/todo-repo';
+export type { FileReadStream, PickerCtx, StagedWrite, StorageDriver } from './storage';
+```
+
 ---
 
 ## 5. Three Deployment Targets — Same Router, Zero Handler Changes
@@ -475,7 +593,8 @@ The files service (§3) calls a `StorageDriver`. On the dev server and in the de
 
 ```ts
 // packages/local-storage/src/index.ts
-import { mkdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { RpcError, type AuthInfo, type ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { mediaContentTypeForPath, type FileGrants, type GrantOwner, type SignUrlOptions } from '@mrowr/desktop-common-ipc/host';
@@ -506,20 +625,35 @@ export function createLocalStorage(opts: {
     if (path === null) throw new RpcError('NOT_FOUND', 'File not found.');
     return path;
   };
+  // Names from the client must be one bare path segment: never a path, '', '.', '..' or a NUL
+  // (`join(dir, '..')` would point outside the folder)
+  const isBareName = (name: string): boolean =>
+    name !== '' && name !== '.' && name !== '..' && basename(name) === name && !/[\0/\\]/.test(name);
+  // Each user's uploads live in a folder named by a hash of the owner, so a docId can only ever name its owner's files
+  const ownerDir = (owner: GrantOwner): string =>
+    join(uploadDir, createHash('sha256').update(JSON.stringify([owner.tenantId, owner.userId])).digest('hex'));
   return {
     pickFile: pickers && ((input, ctx) => pickers.pickFiles({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     pickSaveFile: pickers && ((input, ctx) => pickers.pickSavePath({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     async createUploadHandle(auth, filename) {
       const owner = ownerOf(auth);
-      // `filename` comes from the client: accept a bare file name only, never a path, '.', '..' or a NUL
-      // (`join(dir, '..')` would point the handle at `uploadDir` itself)
-      if (basename(filename) !== filename || filename === '.' || filename === '..' || /[\0/\\]/.test(filename)) {
-        throw new RpcError('INVALID_INPUT', 'Invalid file name.');
-      }
+      if (!isBareName(filename)) throw new RpcError('INVALID_INPUT', 'Invalid file name.');
       // One fresh folder per upload (creating `uploadDir` too on first use), so the file keeps its own name
-      const dir = join(uploadDir, crypto.randomUUID());
+      const id = crypto.randomUUID();
+      const dir = join(ownerDir(owner), id);
       await mkdir(dir, { recursive: true });
       const [handle] = grants.mint([join(dir, filename)], owner);
+      return { handle, docId: `${id}/${filename}` };
+    },
+    // After a restart the grant registry is empty: the docId alone finds the file again, inside the caller's own folder
+    async openDocument(auth, docId) {
+      const owner = ownerOf(auth);
+      const parts = docId.split('/');
+      if (parts.length !== 2 || !parts.every(isBareName)) throw new RpcError('NOT_FOUND', 'File not found.');
+      const path = join(ownerDir(owner), ...parts);
+      const info = await stat(path).catch(() => null);
+      if (!info?.isFile()) throw new RpcError('NOT_FOUND', 'File not found.'); // never saved, or deleted since
+      const [handle] = grants.mint([path], owner);
       return handle;
     },
     readText: async (auth, handle, o) => readTextFile(pathOf(auth, handle), o), // PAYLOAD_TOO_LARGE above maxBytes, before reading
@@ -602,13 +736,45 @@ A third server-only field, **`claims`** (any JSON values), carries app-defined f
 
 > **Run one replica (v0.1).** The router keeps connections, subscriptions and revocations in memory, so `emit`, `emitTo`, `revokeSessions`, `revokeSubscriptions` and `callClient` reach only the connections on the replica that runs them. Deploy a single server replica, or sticky routing plus your own cross-replica fan-out of those calls; a multi-replica broker is deferred past v0.1.
 
+> **Cap connections per client.** Each connection's memory is bounded by its concurrency caps, but the worst case is large (up to about 150 MiB of answers a client asked for but has not read yet, 16 MiB of events, its inputs and 16 MiB of upload windows), so a public server limits concurrent WebSocket connections per IP and per signed-in user at its reverse proxy or load balancer, as for any WebSocket server. Keep inputs small with `t.string({ maxChars })` and paged calls.
+
+The page's **Content-Security-Policy** belongs to the server that serves it (the desktop shell sets its own, Stage 3). `frame-src` must list exactly your approved plugin origins (frontend guide §8: it is what keeps any other origin out of a plugin `<iframe>`), and media comes only from the isolated media origin. One helper serves Stage 2 and the LAN server below:
+
 ```ts
+// apps/server/src/csp.ts
+/** The page's CSP: scripts only from the page's own origin, media from the isolated media origin, and frames only
+ *  from the media origin (inline PDFs) and exactly the approved plugin origins. */
+export function pageCsp(opts: { mediaOrigin: string; pluginOrigins: readonly string[] }): string {
+  const { mediaOrigin, pluginOrigins } = opts;
+  return [
+    "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+    `img-src 'self' data: blob: ${mediaOrigin}`, `media-src 'self' blob: ${mediaOrigin}`,
+    `connect-src 'self' ${mediaOrigin}`, // 'self' also covers this origin's wss://…/_ipc
+    `frame-src ${[mediaOrigin, ...pluginOrigins].join(' ')}`,
+    "object-src 'none'", "base-uri 'self'", "form-action 'self'",
+  ].join('; ');
+}
+
+/** A copy of `res` with the CSP header set (headers of a fetched Response are immutable, so never mutate them). */
+export async function withCsp(res: Response | Promise<Response>, csp: string): Promise<Response> {
+  const r = await res;
+  const headers = new Headers(r.headers);
+  headers.set('Content-Security-Policy', csp);
+  return new Response(r.body, { status: r.status, statusText: r.statusText, headers });
+}
+```
+
+```ts
+// apps/server/src/prod.ts
 import { Principal } from '@mrowr/desktop-common-ipc';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { todosService } from '@my-app/todos-contract';
 import { buildAppRouter } from '@my-app/core';
+import { pageCsp, withCsp } from './csp';
 
 const APP_ORIGIN = 'https://app.example.com';
+const MEDIA_ORIGIN = 'https://media.example.com';
+const CSP = pageCsp({ mediaOrigin: MEDIA_ORIGIN, pluginOrigins: ['https://plugins.example.com'] });
 const authDriver = createProdAuthDriver();
 
 const router = buildAppRouter({
@@ -620,7 +786,7 @@ const router = buildAppRouter({
   },
   authDriver,
   todoRepo: createPostgresTodoRepo(process.env.DATABASE_URL!),
-  storage: createS3Storage(process.env.S3_BUCKET!, 'https://media.example.com'), // isolated media origin
+  storage: createS3Storage(process.env.S3_BUCKET!, MEDIA_ORIGIN), // isolated media origin
   logger: prodLogger,
   llm: createModelClient(),
 });
@@ -672,11 +838,75 @@ Bun.serve({
     if (pathname === '/_ipc') return wsHandler.upgrade(req, server);
     if (pathname === '/login' && req.method === 'POST') return login(req);
     if (pathname === '/logout' && req.method === 'POST') return logout(req);
-    return serveStaticFrontend(req);
+    return withCsp(serveStaticFrontend(req), CSP);
   },
   websocket: wsHandler.websocket,
 });
 ```
+
+### Local Network (LAN) Server (`apps/server/src/lan.ts`)
+A household or office server that other devices on the network open in a browser is Stage 2 on a smaller scale, not Stage 1: real accounts with token sign-in (frontend guide §6), TLS (tokens must not cross the network in clear), an explicit `allowedOrigins`, and a media origin of its own on a second port (a different port is a different origin). `startDevMediaServer` binds loopback only, so a LAN server builds its `MediaRouter` with `createMediaRouter` and serves it itself:
+
+```ts
+// apps/server/src/lan.ts
+import { mkdirSync } from 'node:fs';
+import { relative } from 'node:path';
+import { Principal } from '@mrowr/desktop-common-ipc';
+import { createFileGrants, createMediaRouter } from '@mrowr/desktop-common-ipc/host';
+import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
+import { buildAppRouter } from '@my-app/core';
+import { createLocalStorage } from '@my-app/local-storage';
+import { pageCsp, withCsp } from './csp';
+
+const HOST = process.env.LAN_HOST ?? 'nas.local';   // the name the other devices use (it must match the TLS certificate)
+const APP_ORIGIN = `https://${HOST}:8443`;
+const MEDIA_ORIGIN = `https://${HOST}:8444`;        // isolated from the app: same host, another port
+const CSP = pageCsp({ mediaOrigin: MEDIA_ORIGIN, pluginOrigins: [] });
+const tls = { cert: Bun.file(process.env.TLS_CERT!), key: Bun.file(process.env.TLS_KEY!) };
+const WORKSPACE = process.env.WORKSPACE ?? './workspace';
+mkdirSync(WORKSPACE, { recursive: true }); // the media root must exist before it is registered
+
+const media = createMediaRouter({
+  origin: MEDIA_ORIGIN,
+  signingSecret: process.env.MEDIA_SECRET!, // stable across restarts, so signed URLs survive them
+  allowOrigins: [APP_ORIGIN],               // CORS for canvas, pdf.js and fetch + Range from the app
+});
+media.registerRoot('workspace', WORKSPACE);
+
+const router = buildAppRouter({
+  // Every LAN user is a real account; the whole LAN is one tenant. Never Stage 1's fixed dev principal.
+  async authenticate(authCtx) {
+    const s = await verifySession(authCtx.cookies, authCtx.helloAuth);
+    return s
+      ? { userId: s.userId, tenantId: 'local', roles: s.roles, sessionId: s.sessionId, expiresAt: s.expiresAt }
+      : Principal.anonymous();
+  },
+  authDriver: createLocalAuthDriver(),
+  todoRepo: createSqliteTodoRepo('./lan.db'),
+  storage: createLocalStorage({
+    grants: createFileGrants(),
+    uploadDir: WORKSPACE,
+    signUrl: (_handle, path, how) => media.signUrl({ root: 'workspace', path: relative(WORKSPACE, path).replaceAll('\\', '/') }, how),
+  }),
+  logger: console,
+  llm: createModelClient(),
+});
+
+const wsHandler = createBunWsHandler(router, { allowedOrigins: [APP_ORIGIN] });
+
+// All interfaces, so other devices can connect. Do not forward these ports to the internet.
+Bun.serve({
+  hostname: '0.0.0.0',
+  port: 8443,
+  tls,
+  fetch: (req, server) =>
+    new URL(req.url).pathname === '/_ipc' ? wsHandler.upgrade(req, server) : withCsp(serveStaticFrontend(req), CSP),
+  websocket: wsHandler.websocket,
+});
+Bun.serve({ hostname: '0.0.0.0', port: 8444, tls, idleTimeout: 120, fetch: (req) => media.handle(req) }); // 120 s: a paused <video>
+```
+
+The frontend is unchanged: it connects through `fallbackUrl: '/_ipc'` and signs in with a token as in the frontend guide's `AuthGate`.
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
 `shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window stays hidden until its page's first `ready`, and shows an error screen after a 15 s boot timeout, a load failure or a renderer crash), and deep-link delivery. To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and permission requests are denied except fullscreen (a `<video>`'s fullscreen button) and clipboard writes; grant more with `permissions` (e.g. `permissions: ['media']` for camera and microphone). A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a download. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
@@ -730,6 +960,7 @@ shell.mountIpc(router); // native in-process binding into main frame of shell.ap
 // Quitting (macOS Cmd+Q) asks every window in turn, and Cancel on any confirm aborts the quit. A second close click
 // while a window's check or confirm is still open is ignored. A window whose page crashed shows the shell's error
 // screen and has no connection, so `canCloseWindow` reports it NO_HANDLER and lets it close without a prompt.
+// The packaged menu has no Reload (CmdOrCtrl+R), so a reload can never discard a document behind this guard's back.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
@@ -810,6 +1041,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** keep contract packages and `@my-app/core` free of WS, desktop-shell, and Bun-only APIs (`Bun.CryptoHasher`, `Bun.file`, `bun:sqlite`); inject them through repository/driver factories, because an Electron desktop shell runs `apps/desktop` on Node.
 - **DO** bind localhost dev servers to `127.0.0.1` with default-deny `allowedOrigins`, and check `authCtx.origin === shell.appOrigin` on desktop.
 - **DO** pass `ctx.signal` to every slow `await` in a handler (repository queries, `fetch`, model clients, file I/O) and stop when it aborts. A cancelled operation keeps its client's concurrency permit until the handler settles, so a handler that ignores the signal throttles that client; the router logs a `warn` naming `service.member` when a cancelled handler is still running 30 s later.
+- **DO** read the caller with `ctx.auth.require()` in tenant-scoped handlers (`FORBIDDEN` for a user without a tenant) and with `ctx.auth.requireUser()` in tenantless (B2C) apps; both throw `UNAUTHENTICATED` only for a signed-out caller.
+- **DO** cap concurrent WebSocket connections per IP and per user in front of a public server (§5 Stage 2), and keep the `docId` from `createUploadHandle`, never a `ResourceHandle`, to reopen a file after a restart.
 - **DO** enforce atomic `(tenantId, userId)` ACLs in repos + `onSubscribe` (the whole subscribe, middleware included, must settle within 10 s of the server receiving it), keep `canAccess` capability-only, and fail closed on `beforeClose` (only `NO_HANDLER`, from a view with no close guard or no live connection, means unguarded).
 - **DO** return `expiresAt` (epoch ms, the session's absolute expiry) from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.

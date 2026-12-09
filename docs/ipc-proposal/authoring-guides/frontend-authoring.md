@@ -12,6 +12,8 @@ Install **one** IPC package on the frontend, plus its `zod` peer dependency:
 bun add @mrowr/desktop-common-ipc zod
 ```
 
+**Toolchain floors:** TypeScript **≥ 5.4** (the contract types use `const` type parameters and `NoInfer`) and `zod` **`^4.1`** (the peer range). The desktop shell's own floor (Electron ≥ 32, if it is Electron) is the backend guide's concern; frontend code never depends on it.
+
 > Never install or import a transport or webview package (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code. Desktop/mobile shells inject their native transport automatically before your bundle runs, and the core client uses the browser's built-in `WebSocket` automatically when running standalone in a browser.
 
 ### Connection Only (`src/ipc.ts`)
@@ -97,7 +99,7 @@ const ac = new AbortController();
 const results = await todos.search({ query: 'milk' }, { signal: ac.signal, timeoutMs: 5_000 });
 ```
 
-Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly. Calls made while the client is offline or reconnecting wait in a queue (like Socket.IO's send buffer) and are sent once it reconnects; without `timeoutMs` they wait indefinitely, so pass `timeoutMs` or a `signal` to bound them. A call already in flight when the connection drops rejects with retryable `DISCONNECTED`. Each client runs at most 128 calls, 16 streams and 256 subscriptions at once; anything beyond that simply waits in its queue, so you never see `RATE_LIMITED` for being busy, and a slow network never disconnects you for having many large replies in flight (the server holds them, and starts new work once your side catches up).
+Aborting `ac` propagates cancellation to the backend (`ctx.signal` in Bun / `ctx.cancel_token()` in Rust); already-committed mutations still finish cleanly. Calls made while the client is offline or reconnecting wait in a queue (like Socket.IO's send buffer) and are sent once it reconnects; without `timeoutMs` they wait indefinitely, so pass `timeoutMs` or a `signal` to bound them. A call already in flight when the connection drops rejects with retryable `DISCONNECTED`. Each client runs at most 128 calls, 16 streams and 256 subscriptions at once; anything beyond that simply waits in its queue, so you never see `RATE_LIMITED` for being busy, and a slow network never disconnects you for having many large replies in flight (the server holds them, and starts new work once your side catches up). Calls, events and stream data share one ordered connection, so while a large upload or download is running on a slow link a call can take longer: its request or reply waits behind up to about 2 MiB of that transfer's data (about 1.7 s at 10 Mbps), and never behind the whole transfer.
 
 ---
 
@@ -129,7 +131,7 @@ async function uploadBrowserFile(file: File, signal: AbortSignal, onProgress?: (
     { signal },
   );
   // Progress: count bytes as the library pulls them. It pulls only within the server's credit, so this runs at most
-  // 1 MiB ahead of what the server has received.
+  // one window (1 MiB) plus one source chunk ahead of what the server has received.
   let sent = 0;
   const counted = async function* () { for await (const c of fromReadableStream(file.stream())) { sent += c.byteLength; onProgress?.(sent / (file.size || 1)); yield c; } };
   return files.writeStream({ handle }, counted(), { signal });
@@ -153,7 +155,7 @@ function HandleVideo({ handle }: { handle: ResourceHandle }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<{ message: string; retryable: boolean } | null>(null);
   const [attempt, setAttempt] = useState(0); // bumped to fetch a fresh signed URL
-  const resume = useRef({ at: 0, failures: 0 });
+  const resume = useRef({ at: 0, failures: 0, playing: false });
 
   useEffect(() => {
     const ac = new AbortController();
@@ -177,7 +179,12 @@ function HandleVideo({ handle }: { handle: ResourceHandle }) {
       key={attempt} // a fresh element per URL, even when a grant URL re-signs to the identical string
       src={url}
       controls
-      onLoadedMetadata={(e) => { e.currentTarget.currentTime = resume.current.at; }}
+      onLoadedMetadata={(e) => {
+        const v = e.currentTarget;
+        v.currentTime = resume.current.at;
+        // Keep playing if it was playing when the old URL failed (a refused autoplay just leaves it paused)
+        if (resume.current.playing) v.play().catch(() => {});
+      }}
       // Playback got past the point where it last failed, so the fresh URL works: give the next expiry a fresh budget
       // (a session of many hours refreshes as often as it needs; a truncated file never gets past that point)
       onTimeUpdate={(e) => { if (e.currentTarget.currentTime > resume.current.at + 1) resume.current.failures = 0; }}
@@ -189,6 +196,7 @@ function HandleVideo({ handle }: { handle: ResourceHandle }) {
           setError({ message: 'This video stopped loading.', retryable: true }); // e.g. a truncated file: stop refreshing
         } else {
           resume.current.at = v.currentTime || resume.current.at; // an element that failed before loading reports 0
+          resume.current.playing = !v.paused; // the user had not paused it: keep playing on the fresh URL
           reload(); // the URL may have expired: fetch a fresh one and resume here
         }
       }}
@@ -235,7 +243,7 @@ For large **non-media** downloads (`.zip`, `.docx`), let the storage driver's `g
 
 ## 4. Signals & Live Sync
 
-Parameterized server signals return a `Subscription` (`{ ready, closed, unsubscribe }`; `ready` and `closed` are pre-handled so ignoring them never triggers unhandled rejections). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
+Parameterized server signals return a `Subscription` (`{ ready, closed, isClosed, closeError, unsubscribe }`; `ready` and `closed` are pre-handled so ignoring them never triggers unhandled rejections, and `isClosed` / `closeError` are their synchronous mirror, like `AbortSignal.aborted` / `reason`). Local/reserved `.on.*` hooks (`lifecycle.on.*`, `capabilities.on.change`, `session.on.*`, `endpoint.on.change`) return `() => void`.
 
 ### Simple Subscription
 ```ts
@@ -363,7 +371,9 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
 }
 ```
 
-`saveNow` writes through the same `writeStream` as an upload. On the desktop, the files service's optional `pickSaveFile` opens the native Save dialog and returns a writable handle for the chosen path (Save As, or the first save of a new document); in a browser, where it is not advertised, a new document is saved to server storage instead:
+The packaged desktop shell has no Reload menu item or CmdOrCtrl+R shortcut (a reload is not a window close, so it would skip `beforeClose`), so the guard above covers every way a user can leave a dirty document; a `ui: { devUrl }` development build keeps Reload.
+
+`saveNow` writes through the same `writeStream` as an upload. On the desktop, the files service's optional `pickSaveFile` opens the native Save dialog and returns a writable handle for the chosen path (Save As, or the first save of a new document); in a browser, where it is not advertised, a new document is saved to server storage instead. A handle dies with the server process, and a web page outlives every deploy and `bun --watch` restart of its server, so a server-storage save keeps the durable `docId` from `createUploadHandle` and reopens it with `files.openDocument` on each later Save (a desktop handle lives as long as the app, which also runs the router):
 
 ```ts
 // src/features/files/save.ts
@@ -372,20 +382,27 @@ import { filesService } from '@my-app/files-contract';
 import { capabilities } from '@/ipc';
 import { files } from '@/features/files/ipc';
 
-/** Saves `text` to `handle`, or first asks where (pass `undefined` for Save As or a new document).
- *  Returns the handle it saved to (keep it for the next Save), or `undefined` if the user cancelled the dialog. */
-export async function saveText(text: string, handle: ResourceHandle | undefined, name: string): Promise<ResourceHandle | undefined> {
-  if (!handle) {
-    if (capabilities.has(filesService, 'pickSaveFile')) {
-      const picked = await files.pickSaveFile({ suggestedName: name }); // native Save dialog, modal to this window
-      if (picked.cancelled || !picked.handle) return undefined;
-      handle = picked.handle;
-    } else {
-      handle = (await files.createUploadHandle({ filename: name, contentType: 'text/markdown' })).handle;
-    }
+/** Where a document was saved; keep it for the next Save. `docId` is set for server storage, where it outlives the handle. */
+export interface SavedFile { handle: ResourceHandle; docId?: string }
+
+/** Saves `text` to `target`, or first asks where (pass `undefined` for Save As or a new document).
+ *  Returns where it saved, or `undefined` if the user cancelled the dialog. */
+export async function saveText(text: string, target: SavedFile | undefined, name: string): Promise<SavedFile | undefined> {
+  let saved: SavedFile;
+  if (target?.docId) {
+    // A fresh handle every time: the previous one is gone if the server restarted since the last save
+    saved = { handle: (await files.openDocument({ docId: target.docId })).handle, docId: target.docId };
+  } else if (target) {
+    saved = target;
+  } else if (capabilities.has(filesService, 'pickSaveFile')) {
+    const picked = await files.pickSaveFile({ suggestedName: name }); // native Save dialog, modal to this window
+    if (picked.cancelled || !picked.handle) return undefined;
+    saved = { handle: picked.handle };
+  } else {
+    saved = await files.createUploadHandle({ filename: name, contentType: 'text/markdown' }); // { handle, docId }
   }
-  await files.writeStream({ handle }, [new TextEncoder().encode(text)]); // committed only on clean EOF
-  return handle;
+  await files.writeStream({ handle: saved.handle }, [new TextEncoder().encode(text)]); // committed only on clean EOF
+  return saved;
 }
 ```
 
@@ -402,11 +419,12 @@ useEffect(() => { void lifecycle.ready(); }, []);
 A packaged desktop window stays hidden until this document's first `ready` (as Electron's `ready-to-show` does), so users never see a half-rendered page. A window whose app never gets that far (it threw during boot, or its client ended `closed`) is shown with the shell's error screen after 15 s rather than staying hidden, and the error itself is in DevTools; a window whose renderer later crashes shows the same screen with a Reload button (zero error wiring in app code). `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
-Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when the app has no focused window, the one focused last). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`:
+Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when the app has no focused window, the one focused last). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }` (e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`). Listeners run one at a time; there is nothing to acknowledge, as with Electron's `open-url` and Tauri's `onOpenUrl`. Mount the listener **above `<AuthGate>`**, next to `lifecycle.ready()`: a link such as `/auth/callback` must be handled while the user is still signed out, when `AuthGate` renders only `<LoginScreen />` and nothing below it is mounted:
 
 ```tsx
 const ALLOWED_ROUTES = [/^\/workspace\/[\w-]+\/doc\/[\w-]+$/, /^\/settings$/, /^\/auth\/callback$/];
 
+// In your root component, ABOVE <AuthGate> (with your router's `navigate`), so it also runs while signed out:
 useEffect(() => {
   return lifecycle.on.deepLink(async (route) => {
     if (!ALLOWED_ROUTES.some((re) => re.test(route.path))) {
@@ -419,7 +437,7 @@ useEffect(() => {
 }, [navigate]);
 ```
 
-> Desktop/mobile shells serve bundled UI from a standard platform origin (`shell.appOrigin`) with SPA fallback — use standard HTML5 path routing (`BrowserRouter`) identically on desktop, mobile, and SaaS so `#section-3` fragments never collide with hash routes.
+> Desktop/mobile shells serve bundled UI from a standard platform origin (`shell.appOrigin`) with SPA fallback — use standard HTML5 path routing (`BrowserRouter`) identically on desktop, mobile, and SaaS so `#section-3` fragments never collide with hash routes. The shell's fallback skips a missing path whose last segment contains a dot (the "dot rule" of `connect-history-api-fallback`: it is treated as a missing file and gets `404`), so spell routes like `/docs/v1-2`, not `/docs/v1.2`.
 
 ### Mobile Hooks
 ```tsx
@@ -480,7 +498,7 @@ export function AuthGate({ children }: { children: ReactNode }) {
 
 `onLogin` above is the token flow. With an `HttpOnly` session cookie instead, sign in through the server's `POST /login` route (backend guide §5 Stage 2) and reconnect so the new WebSocket carries the cookie (`authProvider` then returns `{}`). A cookie change fires no event in the browser's other tabs, so `signInWithCookie` below also tells them over a `BroadcastChannel` to reconnect with it (cookie sign-out needs nothing: the server revokes every tab's connection). `reauthenticate()` always connects with the credential current at its **latest** call: calling it again while an earlier attempt is still connecting restarts that attempt, so a token stored just before the call is never lost.
 
-Sign out with **`session.signOut()`**. In the same turn it publishes the signed-out state (`AuthGate` shows `<LoginScreen />` at once, even offline), fails queued work with `UNAUTHENTICATED` and closes subscriptions (`useSyncedResource` restarts itself); then it reconnects anonymous, re-running `authProvider`, so drop the token first. A sign-in typed meanwhile simply waits for that connection, and `session.on.revoked` does not fire (you asked for it). Pick the functions for your auth flow:
+With a token, sign out with **`session.signOut()`**. In the same turn it publishes the signed-out state (`AuthGate` shows `<LoginScreen />` at once, even offline), fails queued work with `UNAUTHENTICATED` and closes subscriptions (`useSyncedResource` restarts itself); then it reconnects anonymous, re-running `authProvider`, so drop the token first. A sign-in typed meanwhile simply waits for that connection, and `session.on.revoked` does not fire (you asked for it). Each flow has its own module, so a token app never installs the cookie flow's cross-tab listener:
 
 ```ts
 // src/features/auth/session.ts
@@ -496,12 +514,19 @@ export function signOut() {
   // longer than 30 s, the server-side session simply runs out at its own expiry.
   if (token) void auth.signOut({ token }, { timeoutMs: 30_000 }).catch(() => {});
 }
+```
 
-// Cookie flow, other tabs: a cookie change fires no event, so this browser's tabs tell each other to reconnect with it.
+With an `HttpOnly` cookie, the server owns the session: sign out with `signOutWithCookie()` (`POST /logout`), never `session.signOut()`, which would leave the cookie, and its server session, alive. Import this module once from your entry file (`main.tsx`), so every tab listens for the others' sign-ins whether it is signed in or not:
+
+```ts
+// src/features/auth/cookie-session.ts
+import { session } from '@/ipc';
+
+// Other tabs: a cookie change fires no event, so this browser's tabs tell each other to reconnect with it.
 const authTabs = new BroadcastChannel('auth');
 authTabs.onmessage = () => void session.reauthenticate().catch(() => {}); // a failure shows in AuthGate's state
 
-// Cookie flow: POST /login sets the HttpOnly session cookie; reconnect so the new WebSocket carries it.
+// POST /login sets the HttpOnly session cookie; reconnect so the new WebSocket carries it.
 export async function signInWithCookie(email: string, password: string) {
   const res = await fetch('/login', {
     method: 'POST',
@@ -513,7 +538,7 @@ export async function signInWithCookie(email: string, password: string) {
   authTabs.postMessage('signedIn'); // the other tabs reauthenticate too (a channel never receives its own messages)
 }
 
-// Cookie flow: POST /logout clears the HttpOnly cookie, ends that session, and revokes its live connections
+// POST /logout clears the HttpOnly cookie, ends that session, and revokes its live connections
 // (every tab of this browser), which reconnect anonymous on their own: no `reauthenticate()` needed.
 export async function signOutWithCookie() {
   const res = await fetch('/logout', { method: 'POST' });
@@ -564,7 +589,7 @@ export function OpenFileButton({ onLoaded }: { onLoaded: (text: string) => void 
 
 For native OS drag-and-drop, gate on `useCapability(ipc, hostService, 'filesDropped')` and subscribe to `host.on.filesDropped({}, ({ handles, position }) => ...)` (routed only to the drop-target view; `position` is the drop point in CSS pixels, so `document.elementFromPoint(position.x, position.y)` finds the drop zone); otherwise handle HTML5 `onDrop` via `uploadBrowserFile(...)`.
 
-A `ResourceHandle` (picked or dropped) is valid only for the user who got it and only until the host process exits: never persist one in `localStorage` or a database. To reopen a file later (Open Recent), keep its path on the host side and let it mint a fresh handle (`shell.dialogs.mint`, backend guide §5 Stage 3).
+A `ResourceHandle` (picked, dropped or uploaded) is valid only for the user who got it and only until the host process exits: never persist one in `localStorage` or a database. A host also keeps at most 16,384 handles and forgets the oldest beyond that, so a handle from much earlier in a very long session can come back `NOT_FOUND`. To reopen a file later, keep something durable instead: on server storage, the `docId` from `createUploadHandle` (`files.openDocument({ docId })` mints a fresh handle, as `saveText` does in §5); on the desktop (Open Recent), its path on the host side, which mints a fresh handle with `shell.dialogs.mint` (backend guide §5 Stage 3).
 
 ---
 
@@ -598,12 +623,12 @@ await host.closeView({ result: { createdListId: list.id } });
 
 ### Safe Iframe Embedding
 Embed a plugin with **`<IpcIframe>`** from `@mrowr/desktop-common-ipc/react` (the low-level `ipc.attachIframe(el, { allow, onDetached })` is still there if you need it). It does all the bookkeeping:
-- **Checks during render,** before any `<iframe>` exists: it throws unless `origin` is a concrete `https:` origin (or `http:` in dev) distinct from your page's, `src` resolves to it, and the `sandbox` prop is valid (below). So `origin="null"` with a `data:` or `blob:` URL can never pass.
+- **Checks during render,** before any `<iframe>` exists: it throws unless `origin` is a concrete `https:` origin (or `http:` when your page is on plain `http:` or the plugin is on `localhost`, `127.0.0.1` or `[::1]`, for development; an `https:` page cannot embed a remote `http:` plugin anyway) distinct from your page's, `src` resolves to it, and the `sandbox` prop is valid (below). So `origin="null"` with a `data:` or `blob:` URL can never pass.
 - **Principal:** it renders nothing until `session.ready`, so the plugin's first mount already runs under the real principal, and it mounts a fresh plugin (fresh document, fresh grant, no stopped state) whenever `src` or the signed-in account changes.
 - **Reloads:** a plugin that reloads itself or navigates to another page gets a fresh session in place, as a VS Code webview does, so plugins may use full-page navigation like any web app.
 - **Detach reasons** (`IframeDetachReason`): `'sessionChanged'` means the account switched or the session was revoked (it mounts a fresh plugin under the new account); `'stopped'` means it cannot continue (your app's connection ended for good, or the plugin broke the protocol), so it shows a stopped state with a reload button (replace it with `renderStopped`).
 
-The sandbox defaults to `sandbox="allow-scripts"`. Add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` through the `sandbox` prop if the plugin needs them, but never `allow-same-origin` or any `allow-top-navigation*` token, which `<IpcIframe>` and `ipc.attachIframe` reject. **List exactly your plugin origins in your page's CSP `frame-src`, on the web and in the desktop shell** (whose default CSP blocks other frames: `ui: { dir, csp: { frameSrc: ['https://plugins.example.com'] } }`, backend guide §5 Stage 3). It is required, not optional: a sandboxed plugin's messages always come from origin `'null'`, so the library can only check that they come from your `<iframe>`, and `frame-src` is what stops a redirect or a compromised plugin host from putting another origin's page in that frame.
+The sandbox defaults to `sandbox="allow-scripts"`. Add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` through the `sandbox` prop if the plugin needs them, but never `allow-same-origin` or any `allow-top-navigation*` token, which `<IpcIframe>` and `ipc.attachIframe` reject. **List exactly your plugin origins in your page's CSP `frame-src`, on the web and in the desktop shell** (on the web, the server that serves your page sets it: backend guide §5 Stage 2's `pageCsp`; the shell's default CSP blocks other frames: `ui: { dir, csp: { frameSrc: ['https://plugins.example.com'] } }`, backend guide §5 Stage 3). It is required, not optional: a sandboxed plugin's messages always come from origin `'null'`, so the library can only check that they come from your `<iframe>`, and `frame-src` is what stops a redirect or a compromised plugin host from putting another origin's page in that frame.
 
 The library accepts the plugin's one-time `MessagePort` only from that `<iframe>`, checks every message the plugin sends as a server would (a broken or hostile plugin only ever ends its own session, never your app's connection), enforces the allowlist in the parent as VS Code webviews do, and re-issues allowed operations through your app's own connection (`hostService` is never grantable). All plugins together get at most 32 calls, 4 streams and 64 subscriptions at once (more simply wait), so busy plugins never starve your app, which always keeps at least 96 calls, 12 streams and 192 subscriptions. **Grants are member-level, not per-topic:** an allowed signal can be subscribed with any topic your server's `onSubscribe` accepts for the *parent's* signed-in user (and an allowed call takes any input), so a plugin can reach everything that user can reach through those members. Grant only members whose full scope you are willing to share. Inside the desktop shell, links and `window.open` (including a plugin's, with `allow-popups`) never open app windows or navigate the app away: `https:` targets open in the system browser, and app views open only through `host.openView`:
 
@@ -643,14 +668,21 @@ export const todos = pluginIpc.use(todosService);
 A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the desktop `shell.appOrigin` (`app://<appId>`) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
 
 ```ts
-import { createIpc, hostService } from '@mrowr/desktop-common-ipc';
+import { createIpc, hostService, type IpcClient } from '@mrowr/desktop-common-ipc';
 import { todosService } from '@my-app/todos-contract';
 
-export const hostIpc = createIpc(); // native webview only; fails closed if absent
-export const cloudIpc = createIpc({
-  url: 'wss://api.example.com/_ipc', // explicit remote peer (overrides injected native binding)
-  authProvider: () => ({ token: getInMemoryAccessToken() }),
-});
+// As in `src/ipc.ts` (§1): Vite HMR re-runs this module, so keep both live clients instead of opening two more connections.
+export const hostIpc: IpcClient = import.meta.hot?.data.hostIpc ?? createIpc(); // native webview only; fails closed if absent
+export const cloudIpc: IpcClient =
+  import.meta.hot?.data.cloudIpc ??
+  createIpc({
+    url: 'wss://api.example.com/_ipc', // explicit remote peer (overrides injected native binding)
+    authProvider: () => ({ token: getInMemoryAccessToken() }),
+  });
+if (import.meta.hot) {
+  import.meta.hot.data.hostIpc = hostIpc;
+  import.meta.hot.data.cloudIpc = cloudIpc;
+}
 
 export const host = hostIpc.use(hostService);
 export const cloudTodos = cloudIpc.use(todosService);
@@ -752,8 +784,9 @@ test('feature bindings run against the in-memory router', async () => {
 - **DO** keep `createIpc(...)` in `src/ipc.ts` and bind services per feature/package via `ipc.use(serviceContract)`.
 - **DO** use `useSyncedResource(ipc, …)` for live snapshot+signal views (render its `loading` and `error`, never a failed load as empty data), `useCapability` / `useSession` / `useLifecycleState` / `useEndpoint` for reactive state, and `host.awaitViewClosed` for modal dialog results.
 - **DO** re-subscribe plain `.on.*` subscriptions on an account switch (they close with `UNAUTHENTICATED`); `useSyncedResource` does this itself.
-- **DO** call `lifecycle.ready()` on root mount (above `AuthGate`), never persist a `ResourceHandle`, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
-- **DO** sign out with `session.signOut()` (after dropping the token) instead of keeping your own "signing out" state; it shows the signed-out UI at once, even offline.
+- **DO** call `lifecycle.ready()` and attach the `lifecycle.on.deepLink` listener on root mount (above `AuthGate`), wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
+- **DO** keep a durable ID (a server-storage `docId`, or a host-side path on the desktop) to reopen a file, never a `ResourceHandle`.
+- **DO** sign out of a **token** session with `session.signOut()` (after dropping the token) instead of keeping your own "signing out" state; it shows the signed-out UI at once, even offline. Sign out of a **cookie** session with `POST /logout` (`signOutWithCookie()`), which ends the session on the server and revokes every tab's connection.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
 - **DO** embed plugins with `<IpcIframe>` (it handles the origin and sandbox checks, `session.ready`, account switches and the stopped state) and list exactly your plugin origins in your CSP `frame-src`, on the web too.
 - **DO NOT** pass `allow-same-origin` or `allow-top-navigation*` on plugin `<iframe>` sandboxes (`ipc.attachIframe` requires `allow-scripts` and rejects both), and never grant `hostService` to a plugin.
