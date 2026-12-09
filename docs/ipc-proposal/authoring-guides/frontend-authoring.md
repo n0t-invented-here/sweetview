@@ -136,6 +136,8 @@ async function uploadBrowserFile(file: File, signal: AbortSignal, onProgress?: (
 }
 ```
 
+A stream moves at most 1 MiB per round trip (its fixed window), so over a WAN an upload or download runs at roughly 0.5–1 MiB per RTT: about 5–10 MiB/s at 100 ms, half that at 200 ms. That is plenty for documents and media; for multi-gigabyte transfers to a cloud server, have the backend hand out a presigned object-storage URL and upload to it directly.
+
 ### Large Media (`<video>`, `<audio>`, `<img>`, PDFs)
 Never buffer large media into RAM via `new Blob(chunks)`. Request an authorized, Range-seekable URL (served from an isolated media origin) and, if the element reports an error, fetch a fresh URL and resume where it stopped (a signed URL can expire during a long session, which shows up as an `error` on the next seek):
 
@@ -195,7 +197,7 @@ function HandleVideo({ handle }: { handle: ResourceHandle }) {
 }
 ```
 
-For canvas or WebGL (`drawImage`), pdf.js, or a `fetch` with a `Range` header, the media origin must send CORS headers for your page: the desktop shell does this for its own origin (and its default CSP already allows `img-src`, `media-src` and `connect-src` to its media origin), and a server lists your app origin in `allowOrigins` (`startDevMediaServer` in the backend guide's §5 Stage 1, or `createMediaRouter`). Then set `crossOrigin="anonymous"` on the `<img>` or `<video>`.
+For canvas or WebGL (`drawImage`), pdf.js, or a `fetch` with a `Range` header, the media origin must send CORS headers for your page: the desktop shell does this for its own origin (and its default CSP already allows `img-src`, `media-src` and `connect-src` to its media origin), and a server lists your app origin in `allowOrigins` (`startDevMediaServer` in the backend guide's §5 Stage 1, or `createMediaRouter`; it also answers the preflight that a suffix `Range: bytes=-n` needs). Then set `crossOrigin="anonymous"` on the `<img>` or `<video>`. Show an inline PDF in an `<iframe src={url}>`, which the desktop shell's default CSP allows for its media origin (`<object>`/`<embed>` additionally need `ui.csp.objectSrc`, backend guide §5 Stage 3); fullscreen on a `<video>` works in the shell out of the box.
 
 ### Typed Progress & Token Feeds (NDJSON over a Stream)
 A request-scoped typed feed, such as one summary's LLM tokens or one job's progress, is a server-to-client byte stream of UTF-8 **NDJSON** lines (the backend guide §3 shows the server side). It inherits everything a stream has: the caller's auth, credit (a slow reader pauses the server's generator), and cancellation (breaking out or aborting stops it). Use signals for feeds that many views share (presence, list changes; the server emits presence departures from its router's `onConnectionClosed` hook):
@@ -227,7 +229,7 @@ export async function* summarizeList(listId: string, signal: AbortSignal): Async
 // Usage: for await (const ev of summarizeList(listId, ac.signal)) if (ev.kind === 'token') setText((t) => t + ev.text);
 ```
 
-For large **non-media** downloads (`.zip`, `.docx`), let the storage driver's `getResourceUrl` return a download URL (`signUrl(target, { download: { filename } })` on the host, served as an `attachment`) and open it with `<a href={url} download>`, or stream `files.readStream` into a `WritableStream` with `downloadTo` above.
+For large **non-media** downloads (`.zip`, `.docx`), let the storage driver's `getResourceUrl` return a download URL (`signUrl(target, { download: { filename } })` on the host, served as an `attachment`) and open it with `<a href={url} download>`, or stream `files.readStream` into a `WritableStream` with `downloadTo` above. The same `<a download>` works in the desktop shell, which saves a media-origin download URL through the native Save dialog instead of navigating to it.
 
 ---
 
@@ -564,7 +566,7 @@ A `ResourceHandle` (picked or dropped) is valid only for the user who got it and
 ## 8. Windows, Dialogs, Iframes & Hybrid Mode
 
 ### Reactive `endpoint` & Race-Free Modal Dialog Results
-Read the current view identity via `const ep = useEndpoint(ipc)` (e.g., `ep?.viewKind === 'dialog'`). To open a dialog and await its result without lost-wakeup races — the host retains the dialog's terminal result idempotently for its authorized opener until the opener view closes (so reconnects or retries after first read still succeed cleanly):
+`openQuickAdd` below opens a dialog view and awaits its result, falling back to an in-page modal where the host cannot open views (a browser). There is no lost-wakeup race: the host keeps the dialog's result for the view that opened it until that view closes, so a dialog that closes before `awaitViewClosed` is even sent is never missed, and calling `awaitViewClosed` again (for example after a reconnect dropped the first reply) returns the same result. Inside the dialog, `useEndpoint(ipc)?.viewKind === 'dialog'` tells the page it is running as one:
 
 ```ts
 import { hostService } from '@mrowr/desktop-common-ipc';
@@ -583,62 +585,25 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), wait for `session.ready` so the first mount already carries the real principal, and key the plugin by `resolved.href` and the current principal (a URL change or account switch gets a fresh plugin, with a fresh grant, stopped state and reload budget), and its `<iframe>` by a remount counter for plugin self-navigation. Use `sandbox="allow-scripts"` (add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` if the plugin needs them), but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. **List the plugin origin in your page's CSP `frame-src`** (required inside the desktop shell, whose default CSP blocks other frames: `ui: { dir, csp: { frameSrc: ['https://plugins.example.com'] } }`, backend guide §5 Stage 3; and recommended on the web, so a redirect can never swap in another origin before the handshake). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and keeps its init listener until teardown, so same-nonce retries are ignored and a navigated or reloaded child (new nonce) detaches the grant. It tears down the grant on `pagehide`/navigation/unmount/principal change or the plugin's own `close()` and reports why through `onDetached`, one of four `IframeDetachReason`s: `'reloaded'` means the plugin reloaded or navigated itself (`PluginFrame` remounts it, but stops after 3 reloads within 10 s so a plugin stuck in a reload loop cannot spin forever); `'closed'` means it closed on purpose or your own render removed the `<iframe>` (no remount); `'sessionChanged'` means the account switched or the session was revoked (the plugin's key includes the principal, so `PluginFrame` already remounts it under the new one); `'stopped'` means the plugin cannot continue (your app's connection ended for good, or the plugin broke the protocol), so `PluginFrame` shows a stopped state with a reload button. It enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection (`hostService` is never grantable), with a fair share per plugin (32 calls, 4 streams, 64 subscriptions at once; more simply wait in the plugin's own client) so a busy plugin never starves your app. **Grants are member-level, not per-topic:** an allowed signal can be subscribed with any topic your server's `onSubscribe` accepts for the *parent's* signed-in user (and an allowed call takes any input), so a plugin can reach everything that user can reach through those members. Grant only members whose full scope you are willing to share. Inside the desktop shell, links and `window.open` (including a plugin's, with `allow-popups`) never open app windows or navigate the app away: `https:` targets open in the system browser, and app views open only through `host.openView`. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete, and **plugins must be single-page apps** (client-side routing only): a full navigation inside the iframe detaches the grant, and `PluginFrame` remounts the plugin at `src`:
+Embed a plugin with **`<IpcIframe>`** from `@mrowr/desktop-common-ipc/react` (the low-level `ipc.attachIframe(el, { allow, onDetached })` is still there if you need it). It does all the bookkeeping:
+- **Origin check during render:** it throws unless `src` resolves to `origin`, an approved origin distinct from your page's, before any `<iframe>` exists. Plugin origins must be `https:` (or `http:` in dev) so the origin is concrete.
+- **Principal:** it renders nothing until `session.ready`, so the plugin's first mount already runs under the real principal, and it mounts a fresh plugin (fresh grant, no stopped state, full reload budget) whenever `src` or the signed-in account changes.
+- **Detach reasons** (`IframeDetachReason`): `'reloaded'` means the plugin reloaded or navigated itself, so it is remounted with a fresh grant, but a 4th reload within 10 s stops it so a reload loop cannot spin forever; `'closed'` means it closed on purpose or your own render removed it (no remount); `'sessionChanged'` means the account switched or the session was revoked (remounted under the new account); `'stopped'` means it cannot continue (your app's connection ended for good, or the plugin broke the protocol), so it shows a stopped state with a reload button (replace it with `renderStopped`).
+
+The sandbox defaults to `sandbox="allow-scripts"`. Add `allow-forms`, `allow-popups`, `allow-modals` or `allow-downloads` through the `sandbox` prop if the plugin needs them, but never `allow-same-origin` or any `allow-top-navigation*` token, which `ipc.attachIframe` rejects. **List the plugin origin in your page's CSP `frame-src`**: it is required inside the desktop shell, whose default CSP blocks other frames (`ui: { dir, csp: { frameSrc: ['https://plugins.example.com'] } }`, backend guide §5 Stage 3), and recommended on the web, so a redirect can never swap in another origin before the handshake.
+
+The library accepts the plugin's one-time `MessagePort` only from that `<iframe>`, enforces the allowlist in the parent as VS Code webviews do, and relays allowed operations through your app's own connection (`hostService` is never grantable), with a fair share per plugin (32 calls, 4 streams and 64 subscriptions at once; more simply wait in the plugin's own client), so a busy plugin never starves your app. **Grants are member-level, not per-topic:** an allowed signal can be subscribed with any topic your server's `onSubscribe` accepts for the *parent's* signed-in user (and an allowed call takes any input), so a plugin can reach everything that user can reach through those members. Grant only members whose full scope you are willing to share. Inside the desktop shell, links and `window.open` (including a plugin's, with `allow-popups`) never open app windows or navigate the app away: `https:` targets open in the system browser, and app views open only through `host.openView`. **Plugins must be single-page apps** (client-side routing only): a full navigation inside the iframe detaches the grant, and `<IpcIframe>` remounts the plugin at `src`:
 
 ```tsx
-import { useEffect, useRef, useState } from 'react';
 import { allowService } from '@mrowr/desktop-common-ipc';
-import { useSession } from '@mrowr/desktop-common-ipc/react';
+import { IpcIframe } from '@mrowr/desktop-common-ipc/react';
 import { todosService } from '@my-app/todos-contract';
 import { ipc } from '@/ipc';
 
-export function PluginFrame({ src, pluginOrigin }: { src: string; pluginOrigin: string }) {
-  const { ready, current: principal } = useSession(ipc);
-  const resolved = new URL(src, window.location.href);
-  if (resolved.origin === window.location.origin || resolved.origin !== pluginOrigin) {
-    throw new Error('Plugin iframe must use an approved distinct origin.');
-  }
-  if (!ready) return null;
-  // Grants detach on account switch/revocation. Keying on the URL and principal remounts a fresh plugin, which also
-  // resets its stopped state and reload budget.
-  return <PluginHost key={`${resolved.href}|${principal?.tenantId ?? ''}|${principal?.userId ?? ''}`} href={resolved.href} />;
-}
+const todoGrant = [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })];
 
-function PluginHost({ href }: { href: string }) {
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const reloads = useRef<number[]>([]); // timestamps of recent self-reloads
-  const [remounts, setRemounts] = useState(0);
-  const [stopped, setStopped] = useState(false);
-
-  useEffect(() => {
-    if (stopped || !iframeRef.current) return;
-    return ipc.attachIframe(iframeRef.current, {
-      allow: [allowService(todosService, { calls: ['listLists', 'listItems'], signals: ['listChanged'] })],
-      onDetached: (reason) => {
-        // The plugin reloaded or navigated itself: remount so it gets a fresh grant instead of dying silently
-        if (reason === 'reloaded') {
-          const now = Date.now();
-          reloads.current = [...reloads.current.filter((t) => now - t < 10_000), now];
-          // A plugin that keeps reloading itself (4th time within 10 s) is stopped instead of remounted forever
-          if (reloads.current.length > 3) setStopped(true);
-          else setRemounts((n) => n + 1);
-        }
-        // The app's own connection ended for good, or the plugin broke the protocol: show it as stopped, not as a dead frame
-        else if (reason === 'stopped') setStopped(true);
-        // 'closed': the plugin closed itself on purpose (no remount loop). 'sessionChanged': PluginFrame's key remounts it.
-      },
-    });
-  }, [remounts, stopped]);
-
-  if (stopped) {
-    const reload = () => { reloads.current = []; setStopped(false); setRemounts((n) => n + 1); };
-    return (
-      <p role="alert">
-        This plugin stopped. <button onClick={reload}>Reload plugin</button>
-      </p>
-    );
-  }
-  return <iframe key={remounts} ref={iframeRef} src={href} sandbox="allow-scripts" />;
+export function TodoPlugin({ src }: { src: string }) {
+  return <IpcIframe ipc={ipc} src={src} origin="https://plugins.example.com" allow={todoGrant} title="Todo plugin" />;
 }
 ```
 
@@ -777,5 +742,6 @@ test('feature bindings run against the in-memory router', async () => {
 - **DO** call `lifecycle.ready()` on root mount (above `AuthGate`), never persist a `ResourceHandle`, wait for `session.ready` before showing login UI, and validate deep-link routes before `navigate()`.
 - **DO** sign out with `session.signOut()` (after dropping the token) instead of keeping your own "signing out" state; it shows the signed-out UI at once, even offline.
 - **DO NOT** install or import transport/webview packages (`@mrowr/desktop-common-ipc-ws`, `@mrowr/desktop-common-ipc-webview`) in frontend code, or sniff shell globals (`window.__...`, `navigator.userAgent`).
+- **DO** embed plugins with `<IpcIframe>` (it handles the origin check, `session.ready`, remounts and the stopped state) and list each plugin origin in your CSP `frame-src`.
 - **DO NOT** pass `allow-same-origin` or `allow-top-navigation*` on plugin `<iframe>` sandboxes (`ipc.attachIframe` requires `allow-scripts` and rejects both), and never grant `hostService` to a plugin.
 - **DO NOT** redirect `FORBIDDEN` to `/login`, or call `e.preventDefault()` in `beforeunload` when `capabilities.has(hostService, 'beforeClose')` is `true`.

@@ -140,7 +140,7 @@ import { z } from 'zod';
 export const authService = defineService('auth', {
   version: 1,
   errors: {
-    INVALID_CREDENTIALS: z.object({}), // wrong email or password: a domain error, not the connection's UNAUTHENTICATED
+    INVALID_CREDENTIALS: z.object({}), // a unit error (no details); wrong email or password, not the connection's UNAUTHENTICATED
   },
   calls: {
     signIn:  { input: z.object({ email: t.string({ minChars: 3 }), password: t.string({ minChars: 8 }) }), output: z.object({ token: z.string() }) },
@@ -208,9 +208,8 @@ export function makeTodosService(repo: TodoRepo, logger: Logger) {
       async createList({ name }, ctx) {
         const { tenantId, userId } = ctx.auth.require();
         const res = await repo.createListAtomic(tenantId, userId, name, 100);
-        if (res.kind === 'limit_reached') {
-          throw new RpcError('LIST_LIMIT_REACHED', 'Maximum of 100 lists.', { details: { max: 100 } });
-        }
+        // ctx.error is typed by the contract: the code must be one of todosService's errors, with its exact details
+        if (res.kind === 'limit_reached') throw ctx.error('LIST_LIMIT_REACHED', 'Maximum of 100 lists.', { max: 100 });
         // Scoped to authorized user so private lists never leak to other tenant members
         await ctx
           .emitTo(Target.user(userId), 'listAdded', {}, { list: res.list })
@@ -306,7 +305,8 @@ export function makeFilesService(storage: StorageDriver) {
             await writer.write(chunk, { signal: ctx.signal });
             bytesWritten += chunk.byteLength;
           }
-          // `commit` atomically re-verifies the handle's `(tenantId, userId)` write grant before publishing
+          // `openStagedWrite` checked the handle's owner when it opened; `commit` publishes the staged bytes atomically
+          // (a temp file + rename in `createLocalStorage`, §5; a completed multipart upload on S3)
           const { sha256 } = await writer.commit({ signal: ctx.signal });
           return { bytesWritten, sha256 };
         } catch (err) {
@@ -324,16 +324,16 @@ export function makeFilesService(storage: StorageDriver) {
 
 ```ts
 // packages/core/src/services/auth.ts
-import { createService, RpcError } from '@mrowr/desktop-common-ipc';
+import { createService } from '@mrowr/desktop-common-ipc';
 import { authService } from '@my-app/auth-contract';
 import type { AuthDriver } from '../deps';
 
 export function makeAuthService(driver: AuthDriver) {
   return createService(authService, {
     calls: {
-      async signIn({ email, password }) {
+      async signIn({ email, password }, ctx) {
         const s = await driver.signIn(email, password);
-        if (!s) throw new RpcError('INVALID_CREDENTIALS', 'Wrong email or password.');
+        if (!s) throw ctx.error('INVALID_CREDENTIALS', 'Wrong email or password.'); // a unit error: no details
         return { token: s.token };
       },
       // Called on the client's anonymous connection, so revoking the session never closes the caller itself.
@@ -380,7 +380,7 @@ export function makeAssistantService(repo: TodoRepo, llm: TokenSource) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). Outside a handler, a `Target`, `router.emit` or `callClient` without `{ tenantId }` means the desktop's `'local'` tenant; once a router has welcomed any other tenant (SaaS), omitting it rejects with `INVALID_INPUT` instead of silently reaching nobody, so multi-tenant servers always pass `{ tenantId }`. `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
 
 ```ts
 // packages/core/src/reverse-calls.ts
@@ -396,6 +396,8 @@ export async function onMenuSave(router: Router, userId: string): Promise<boolea
   }
 }
 
+// `Target.window` asks only views connected as `userId` (anonymous views are skipped), which is why the desktop shell
+// signs every app view in as 'local' (§5 Stage 3): a close guard in a view nobody can target would never be asked.
 export async function canCloseWindow(router: Router, userId: string, windowId: string) {
   const results = await router.callClients(Target.window(userId, windowId), hostService, 'beforeClose', {}, { timeoutMs: 3_000 });
   if (results.length === 0) return { allow: false, reasons: ['Window views unavailable'] }; // fail CLOSED
@@ -442,7 +444,7 @@ import { makeTodosService } from './services/todos';
 export function buildAppRouter(deps: AppDeps) {
   return createRouter({
     authenticate: deps.authenticate, // returns a principal object, Principal.anonymous(), or null (reject)
-    logger: deps.logger, // router warnings/errors (failed authenticate, 'local'-tenant warning); default: console
+    logger: deps.logger, // router warnings/errors (failed authenticate, stalled cancelled handlers); default: console
     onInternalError(err, meta, ctx) {
       const ref = crypto.randomUUID();
       deps.logger.error({ err, meta, ref, endpoint: ctx.endpoint }, 'Unhandled IPC error');
@@ -472,6 +474,7 @@ The files service (§3) calls a `StorageDriver`. On the dev server and in the de
 
 ```ts
 // packages/local-storage/src/index.ts
+import { mkdir } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { RpcError, type AuthInfo, type ResourceHandle } from '@mrowr/desktop-common-ipc';
 import { mediaContentTypeForPath, type FileGrants, type GrantOwner, type SignUrlOptions } from '@mrowr/desktop-common-ipc/host';
@@ -487,13 +490,14 @@ interface Pickers {
 export function createLocalStorage(opts: {
   grants: Pick<FileGrants, 'mint' | 'resolve'>;                              // createFileGrants() (dev) or shell.dialogs (desktop)
   signUrl(handle: ResourceHandle, path: string, how: SignUrlOptions): string; // a MediaOrigin.signUrl call with a root or grant target
-  uploadDir: string;                                                          // where createUploadHandle puts new files
+  uploadDir: string;                                                          // where createUploadHandle puts new files (created if missing)
   pickers?: Pickers;                                                          // shell.dialogs; omit on the dev server
 }): StorageDriver {
   const { grants, signUrl, uploadDir, pickers } = opts;
+  // Grants belong to a signed-in user, with or without a tenant (GrantOwner.tenantId may be null)
   const ownerOf = (auth: AuthInfo): GrantOwner => {
-    const { tenantId, userId } = auth.require();
-    return { tenantId, userId };
+    if (auth.userId === null) throw new RpcError('UNAUTHENTICATED', 'Sign in required.');
+    return { tenantId: auth.tenantId, userId: auth.userId };
   };
   // An unknown, evicted or another user's handle is NOT_FOUND
   const pathOf = (auth: AuthInfo, handle: ResourceHandle): string => {
@@ -505,7 +509,11 @@ export function createLocalStorage(opts: {
     pickFile: pickers && ((input, ctx) => pickers.pickFiles({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     pickSaveFile: pickers && ((input, ctx) => pickers.pickSavePath({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     async createUploadHandle(auth, filename) {
-      const [handle] = grants.mint([join(uploadDir, `${crypto.randomUUID()}-${basename(filename)}`)], ownerOf(auth));
+      const owner = ownerOf(auth);
+      // One fresh folder per upload (creating `uploadDir` too on first use), so the file keeps its own name
+      const dir = join(uploadDir, crypto.randomUUID());
+      await mkdir(dir, { recursive: true });
+      const [handle] = grants.mint([join(dir, basename(filename))], owner);
       return handle;
     },
     readText: async (auth, handle, o) => readTextFile(pathOf(auth, handle), o), // PAYLOAD_TOO_LARGE above maxBytes, before reading
@@ -582,6 +590,8 @@ Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6)
 - **`sessionId`**: `router.revokeSessions({ userId, sessionId }, reason)` closes just that session's connections (Socket.IO's `session:<id>` room), so signing out one browser leaves the user's other devices signed in. Omit `sessionId` to drop every session of the user (password change, account lock). Call it wherever a credential dies early: the logout route below, `auth.signOut` (§3) and admin/webhook revocations.
 
 A third server-only field, **`claims`** (any JSON values), carries app-defined facts from the credential, such as a plan or scopes, which handlers and middleware read as `ctx.auth.claims` without querying the session store on every call.
+
+> **Run one replica (v0.1).** The router keeps connections, subscriptions and revocations in memory, so `emit`, `emitTo`, `revokeSessions`, `revokeSubscriptions` and `callClient` reach only the connections on the replica that runs them. Deploy a single server replica, or sticky routing plus your own cross-replica fan-out of those calls; a multi-replica broker is deferred past v0.1.
 
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
@@ -660,7 +670,7 @@ Bun.serve({
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin`, `window.open` opens `https:` links in the system browser and nothing else, and permission requests (camera, notifications, …) are denied by default.
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and permission requests are denied except fullscreen (a `<video>`'s fullscreen button) and clipboard writes; grant more with `permissions` (e.g. `permissions: ['media']` for camera and microphone). A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a download. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
 
 > **Runtime note:** `apps/desktop` runs on whatever JS runtime the desktop shell provides. If the shell is **Electron**, its main process is **Node**, not Bun, so `@my-app/core` must not import Bun-only modules directly: keep `bun:sqlite` (and similar) behind your repository and driver factories (`createSqliteTodoRepo` can pick `bun:sqlite` under Bun and a Node SQLite driver under Electron). The router itself runs unchanged on both.
 
@@ -676,7 +686,8 @@ const shell = createDesktopShell({
   // Packaged: the built UI, served from the app's own scheme with SPA fallback and a default CSP that fits a stock Vite
   // build: scripts only from the app ('self', no inline script), inline styles and data:/blob: images, fonts and workers
   // allowed, media, fetch and frames from shell.mediaOrigin, and no other origin reachable. `csp` ADDS sources to the
-  // defaults (script-src stays 'self'), here a hybrid cloud peer and a plugin origin. Dev: the Vite server on loopback,
+  // defaults (connectSrc, frameSrc, imgSrc, mediaSrc, fontSrc, styleSrc, objectSrc; script-src stays 'self' apart from an
+  // opt-in wasmUnsafeEval), here a hybrid cloud peer and a plugin origin. Dev: the Vite server on loopback,
   // shown at once so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
   ui: process.env.DEV_UI_URL
     ? { devUrl: process.env.DEV_UI_URL }
@@ -685,7 +696,8 @@ const shell = createDesktopShell({
 });
 
 const router = buildAppRouter({
-  // Runs on top-level views (attached iframes inherit attenuated grants from their parent session)
+  // Runs on top-level views (attached iframes inherit attenuated grants from their parent session). Every app view is
+  // signed in as 'local' (never anonymous), so `canCloseWindow(router, 'local', …)` reaches every close guard.
   authenticate: async (authCtx) =>
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
@@ -694,7 +706,7 @@ const router = buildAppRouter({
   storage: createLocalStorage({
     grants: shell.dialogs,
     pickers: shell.dialogs,
-    uploadDir: shell.paths.appData('uploads'),
+    uploadDir: shell.paths.appData('uploads'), // created by createLocalStorage on the first upload
     signUrl: (handle, _path, how) => shell.mediaOrigin.signUrl({ grant: handle }, how), // valid as long as the grant
   }),
   logger: shell.logger,
@@ -703,9 +715,10 @@ const router = buildAppRouter({
 
 shell.mountIpc(router); // native in-process binding into main frame of shell.appOrigin (zero TCP)
 
-// Wire native window close & menu Save directly to fail-closed reverse calls
-// On `{ allow: false, reasons }`, the shell presents a native "Close anyway?" confirm listing `reasons`;
-// a callback that throws or rejects counts as `{ allow: false }` (fail closed). Quitting (macOS Cmd+Q) asks every window.
+// Wire native window close & menu Save directly to fail-closed reverse calls.
+// On `{ allow: false, reasons }` the shell shows a native "Close anyway?" confirm listing `reasons`: Close anyway closes
+// the window, Cancel keeps it open. A callback that throws or rejects counts as `{ allow: false }` (fail closed).
+// Quitting (macOS Cmd+Q) asks every window in turn, and Cancel on any confirm aborts the quit.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
@@ -790,7 +803,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** return `expiresAt` (epoch ms, the session's absolute expiry) from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
-- **DO** report a failed sign-in as a domain error (`INVALID_CREDENTIALS`), never `UNAUTHENTICATED`, which the client treats as "this connection is not signed in".
+- **DO** report a failed sign-in as a domain error (`INVALID_CREDENTIALS`), never `UNAUTHENTICATED`, which the client treats as "this connection is not signed in", and build domain errors with `ctx.error(code, message, details?)`, which the contract types (a wrong code or wrong `details` does not compile).
+- **DO** run a single server replica in v0.1 (or sticky routing plus your own fan-out), and pass `{ tenantId }` to every out-of-handler `router.emit`, `emitTo`, `callClient` and `callClients` on a multi-tenant server.
 - **DO** wait for delivery in tests with `await pair.flush()` (on the subscriber's pair) before asserting on received signals.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
