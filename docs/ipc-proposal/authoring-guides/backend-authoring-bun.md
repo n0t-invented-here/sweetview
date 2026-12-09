@@ -17,6 +17,7 @@ packages/
   files-contract/     # @my-app/files-contract     — independent files service contract (no I/O)
   assistant-contract/ # @my-app/assistant-contract — independent assistant (LLM summary) contract (no I/O)
   core/            # @my-app/core — pure domain services & router composition (no WS, no shell)
+  local-storage/   # @my-app/local-storage — node:fs storage driver for the dev server & the desktop shell (§5)
 apps/
   web/             # Vite frontend (depends ONLY on @mrowr/desktop-common-ipc + feature contracts)
   server/          # Bun WS server for localhost & SaaS (@mrowr/desktop-common-ipc-ws)
@@ -112,6 +113,11 @@ export const filesService = defineService('files', {
       input: z.object({ accept: z.array(z.string()).optional(), multiple: z.boolean().default(false) }),
       output: z.object({ cancelled: z.boolean(), handles: z.array(ResourceHandle) }),
     },
+    pickSaveFile: {
+      optionalCapability: true, // desktop: the native Save dialog; returns a writable handle for `writeStream`
+      input: z.object({ suggestedName: z.string().optional() }),
+      output: z.object({ cancelled: z.boolean(), handle: ResourceHandle.optional() }),
+    },
     createUploadHandle: {
       input: z.object({ filename: t.string({ minChars: 1 }), contentType: z.string().optional() }),
       output: z.object({ handle: ResourceHandle }),
@@ -133,9 +139,13 @@ import { z } from 'zod';
 
 export const authService = defineService('auth', {
   version: 1,
+  errors: {
+    INVALID_CREDENTIALS: z.object({}), // wrong email or password: a domain error, not the connection's UNAUTHENTICATED
+  },
   calls: {
     signIn:  { input: z.object({ email: t.string({ minChars: 3 }), password: t.string({ minChars: 8 }) }), output: z.object({ token: z.string() }) },
-    signOut: {},
+    // Ends the token's server-side session, like an OAuth token revocation. Sent after the client's `session.signOut()`.
+    signOut: { input: z.object({ token: z.string() }) },
   },
 });
 ```
@@ -257,11 +267,13 @@ export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
     // Capability policy only (CAPABILITY_UNAVAILABLE); auth stays in middleware, plugin iframes are limited by the parent's `allowService`
     canAccess(member, session) {
-      return member === 'pickFile' ? session.endpoint.viewKind !== 'dialog' : true;
+      return member === 'pickFile' || member === 'pickSaveFile' ? session.endpoint.viewKind !== 'dialog' : true;
     },
 
     calls: {
+      // Native pickers exist only where the driver has them (the desktop shell); elsewhere they are not advertised
       pickFile: storage.pickFile ? (input, ctx) => storage.pickFile!(input, ctx) : undefined,
+      pickSaveFile: storage.pickSaveFile ? (input, ctx) => storage.pickSaveFile!(input, ctx) : undefined,
       createUploadHandle: async ({ filename, contentType }, ctx) => ({
         handle: await storage.createUploadHandle(ctx.auth, filename, contentType),
       }),
@@ -308,7 +320,7 @@ export function makeFilesService(storage: StorageDriver) {
 ```
 
 ### Auth Service (Token Sign-In & Sign-Out)
-`authenticate()` (§5) can put a server-only `sessionId` on the principal, which handlers read as `ctx.auth.sessionId` (it is never sent to the client). Token sign-out ends that one session; the calling tab then reconnects with `session.reauthenticate()` (frontend guide §6):
+`authenticate()` (§5) can put server-only fields on the principal, which handlers read from `ctx.auth` and which are never sent to the client: `sessionId` (`ctx.auth.sessionId`), `expiresAt`, and app-defined `claims` (`ctx.auth.claims`, any JSON values, e.g. `{ plan: 'pro' }`; Socket.IO's `socket.data`). A wrong password is the domain error `INVALID_CREDENTIALS`, never `UNAUTHENTICATED`, which means "this connection is not signed in". The client signs out locally first with `session.signOut()` and then sends `auth.signOut({ token })` on its new anonymous connection (frontend guide §6), so the server ends that session and closes any connection still using it:
 
 ```ts
 // packages/core/src/services/auth.ts
@@ -321,12 +333,13 @@ export function makeAuthService(driver: AuthDriver) {
     calls: {
       async signIn({ email, password }) {
         const s = await driver.signIn(email, password);
-        if (!s) throw new RpcError('UNAUTHENTICATED', 'Wrong email or password.');
+        if (!s) throw new RpcError('INVALID_CREDENTIALS', 'Wrong email or password.');
         return { token: s.token };
       },
-      // No `revokeSessions` here: it would close this very connection before the reply is delivered.
-      async signOut(_input, ctx) {
-        if (ctx.auth.sessionId) await driver.signOut(ctx.auth.sessionId);
+      // Called on the client's anonymous connection, so revoking the session never closes the caller itself.
+      async signOut({ token }, ctx) {
+        const ended = await driver.signOut(token); // { userId, sessionId } of the session it ended, or null
+        if (ended) await ctx.router.revokeSessions({ userId: ended.userId, sessionId: ended.sessionId }, 'Signed out');
       },
     },
   });
@@ -413,7 +426,7 @@ export const editorService = defineService('editor', {
 });
 ```
 
-Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item (through your shell runtime's own menu API) to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' }, { timeoutMs: 10_000 })`, handling `NO_HANDLER` as `onMenuSave` does.
+Register it like any service (`.register(createService(editorService, {}))`; there is nothing to implement server-side), let the view answer with `ipc.use(editorService).handle.exportRequested(...)`, and wire a custom menu item to `router.callClient(Target.activePrimary('local'), editorService, 'exportRequested', { format: 'pdf' }, { timeoutMs: 10_000 })`, handling `NO_HANDLER` as `onMenuSave` does. The reference desktop shell owns the default application menu (standard app, Edit, View and Window menus, plus File → Save wired to `shell.onMenuSave`). To add items, take a copy of that template from the runtime subpath (on Electron, `menuTemplateOf(shell)` from `@mrowr/desktop-common-ipc-webview/electron`), append yours and set it with the runtime's menu API, so Save keeps working. The same subpath has `nativeWindowOf(shell, windowId)` and `onWindowCreated(shell, cb)` for anything else that needs the native window.
 
 Compose any combination of core services, host adapters, or dynamic plugins via `.register(...)` (duplicate service names throw immediately at startup):
 
@@ -454,22 +467,81 @@ export function buildAppRouter(deps: AppDeps) {
 
 ## 5. Three Deployment Targets — Same Router, Zero Handler Changes
 
+### Local File Storage (Stages 1 and 3)
+The files service (§3) calls a `StorageDriver`. On the dev server and in the desktop shell, both backed by local files, one driver serves both: every call resolves the caller's `ResourceHandle` through the **one** grant registry (`resolve` checks the owner, so a handle from another user is simply not found), and `getResourceUrl` signs a URL on the isolated media origin with `MediaOrigin.signUrl`. The dev server passes a plain `createFileGrants()` and signs root URLs inside its workspace; the desktop shell passes `shell.dialogs` (its `FileGrants`, which also mints picked and dropped files) and signs grant URLs, which live as long as the grant:
+
+```ts
+// packages/local-storage/src/index.ts
+import { basename, join } from 'node:path';
+import { RpcError, type AuthInfo, type ResourceHandle } from '@mrowr/desktop-common-ipc';
+import { mediaContentTypeForPath, type FileGrants, type GrantOwner, type SignUrlOptions } from '@mrowr/desktop-common-ipc/host';
+import type { StorageDriver } from '@my-app/core';
+import { openFileReader, openStagedFile, readTextFile } from './file-io'; // plain node:fs reads; temp file + rename writes
+
+/** Native pickers (desktop only): `shell.dialogs` has exactly these. */
+interface Pickers {
+  pickFiles(opts: { accept?: readonly string[]; multiple: boolean; windowId: string }, owner: GrantOwner): Promise<{ cancelled: boolean; handles: ResourceHandle[] }>;
+  pickSavePath(opts: { suggestedName?: string; windowId: string }, owner: GrantOwner): Promise<{ cancelled: boolean; handle?: ResourceHandle }>;
+}
+
+export function createLocalStorage(opts: {
+  grants: Pick<FileGrants, 'mint' | 'resolve'>;                              // createFileGrants() (dev) or shell.dialogs (desktop)
+  signUrl(handle: ResourceHandle, path: string, how: SignUrlOptions): string; // a MediaOrigin.signUrl call with a root or grant target
+  uploadDir: string;                                                          // where createUploadHandle puts new files
+  pickers?: Pickers;                                                          // shell.dialogs; omit on the dev server
+}): StorageDriver {
+  const { grants, signUrl, uploadDir, pickers } = opts;
+  const ownerOf = (auth: AuthInfo): GrantOwner => {
+    const { tenantId, userId } = auth.require();
+    return { tenantId, userId };
+  };
+  // An unknown, evicted or another user's handle is NOT_FOUND
+  const pathOf = (auth: AuthInfo, handle: ResourceHandle): string => {
+    const path = grants.resolve(handle, ownerOf(auth));
+    if (path === null) throw new RpcError('NOT_FOUND', 'File not found.');
+    return path;
+  };
+  return {
+    pickFile: pickers && ((input, ctx) => pickers.pickFiles({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
+    pickSaveFile: pickers && ((input, ctx) => pickers.pickSavePath({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
+    async createUploadHandle(auth, filename) {
+      const [handle] = grants.mint([join(uploadDir, `${crypto.randomUUID()}-${basename(filename)}`)], ownerOf(auth));
+      return handle;
+    },
+    readText: async (auth, handle, o) => readTextFile(pathOf(auth, handle), o), // PAYLOAD_TOO_LARGE above maxBytes, before reading
+    openReadStream: async (auth, handle, o) => openFileReader(pathOf(auth, handle), o),
+    openStagedWrite: async (auth, handle) => openStagedFile(pathOf(auth, handle)),
+    async issueIsolatedResourceUrl(auth, handle) {
+      const path = pathOf(auth, handle);
+      const contentType = mediaContentTypeForPath(path); // an allowlisted inline type, or null: serve it as a download
+      return { url: signUrl(handle, path, contentType ? { contentType } : { download: { filename: basename(path) } }) };
+    },
+  };
+}
+```
+
 ### Stage 1: Localhost Dev (`apps/server/src/dev.ts` — Bun on `127.0.0.1`)
+> **Development only.** Stage 1 signs every connection in as one fixed dev principal, keeps its media signing secret in a local file and serves no TLS. It binds loopback only; never expose it to a network or deploy it.
+
 ```ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { relative } from 'node:path';
+import { createFileGrants } from '@mrowr/desktop-common-ipc/host';
 import { createBunWsHandler } from '@mrowr/desktop-common-ipc-ws/bun';
 import { startDevMediaServer } from '@mrowr/desktop-common-ipc-ws/dev';
 import { buildAppRouter } from '@my-app/core';
+import { createLocalStorage } from '@my-app/local-storage';
 
 // A random signing secret per checkout, persisted so signed media URLs stay valid across `bun --watch` restarts
 // (add `.dev-media-secret` to .gitignore; never ship a hard-coded secret).
 const SECRET_FILE = '.dev-media-secret';
 if (!existsSync(SECRET_FILE)) writeFileSync(SECRET_FILE, crypto.randomUUID(), { mode: 0o600 });
-mkdirSync('./dev-workspace', { recursive: true }); // the media root must exist before it is registered
+const WORKSPACE = './dev-workspace';
+mkdirSync(WORKSPACE, { recursive: true }); // the media root must exist before it is registered
 
 // Library dev helper: starts an isolated local media server on 127.0.0.1:3001 (returns a MediaOrigin signer handle).
 // It answers only loopback `Host` headers (DNS-rebinding guard).
-const mediaServer = startDevMediaServer('./dev-workspace', {
+const mediaServer = startDevMediaServer(WORKSPACE, {
   hostname: '127.0.0.1',
   port: 3001,
   signingSecret: readFileSync(SECRET_FILE, 'utf8'),
@@ -480,7 +552,12 @@ const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
   authDriver: createDevAuthDriver(),
   todoRepo: createSqliteTodoRepo('./dev.db'),
-  storage: createScopedLocalStorage('./dev-workspace', mediaServer),
+  storage: createLocalStorage({
+    grants: createFileGrants(),
+    uploadDir: WORKSPACE,
+    // A root URL for the file's place in the registered 'workspace' root (1 h by default; VideoPlayer refreshes it)
+    signUrl: (_handle, path, how) => mediaServer.signUrl({ root: 'workspace', path: relative(WORKSPACE, path).replaceAll('\\', '/') }, how),
+  }),
   logger: console,
   llm: createModelClient(),
 });
@@ -502,7 +579,9 @@ Browsers can sign in with a token (`auth.signIn` + `authProvider`, frontend §6)
 
 **Credential lifetime:** `authenticate()` runs once per connection (and again on every reconnect), so a connection keeps the principal it authenticated with until it closes. Two server-only principal fields cover the rest, and neither is ever sent to the client:
 - **`expiresAt`** (epoch **milliseconds**): the router plainly closes the connection when the credential expires. The client reconnects, re-runs `authProvider()` and `authenticate()`, and keeps every subscription if it is still the same user; it lands signed out (`session.on.revoked`) if not. Use the **session's absolute expiry** (when the user must sign in again), not a short-lived access token's expiry, or every live connection is closed and re-authenticated every few minutes. A principal that is already expired when `authenticate()` returns it is welcomed as anonymous (with a logged warning, which also flags a value that looks like JWT seconds), so a stale credential never causes a reconnect loop.
-- **`sessionId`**: `router.revokeSessions({ userId, sessionId }, reason)` closes just that session's connections (Socket.IO's `session:<id>` room), so signing out one browser leaves the user's other devices signed in. Omit `sessionId` to drop every session of the user (password change, account lock). Call it wherever a credential dies early: the logout route below and admin/webhook revocations.
+- **`sessionId`**: `router.revokeSessions({ userId, sessionId }, reason)` closes just that session's connections (Socket.IO's `session:<id>` room), so signing out one browser leaves the user's other devices signed in. Omit `sessionId` to drop every session of the user (password change, account lock). Call it wherever a credential dies early: the logout route below, `auth.signOut` (§3) and admin/webhook revocations.
+
+A third server-only field, **`claims`** (any JSON values), carries app-defined facts from the credential, such as a plan or scopes, which handlers and middleware read as `ctx.auth.claims` without querying the session store on every call.
 
 ```ts
 import { Principal } from '@mrowr/desktop-common-ipc';
@@ -528,7 +607,8 @@ const router = buildAppRouter({
 });
 
 const wsHandler = createBunWsHandler(router, {
-  // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth
+  // For hybrid desktop+cloud apps, also allowlist packaged desktop origins alongside token auth. A packaged desktop
+  // build's origin is always `app://<appId>`, e.g. DESKTOP_ORIGINS=app://com.example.myapp
   allowedOrigins: [APP_ORIGIN, ...(process.env.DESKTOP_ORIGINS ? process.env.DESKTOP_ORIGINS.split(',') : [])],
   logger: prodLogger, // rejected-Origin warnings; default: console
 });
@@ -588,16 +668,19 @@ Bun.serve({
 // apps/desktop/src/main.ts
 import { createDesktopShell } from '@mrowr/desktop-common-ipc-webview/shell'; // the reference adapter chosen in M3a
 import { buildAppRouter, canCloseWindow, onMenuSave } from '@my-app/core';
+import { createLocalStorage } from '@my-app/local-storage';
 
 const shell = createDesktopShell({
-  appId: 'com.example.myapp',
+  appId: 'com.example.myapp', // fixes the origins: shell.appOrigin = 'app://com.example.myapp', media on 'media://com.example.myapp'
   urlScheme: 'my-app',
   // Packaged: the built UI, served from the app's own scheme with SPA fallback and a default CSP that fits a stock Vite
   // build: scripts only from the app ('self', no inline script), inline styles and data:/blob: images, fonts and workers
-  // allowed, media from shell.mediaOrigin, and no other origin reachable. Pass `csp` to replace it whole, e.g. adding
-  // `connect-src 'self' wss://api.example.com` for a hybrid cloud peer. Dev: the Vite server on loopback, shown at once
-  // so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
-  ui: process.env.DEV_UI_URL ? { devUrl: process.env.DEV_UI_URL } : { dir: './ui' },
+  // allowed, media, fetch and frames from shell.mediaOrigin, and no other origin reachable. `csp` ADDS sources to the
+  // defaults (script-src stays 'self'), here a hybrid cloud peer and a plugin origin. Dev: the Vite server on loopback,
+  // shown at once so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
+  ui: process.env.DEV_UI_URL
+    ? { devUrl: process.env.DEV_UI_URL }
+    : { dir: './ui', csp: { connectSrc: ['wss://api.example.com'], frameSrc: ['https://plugins.example.com'] } },
   window: { title: 'My App', width: 1200, height: 800, minWidth: 640, minHeight: 480 }, // the main window
 });
 
@@ -607,7 +690,13 @@ const router = buildAppRouter({
     authCtx.origin === shell.appOrigin ? { userId: 'local', tenantId: 'local', roles: ['owner'] } : null,
   authDriver: createLocalAuthDriver(),
   todoRepo: createSqliteTodoRepo(shell.paths.appData('app.db')),
-  storage: createLocalStorageWithNativePickers(shell.dialogs, shell.mediaOrigin), // shell serves mediaOrigin via native custom protocol (zero TCP)
+  // Picked, dropped and uploaded files share the shell's one FileGrants; mediaOrigin is served by its protocol handler (zero TCP)
+  storage: createLocalStorage({
+    grants: shell.dialogs,
+    pickers: shell.dialogs,
+    uploadDir: shell.paths.appData('uploads'),
+    signUrl: (handle, _path, how) => shell.mediaOrigin.signUrl({ grant: handle }, how), // valid as long as the grant
+  }),
   logger: shell.logger,
   llm: createModelClient(),
 }).register(shell.createHostService());
@@ -670,7 +759,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
     ]);
 
     const list = await tA1.createList({ name: 'Private' });
-    await router.flushSignals();
+    // The handler's emit was enqueued before its reply; flush the subscribers' pairs so delivery has run
+    await Promise.all(pairs.map((p) => p.flush()));
     expect(a2Lists).toEqual(['Private']);
     expect(chLists).toEqual([]);
 
@@ -680,7 +770,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
     await expect(tBob.on.listChanged({ listId: list.id }, () => {}).ready).rejects.toMatchObject({ code: 'FORBIDDEN' });
 
     await tA1.addItem({ listId: list.id, text: 'Secret' });
-    await router.flushSignals();
+    await Promise.all(pairs.map((p) => p.flush()));
     expect(a2Items).toEqual(['Secret']);
   } finally {
     for (const p of pairs) p.close();
@@ -700,6 +790,8 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** return `expiresAt` (epoch ms, the session's absolute expiry) from `authenticate()` for credentials that expire, and call `router.revokeSessions({ userId, sessionId })` wherever a credential dies early (logout, admin revocation), after invalidating it: a connection keeps the principal it authenticated with until it is closed.
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
+- **DO** report a failed sign-in as a domain error (`INVALID_CREDENTIALS`), never `UNAUTHENTICATED`, which the client treats as "this connection is not signed in".
+- **DO** wait for delivery in tests with `await pair.flush()` (on the subscriber's pair) before asserting on received signals.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.
 - **DO NOT** leak raw internal errors across the wire — sanitize in `onInternalError`.
