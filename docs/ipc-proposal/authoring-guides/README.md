@@ -38,7 +38,7 @@ Design-driven developer guides for a **transport-invariant, bidirectional IPC** 
 | **Core IPC + Contracts + `hostService` + Browser Client + Testing** | `@mrowr/desktop-common-ipc` | `desktop-common-ipc` | App frontend & backend |
 | **Host Utilities** (media origin `createMediaRouter` / `MediaOrigin.signUrl`, `createFileGrants`, `mediaContentTypeForPath`) | `@mrowr/desktop-common-ipc/host` (subpath, uses `node:fs`) | *(see the Rust guide)* | **Server-side storage drivers & shells only** (e.g. `@my-app/local-storage`; never frontend code) |
 | **WebSocket Server Adapter** | `@mrowr/desktop-common-ipc-ws` | `desktop-common-ipc-ws` | **HTTP/WS app server only** (`apps/server`) |
-| **Native Webview Binding** (the Bun desktop shell, on `@n1h/sweetview` + `sweetview-webview`) | `@mrowr/desktop-common-ipc-webview` (`/main` on the UI thread, `/backend` in the Worker) | `desktop-common-ipc-webview` | **Desktop/mobile shell entrypoints only** (`apps/desktop`; never imported by frontend, contract or core code) |
+| **Native Webview Binding** (the Bun desktop shell, on `@n1h/sweetview` + `sweetview-webview`) | `@mrowr/desktop-common-ipc-webview` (`/main` on the UI thread, `/backend` in the Worker, `/build` for macOS packaging) | `desktop-common-ipc-webview` | **Desktop/mobile shell entrypoints only** (`apps/desktop`; never imported by frontend, contract or core code) |
 
 *(v0.1 ships single-replica in-memory routing: run one server replica, or sticky routing plus your own cross-replica fan-out, because `emit`, `revokeSessions`, `revokeSubscriptions` and `callClient` reach only the connections on the replica that runs them. Multi-replica pub/sub brokers are deferred past v0.1.)*
 
@@ -81,7 +81,7 @@ interface AppRoute { path: string; query: string; hash: string } // `query` star
 
 interface LifecycleBridge {
   readonly state: 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'version_mismatch';
-  ready(): Promise<void>; // mount handshake (idempotent per client; waits across reconnects; rejects, pre-handled, only on closed/version_mismatch; a reauthenticate() out of closed starts a fresh one)
+  ready(): Promise<void>; // mount handshake (idempotent per client; waits across reconnects; rejects, pre-handled, only on closed/version_mismatch; a reauthenticate() or signOut() out of closed starts a fresh one)
   readonly on: {
     deepLink(cb: (route: AppRoute) => void | Promise<void>): () => void; // holds cold-start links until the first listener; listeners run one at a time
     appStateChange(cb: (s: 'active' | 'background' | 'suspended') => void): () => void;
@@ -117,4 +117,4 @@ interface EndpointBridge {
 | **2. Hosted SaaS** | Same `fallbackUrl: '/_ipc'` (`wss://` auto-resolved) | Same router behind HTTPS/WSS | Anonymous → cookie/token auth, Postgres, S3 | **0 lines** |
 | **3. Desktop / Mobile** | Host-injected native binding (**zero TCP**, `fallbackUrl` ignored, `shell.appOrigin` with path routing) | Same router via `shell.mountIpc` *(Bun desktop: in the shell's Bun `Worker`; Rust desktop & mobile)* | Local principal (or hybrid `cloudIpc`), SQLite/FS, optional `hostService` | **0 lines** |
 
-*(The Bun desktop shell has two entry files: `apps/desktop/src/main.ts` runs the native windows and the OS event loop on the main thread, and `apps/desktop/src/backend.ts` runs your router in a Bun `Worker`, where `bun:sqlite`, `Bun.file` and every other Bun API work as in Stages 1–2. Packaged UI origins are deterministic per OS: `https://<appId>.app.localhost` on Windows and `app://<appId>` on macOS. The app follows each OS's lifetime (closing the last window quits on Windows; a macOS app keeps running with no window until Cmd+Q), every quit asks your close guards first and then runs `shell.onBeforeQuit`, and a backend that fails to start or dies shows an error screen instead of leaving a hidden process behind. See the Bun backend guide, Stage 3.)*
+*(The Bun desktop shell has two entry files: `apps/desktop/src/main.ts` runs the native windows and the OS event loop on the main thread, and `apps/desktop/src/backend.ts` runs your router in a Bun `Worker`, where `bun:sqlite`, `Bun.file` and every other Bun API work as in Stages 1–2. Packaged UI origins are deterministic per OS: `https://<appId>.app.localhost` on Windows and `app://<appId>` on macOS. The app follows each OS's lifetime (closing the last window quits on Windows; a macOS app keeps running with no window until Cmd+Q), every quit asks your close guards first (closing nothing until all agree) and then runs `shell.onBeforeQuit`, native dialogs open one at a time across the app, and a backend that fails to start or dies shows an error screen instead of leaving a hidden process behind. See the Bun backend guide, Stage 3.)*

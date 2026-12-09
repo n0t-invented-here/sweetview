@@ -21,7 +21,8 @@ packages/
 apps/
   web/             # Vite frontend (depends ONLY on @mrowr/desktop-common-ipc + feature contracts)
   server/          # Bun WS server for localhost & SaaS (@mrowr/desktop-common-ipc-ws)
-  desktop/         # Desktop shell: src/main.ts (UI thread) + src/backend.ts (Bun Worker); in-process mount, zero TCP
+  desktop/         # Desktop shell: src/main.ts (UI thread) + src/backend.ts (Bun Worker); in-process mount, zero TCP;
+                   #   scripts/package-mac.ts (macOS .app bundle, §5 Stage 3)
 ```
 
 ```bash
@@ -627,10 +628,12 @@ export function createLocalStorage(opts: {
   };
   // Names from the client must be one bare path segment: never a path, '', '.', '..' or a NUL (`join(dir, '..')` would
   // point outside the folder), never a ':' (a Windows drive prefix or NTFS stream, `a:b`), and never a Windows reserved
-  // device name (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9), with or without an extension (`nul.txt` is the device too)
-  const RESERVED_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
+  // device name (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9), with or without an extension (`nul.txt` is the device too),
+  // and never ending in a dot or a space, which Windows silently strips (`foo.` would become `foo`, `CON ` the device)
+  const RESERVED_DEVICE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:[. ].*)?$/i;
   const isBareName = (name: string): boolean =>
-    name !== '' && name !== '.' && name !== '..' && basename(name) === name && !/[\0/\\:]/.test(name) && !RESERVED_DEVICE.test(name);
+    name !== '' && name !== '.' && name !== '..' && basename(name) === name && !/[\0/\\:]/.test(name) &&
+    !/[. ]$/.test(name) && !RESERVED_DEVICE.test(name);
   // Each user's uploads live in a folder named by a hash of the owner, so a docId can only ever name its owner's files
   const ownerDir = (owner: GrantOwner): string =>
     join(uploadDir, createHash('sha256').update(JSON.stringify([owner.tenantId, owner.userId])).digest('hex'));
@@ -928,7 +931,9 @@ The frontend is unchanged: it connects through `fallbackUrl: '/_ipc'` and signs 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop` — Zero TCP)
 The desktop shell is our own stack: `sweetview-webview` (WebView2 on Windows, WKWebView on macOS) driven from Bun by `@n1h/sweetview`. Like every sweetview app it has **two entry files**. `src/main.ts` runs on the main thread, which owns the native windows and spends the app's whole life inside the OS event loop, so nothing asynchronous can run there: it only describes the shell. `src/backend.ts` runs in a Bun `Worker` and holds the router, the storage and every `await`, with all of Bun available (`createSqliteTodoRepo` can use `bun:sqlite` directly). Build both into one executable with `bun build --compile ./src/main.ts ./src/backend.ts` (the Worker is the second entrypoint; on Windows add `--windows-hide-console`, or a console window opens beside the app: `bun build --compile --windows-hide-console ./src/main.ts ./src/backend.ts`) and ship the built UI folder next to it: on Windows in the install folder beside the `.exe`, on macOS in the `.app`'s `Contents/Resources` (`makeMacApp({ …, resources: ['ui'] })` copies it there before signing; `Contents/MacOS` may hold only code, or `codesign` rejects the bundle), which is where a relative `ui.dir` resolves inside a bundle.
 
-The app's lifetime follows each OS: on Windows closing the last window quits the app; on macOS the app keeps running with no window (the Dock icon or a deep link opens the main window again) until Cmd+Q or the app menu's Quit. Either way quitting first asks `shell.onCloseRequested` for every open window, then hides the windows and runs your `shell.onBeforeQuit` callbacks (also on log-out and shut-down, where no close check runs) within a 5 s budget (3 s when Windows logs off or shuts down, because Windows gives an app only about 5 s in all), and only then stops the Worker. Closing a window that has dialogs open (`openView` with `target: 'dialog'`) closes them too: `shell.onCloseRequested` is asked for each dialog first, then for the window, and Cancel on any confirm keeps them all open. **Call `shell.start()` within 15 s of the Worker starting** (do slow work such as a large migration after it, or in the background): if `backend.ts` throws before `shell.start()`, or has not called it 15 s after the Worker started, the shell shows a "The app could not start." screen and ignores a later `start()`; if the Worker dies later, it shows a "stopped unexpectedly" screen. Either way the app still quits normally (closing that window quits, on macOS too), so it never lingers as an invisible process.
+The app's lifetime follows each OS: on Windows closing the last window quits the app; on macOS the app keeps running with no window (the Dock icon or a deep link opens the main window again) until Cmd+Q or the app menu's Quit. Either way quitting first asks `shell.onCloseRequested` for every open window (no window closes while it asks, and Cancel on any confirm keeps every window open), then cancels any native picker or confirm still open, hides the windows and runs your `shell.onBeforeQuit` callbacks (also on log-out and shut-down, where no close check runs) within a 5 s budget (3 s when Windows logs off or shuts down, because Windows gives an app only about 5 s in all), and only then stops the Worker. Closing a window that has dialogs open (`openView` with `target: 'dialog'`) closes them too: `shell.onCloseRequested` is asked for each dialog first, then for the window, and Cancel on any confirm keeps them all open. **Call `shell.start()` within 15 s of the Worker starting** (do slow work such as a large migration after it, or in the background): in a packaged build, if `backend.ts` throws before `shell.start()`, or has not called it 15 s after the Worker started, the shell shows a "The app could not start." screen and ignores a later `start()`; with `ui: { devUrl }` there is no such deadline, so you can stop `backend.ts` at a debugger breakpoint before `shell.start()` (only a throw shows that screen). If the Worker dies later, the shell shows a "stopped unexpectedly" screen. Either way the app still quits normally (closing that window quits, on macOS too), so it never lingers as an invisible process.
+
+**Native dialogs are one at a time, app-wide.** While a native picker, Save dialog or "Close anyway?" confirm is open (on macOS also a page's own `<input type="file">` sheet), every other window keeps working and receiving data, but another native dialog, a new window from `openView` and the close of another window wait until it is dismissed; closing the dialog's own window, or quitting, cancels it (a picker then resolves `{ cancelled: true }`). So never keep a native dialog open as a long-lived UI element, and expect `openView` or a picker call issued meanwhile to resolve only after the user has answered it.
 
 `shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window is created hidden and shown on its page's first `ready`, or with an error screen after a 15 s boot timeout, a load failure or a crash of its web content process) and deep-link delivery. The packaged origins are fixed by `appId`, one per OS: `https://com.example.myapp.app.localhost` on Windows and `app://com.example.myapp` on macOS (media on `https://com.example.myapp.media.localhost` and `media://com.example.myapp`); list both wherever an origin is allowlisted (Stage 2's `DESKTOP_ORIGINS`, a plugin's `parentOrigins`). To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The shell also locks the window down for you: the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and every web permission request is denied unless `main.ts` grants it with `permissions` (`'camera'`, `'microphone'`, `'geolocation'`, `'notifications'`, `'clipboard-read'`). Windows honours every kind; on macOS WKWebView can only be asked for `'camera'` and `'microphone'` (pass `usageDescriptions` to `makeMacApp` for them, or macOS stops the app when the page opens the camera), `'geolocation'` and `'notifications'` stay unavailable there, and a clipboard read shows WebKit's own Paste prompt each time. A `<video>`'s fullscreen button and clipboard writes (`navigator.clipboard.writeText` or `document.execCommand('copy')` from a click) need no grant. A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a save. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload. `shell.paths.appData(name)` itself creates the app's per-user folder before it returns the path, so a SQLite database there opens on the very first launch. A back or forward navigation (the mouse's back button, a cross-document `history.back()`) is denied in a packaged build too, so it cannot discard a document either. On Windows a packaged build also has none of WebView2's browser shortcuts: Ctrl+F (find), Ctrl+P (print), Ctrl+plus / Ctrl+minus (zoom) and F12 do nothing, so give the app its own menu items for any of them it needs (a `menuCommand` item with an `accelerator`, Stage 3's `main.ts`). A menu item's `click` and `onWindowCreated` run synchronously on the UI thread inside a native callback, so they must not `await` or start timers: `menuCommand(id)` forwards the click to `shell.onMenuCommand` in the Worker, where async work belongs.
 
@@ -990,8 +995,8 @@ shell.mountIpc(router); // native in-process binding into the main frame of shel
 // On `{ allow: false, reasons }` the shell shows a native "Close anyway?" confirm listing `reasons`: Close anyway (the
 // OS's Yes on Windows) closes the window, Cancel (No) keeps it open. A callback that throws or rejects counts as
 // `{ allow: false }` (fail closed). Every way of closing asks (the close button, Alt+F4, Cmd+W, a page's
-// window.close()), and quitting (Cmd+Q, File → Exit) asks every window in turn, where Cancel on any confirm aborts the
-// quit. A second close click while a window's check or confirm is still open is ignored. A window whose page crashed
+// window.close()), and quitting (Cmd+Q, File → Exit) asks every window in turn and closes none of them until all have
+// agreed: Cancel on any confirm aborts the quit and keeps every window open. A second close click while a window's check or confirm is still open is ignored. A window whose page crashed
 // shows the shell's error screen and has no connection, so `canCloseWindow` reports it NO_HANDLER and lets it close
 // without a prompt. A packaged build cannot reload or go back (no Reload item, F5, CmdOrCtrl+R and the mouse's back
 // button do nothing, and the context menu has no Reload, Back or Forward), so neither can discard a document behind
@@ -1003,6 +1008,30 @@ shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.w
 shell.onBeforeQuit(() => shell.logger.info({}, 'Quitting'));
 
 shell.start(); // only now does the main window load the UI (no page connects before the router is mounted); within 15 s
+// in a packaged build (a ui: { devUrl } build has no deadline, so a debugger may pause before this line)
+```
+
+On macOS, ship the app as a signed `.app` bundle: it is what registers `my-app://` links with LaunchServices, holds the camera and microphone usage descriptions macOS requires, and carries the built UI in `Contents/Resources`. Build it with `makeMacApp` from the shell's `/build` entry point, in a script that runs with Bun on the build machine after the UI build and the compile:
+
+```ts
+// apps/desktop/scripts/package-mac.ts
+// Run from apps/desktop on macOS, after the Vite build has written ./ui and after
+// `bun build --compile --target=bun-darwin-arm64 --outfile dist/my-app ./src/main.ts ./src/backend.ts`.
+import { makeMacApp } from '@mrowr/desktop-common-ipc-webview/build';
+
+const bundle = makeMacApp({
+  name: 'My App', // dist/My App.app
+  bundleId: 'com.example.myapp', // must equal runDesktopShell's appId in main.ts
+  binary: 'dist/my-app',
+  outDir: 'dist',
+  urlSchemes: ['my-app'], // runDesktopShell's urlScheme: macOS delivers my-app:// links to this bundle
+  resources: ['ui'], // copied to Contents/Resources/ui, where main.ts's relative `ui: { dir: './ui' }` resolves
+  // One per kind main.ts lists in `permissions` ('camera', 'microphone'): macOS stops an app that opens the camera
+  // without its description. Harmless while main.ts grants nothing.
+  usageDescriptions: { camera: 'My App uses the camera for video notes.' },
+  // minimumSystemVersion defaults to '12.0' (the shell's floor); `sign` defaults to an ad-hoc signature
+});
+console.log(`Built ${bundle}`);
 ```
 
 ---
