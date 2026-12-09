@@ -147,7 +147,12 @@ sub.unsubscribe();
 ```
 
 ### Snapshot + Live Feed (Zero Boilerplate with `useSyncedResource`)
-For live-synced lists/documents whose events carry a monotonic `rev: number` (`Event extends { rev: number }`), use `useSyncedResource` — it handles subscribe-first (`await sub.ready`), buffering events during fetch, revision-gap resyncs, reconnect resyncs, post-`ready` revocation (`sub.closed`), and returns `{ data, error, loading, refresh }`:
+For live-synced lists/documents whose events carry a `rev: number` that is **contiguous per topic** (`Event extends { rev: number }`; each emitted event is `+1`, and the snapshot's `rev` is the last event it includes), use `useSyncedResource`. It handles:
+- subscribing first (`await sub.ready`) and buffering events during the fetch;
+- resyncing after a revision gap, a reconnect, or an account switch;
+- post-`ready` revocation (`sub.closed`).
+
+It returns `{ data, error, loading, refresh }`, where `error` is an `RpcError | null` and `refresh()` also reopens a closed subscription:
 
 ```tsx
 import { useSyncedResource } from '@mrowr/desktop-common-ipc/react';
@@ -374,7 +379,7 @@ await host.closeView({ result: { createdListId: list.id } });
 ```
 
 ### Safe Iframe Embedding
-Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and immediately removes its init listener (grant is bound to that port; enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters), tears down server grants on `pagehide`/unmount/principal change, and enforces the allowlist server-side:
+Validate distinct origin during render (before mounting `<iframe>`), key the `<iframe>` by `resolved.href` so URL changes perform an explicit remount, and use `sandbox="allow-scripts"` without `allow-same-origin` (`ipc.attachIframe` rejects `allow-same-origin` in v0.1). `ipc.attachIframe` adopts a one-time child-created `MessagePort` from `event.source === el.contentWindow` and immediately removes its init listener (grant is bound to that port; enforce parent CSP `frame-src <pluginOrigin>` wherever pre-handshake redirect/provenance matters), tears down the grant on `pagehide`/navigation/unmount/principal change, and enforces the allowlist in the parent, as VS Code webviews do: allowed operations are re-issued through the parent's own connection. Plugin origins must be `https:` (or `http:` in dev) so `URL.origin` is concrete:
 
 ```tsx
 import { useEffect, useRef } from 'react';
