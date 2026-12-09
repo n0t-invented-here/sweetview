@@ -264,7 +264,8 @@ import type { StorageDriver } from '../storage';
 
 export function makeFilesService(storage: StorageDriver) {
   return createService(filesService, {
-    // Capability policy only (CAPABILITY_UNAVAILABLE); auth stays in middleware, plugin iframes are limited by the parent's `allowService`
+    // Capability policy only (CAPABILITY_UNAVAILABLE); auth stays in middleware, plugin iframes are limited by the parent's `allowService`.
+    // Here dialogs open no native pickers: a dialog works on files its opener picked and passed to it.
     canAccess(member, session) {
       return member === 'pickFile' || member === 'pickSaveFile' ? session.endpoint.viewKind !== 'dialog' : true;
     },
@@ -347,7 +348,7 @@ export function makeAuthService(driver: AuthDriver) {
 ```
 
 ### Typed Feeds over a Stream (NDJSON)
-Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Many tiny token yields are fine: while the reader has no credit, the library keeps pulling them into one pending chunk of up to 64 KiB, and a slow reader pauses the generator at its `yield` only once that buffer is full. `buildAppRouter` (§4) registers it with the model client from `AppDeps`:
+Stream one request's typed events as UTF-8 NDJSON lines. `JSON.stringify` escapes newlines, so every event is exactly one line. Auth, backpressure and cancellation come from the stream itself, and a client `break` or abort aborts `ctx.signal` and calls the generator's `return()`. Many tiny token yields are fine: stream credit is counted in bytes (like HTTP/2's window), so each token goes out at once as its own chunk, one window holds about a thousand of them, and a slow reader pauses the generator at its `yield`. `buildAppRouter` (§4) registers it with the model client from `AppDeps`:
 
 ```ts
 // packages/core/src/services/assistant.ts
@@ -380,7 +381,7 @@ export function makeAssistantService(repo: TodoRepo, llm: TokenSource) {
 
 ## 4. Reverse Calls & Composable Router Assembly
 
-All view-level `Target` constructors require a `userId` (`'local'` on desktop). Outside a handler, a `Target`, `router.emit` or `callClient` without `{ tenantId }` means the desktop's `'local'` tenant; once a router has welcomed any other tenant (SaaS), omitting it rejects with `INVALID_INPUT` instead of silently reaching nobody, so multi-tenant servers always pass `{ tenantId }`. `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
+All view-level `Target` constructors require a `userId` (`'local'` on desktop). Outside a handler, a `Target`, `router.emit` or `callClient` without `{ tenantId }` means the desktop's `'local'` tenant, and only inside the desktop shell (a router that `shell.mountIpc` wired up); on any server (dev, SaaS, B2C with tenantless users) omitting it rejects with `INVALID_INPUT` from the first call instead of silently reaching nobody, so servers always pass `{ tenantId }` (`null` for tenantless users). `Router` is decoupled from any central contract — reverse-call helpers pass `hostService` directly so they stay reusable across apps and packages. Reverse calls always go through `router.callClient` / `router.callClients` (handlers have no `ctx.callClient`), usually from shell events, menus or jobs. A handler that needs to ask the view calling it uses the dispatching router, `ctx.router` (Socket.IO's `io`), with its own `ctx.auth`: `ctx.router.callClient(Target.view(userId, ctx.endpoint.viewId, { tenantId }), …)`. `callClient` asks the target view and only reports `NO_HANDLER` if none of its connections has a handler; its `timeoutMs` bounds the whole call. `callClients` never rejects for one view's failure: each view's veto, error or `TIMEOUT` is an entry. `Target.window` resolves an outcome for **every** top-level view in the window (excluding iframes): a view with no live connection (loading, disconnected or crashed) has no close guard to ask and reports `NO_HANDLER`, like an Electron or Tauri window that has not loaded its `beforeunload` handler, so a loading window closes without a spurious prompt:
 
 ```ts
 // packages/core/src/reverse-calls.ts
@@ -510,10 +511,15 @@ export function createLocalStorage(opts: {
     pickSaveFile: pickers && ((input, ctx) => pickers.pickSavePath({ ...input, windowId: ctx.endpoint.windowId }, ownerOf(ctx.auth))),
     async createUploadHandle(auth, filename) {
       const owner = ownerOf(auth);
+      // `filename` comes from the client: accept a bare file name only, never a path, '.', '..' or a NUL
+      // (`join(dir, '..')` would point the handle at `uploadDir` itself)
+      if (basename(filename) !== filename || filename === '.' || filename === '..' || /[\0/\\]/.test(filename)) {
+        throw new RpcError('INVALID_INPUT', 'Invalid file name.');
+      }
       // One fresh folder per upload (creating `uploadDir` too on first use), so the file keeps its own name
       const dir = join(uploadDir, crypto.randomUUID());
       await mkdir(dir, { recursive: true });
-      const [handle] = grants.mint([join(dir, basename(filename))], owner);
+      const [handle] = grants.mint([join(dir, filename)], owner);
       return handle;
     },
     readText: async (auth, handle, o) => readTextFile(pathOf(auth, handle), o), // PAYLOAD_TOO_LARGE above maxBytes, before reading
@@ -555,6 +561,9 @@ const mediaServer = startDevMediaServer(WORKSPACE, {
   signingSecret: readFileSync(SECRET_FILE, 'utf8'),
   allowOrigins: ['http://localhost:5173'], // CORS for the Vite page (canvas, pdf.js, fetch + Range); omit if unused
 });
+
+// Origins are compared as exact strings: open the Vite page as http://localhost:5173 (not http://127.0.0.1:5173,
+// which gets a 403), or list both here and in `allowedOrigins` below.
 
 const router = buildAppRouter({
   authenticate: async () => ({ userId: 'dev', tenantId: 'local', roles: ['owner'] }),
@@ -670,7 +679,7 @@ Bun.serve({
 ```
 
 ### Stage 3: Embedded Desktop Shell (`apps/desktop/src/main.ts` — Zero TCP)
-`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view-ready, boot-fatal screens, and deep-link delivery. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and permission requests are denied except fullscreen (a `<video>`'s fullscreen button) and clipboard writes; grant more with `permissions` (e.g. `permissions: ['media']` for camera and microphone). A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a download. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
+`shell.mountIpc(router)` binds native in-process IPC into `shell.appOrigin` and automatically wires view reveal (a window stays hidden until its page's first `ready`, and shows an error screen after a 15 s boot timeout, a load failure or a renderer crash), and deep-link delivery. To reopen a file later (Open Recent, a path passed on the command line), keep its path on the host and mint a fresh handle for the view's user with `shell.dialogs.mint([path], { tenantId: 'local', userId: 'local' })`. The reference shell also locks the window down for you (Electron security checklist): the top frame never navigates away from `shell.appOrigin` (in-app navigations work), `window.open` opens `https:` links in the system browser and nothing else, and permission requests are denied except fullscreen (a `<video>`'s fullscreen button) and clipboard writes; grant more with `permissions` (e.g. `permissions: ['media']` for camera and microphone). A non-media file's `getResourceUrl` is a download URL on the media origin, and `<a href={url} download>` saves it through the native Save dialog: the shell turns that navigation into a download. `uploadDir` (here `shell.paths.appData('uploads')`) does not need to exist: `createLocalStorage` creates it on the first upload.
 
 > **Runtime note:** `apps/desktop` runs on whatever JS runtime the desktop shell provides. If the shell is **Electron**, its main process is **Node**, not Bun, so `@my-app/core` must not import Bun-only modules directly: keep `bun:sqlite` (and similar) behind your repository and driver factories (`createSqliteTodoRepo` can pick `bun:sqlite` under Bun and a Node SQLite driver under Electron). The router itself runs unchanged on both.
 
@@ -691,7 +700,7 @@ const shell = createDesktopShell({
   // shown at once so HMR works inside the shell; `shell.appOrigin` follows whichever is selected.
   ui: process.env.DEV_UI_URL
     ? { devUrl: process.env.DEV_UI_URL }
-    : { dir: './ui', csp: { connectSrc: ['wss://api.example.com'], frameSrc: ['https://plugins.example.com'] } },
+    : { dir: './ui', csp: { connectSrc: ['wss://api.example.com'], frameSrc: ['https://plugins.example.com'] } }, // dir: relative to the app root, not the working directory
   window: { title: 'My App', width: 1200, height: 800, minWidth: 640, minHeight: 480 }, // the main window
 });
 
@@ -718,7 +727,9 @@ shell.mountIpc(router); // native in-process binding into main frame of shell.ap
 // Wire native window close & menu Save directly to fail-closed reverse calls.
 // On `{ allow: false, reasons }` the shell shows a native "Close anyway?" confirm listing `reasons`: Close anyway closes
 // the window, Cancel keeps it open. A callback that throws or rejects counts as `{ allow: false }` (fail closed).
-// Quitting (macOS Cmd+Q) asks every window in turn, and Cancel on any confirm aborts the quit.
+// Quitting (macOS Cmd+Q) asks every window in turn, and Cancel on any confirm aborts the quit. A second close click
+// while a window's check or confirm is still open is ignored. A window whose page crashed shows the shell's error
+// screen and has no connection, so `canCloseWindow` reports it NO_HANDLER and lets it close without a prompt.
 shell.onCloseRequested((windowId) => canCloseWindow(router, 'local', windowId));
 shell.onMenuSave(() => onMenuSave(router, 'local').catch((err) => shell.logger.warn({ err }, 'Menu save failed')));
 
@@ -804,7 +815,7 @@ test('isolation: Alice Window 2 receives events; unauthorized Charlie & cross-te
 - **DO** use binary streams (`readStream` / `writeStream`) for payloads exceeding the `1 MiB` RPC frame limit (fail larger `readText`-style calls with `PAYLOAD_TOO_LARGE` before reading), NDJSON over an `s2c` stream for one request's typed progress or tokens, and avoid tight unbounded `emit` loops exceeding the `16 MiB` slow-consumer disconnect budget.
 - **DO** publish topics read by `useSyncedResource` with `ctx.emit` / `router.emit`, never `emitTo`.
 - **DO** report a failed sign-in as a domain error (`INVALID_CREDENTIALS`), never `UNAUTHENTICATED`, which the client treats as "this connection is not signed in", and build domain errors with `ctx.error(code, message, details?)`, which the contract types (a wrong code or wrong `details` does not compile).
-- **DO** run a single server replica in v0.1 (or sticky routing plus your own fan-out), and pass `{ tenantId }` to every out-of-handler `router.emit`, `emitTo`, `callClient` and `callClients` on a multi-tenant server.
+- **DO** run a single server replica in v0.1 (or sticky routing plus your own fan-out), and pass `{ tenantId }` (`null` for tenantless users) to every out-of-handler `router.emit`, `emitTo`, `callClient` and `callClients` on a server; only the desktop shell defaults it to `'local'`.
 - **DO** wait for delivery in tests with `await pair.flush()` (on the subscriber's pair) before asserting on received signals.
 - **DO NOT** open a TCP/WebSocket server inside `apps/desktop`.
 - **DO NOT** serve user-controlled files via `getResourceUrl` from `shell.appOrigin` — isolate them onto a separate media origin with `nosniff`.

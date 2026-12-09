@@ -156,9 +156,9 @@ Runs once at module import (fail-fast at startup, zero per-call AST walking):
   - **Dispatcher, client proxy, parent iframe proxy:**
     - `CAPABILITY_UNAVAILABLE`: unregistered or unadvertised service, unknown member, omitted optional handler, or `canAccess` false.
     - `VERSION_MISMATCH`: service version skew.
-    - `INVALID_INPUT`: payload codec failure (the client's local encode, or the server's decode; the iframe proxy relays payloads undecoded, runtime §4).
+    - `INVALID_INPUT`: payload codec failure (the client's local encode, the server's decode, or the iframe proxy's strict decode of a child's input, runtime §4).
     - `PAYLOAD_TOO_LARGE`: a caller-side frame above `MAX_FRAME_BYTES` (rejected locally, never sent), or `maxBytes` exceeded. A handler result too large to send is `INTERNAL` via `onInternalError` instead (`wire §3`).
-    - `RATE_LIMITED`: cap exceeded. A conforming client never triggers it; the only path is a subscribe attempt (middleware or `onSubscribe`) that ignores its aborted `signal` after `SUBSCRIBE_TIMEOUT` or after a revocation or unsubscribe of the pending subscription (`wire §5–§6`).
+    - `RATE_LIMITED`: cap exceeded (for an iframe child, its own caps of 32 / 4 / 64, enforced by the parent proxy). A conforming client never triggers it; the only path is a subscribe attempt (middleware or `onSubscribe`) that ignores its aborted `signal` after `SUBSCRIBE_TIMEOUT` or after a revocation or unsubscribe of the pending subscription (`wire §5–§6`).
     - `FORBIDDEN` (parent iframe proxy only): a child op on a member outside the iframe's `allowService` grant (runtime §4).
     - `CANCELLED`, `TIMEOUT`, `DISCONNECTED`: abort, timeout (including the server's 10 s `onSubscribe` deadline, `wire §6`), or connection loss.
     - `NO_HANDLER`: reverse call with zero handlers (including a service the client never bound), or a `callClient` target whose live connections all reply `NO_HANDLER` or that matches none.
