@@ -369,7 +369,7 @@ export function DocumentEditor({ isDirty, saveNow }: { isDirty: boolean; saveNow
     };
   }, []);
 
-  // ...
+  return <div className="document-editor">{/* your editor UI */}</div>;
 }
 ```
 
@@ -418,7 +418,7 @@ export async function saveText(text: string, target: SavedFile | undefined, name
 // idempotent per client; reveals the hidden desktop window / dismisses the splash
 useEffect(() => { void lifecycle.ready(); }, []);
 ```
-A packaged desktop window is created hidden and shown on this document's first `ready` (as a Tauri app shows its hidden window), so users never see a half-rendered page. A window whose app never gets that far (it threw during boot, or its client ended `closed`) is shown with the shell's error screen after 15 s rather than staying hidden, and the error itself is in DevTools; a window whose web content process later crashes shows the same screen with a Reload link (zero error wiring in app code). Call `lifecycle.ready()` once your first screen has rendered, never from a `requestAnimationFrame` or `IntersectionObserver` callback: until it is shown, a hidden window reports `document.visibilityState === 'hidden'` and the engine may not run those callbacks, so gating `ready()` on them would keep the window hidden until the error screen. `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
+A packaged desktop window is created hidden and shown on this document's first `ready` (as a Tauri app shows its hidden window), so users never see a half-rendered page. A window whose app never gets that far (it threw during boot, or its client ended `closed`) is shown with the shell's error screen after 15 s rather than staying hidden, and the error itself is in DevTools; a window whose web content process later crashes shows the same screen with a Reload link (zero error wiring in app code). Call `lifecycle.ready()` once your first screen has rendered, never from a `requestAnimationFrame` or `IntersectionObserver` callback: until it is shown, a hidden window may report `document.visibilityState === 'hidden'` (or `'visible'`: engines differ, and the shell does not promise either) and the engine may not run those callbacks, so gating `ready()` on them would keep the window hidden until the error screen. `ready()` itself waits across transient reconnects and rejects only if the client ends `closed` or `version_mismatch`; that rejection is pre-handled (like `Subscription.ready`), so `void lifecycle.ready()` never raises an unhandled rejection, and `AuthGate` below renders those states.
 
 ### Deep Links (`my-app://workspace/42/doc/9#section-3` & Universal/App Links)
 Links that launch the app (cold start) are held until the first (non-dialog) view calls `lifecycle.ready()`, and then on the client until the first `lifecycle.on.deepLink` listener attaches; links that arrive while it runs are delivered at once to the focused view (or, when the app has no focused window, the one focused last). Dialog views never receive deep links. The shell normalizes each into `{ path, query, hash }`, folding the link's host into the path as its first segment (`my-app://<host><path>` → `path: '/<host><path>'`; e.g. `my-app://workspace/42/doc/9#section-3` → `{ path: '/workspace/42/doc/9', query: '', hash: '#section-3' }`, and a query keeps its `?`). Listeners run one at a time; there is nothing to acknowledge, as with Tauri's `onOpenUrl`. Mount the listener **above `<AuthGate>`**, next to `lifecycle.ready()`: a link such as `/auth/callback` must be handled while the user is still signed out, when `AuthGate` renders only `<LoginScreen />` and nothing below it is mounted:
@@ -679,7 +679,7 @@ export const todos = pluginIpc.use(todosService);
 > Opaque-origin (sandboxed) iframes fetch `type="module"` scripts in CORS mode with `Origin: null`, so the plugin host must serve its scripts with `Access-Control-Allow-Origin: *`. That includes the plugin's **Vite dev server**: Vite's default `server.cors` admits only loopback origins (`localhost`, `127.0.0.1`, `[::1]`), so `Origin: null` module requests fail and the plugin never starts; set `server: { cors: { origin: '*' } }` in the plugin's `vite.config.ts` (development only: it lets any page read the plugin's dev sources). An opaque origin also has **no `localStorage`, `sessionStorage`, IndexedDB, cookies or service workers** (they throw or are missing), so a plugin keeps its state in memory, or in your app through a granted service.
 
 ### Hybrid Desktop + Cloud SaaS (Two Peers)
-A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the packaged desktop `shell.appOrigin` in both of its forms (`https://<appId>.app.localhost` on Windows, `app://<appId>` on macOS) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
+A desktop/mobile app talking to local native services AND a remote cloud backend creates two independent clients — zero local TCP, zero transport imports. Only `hostIpc` reveals the window and receives deep links, so its `lifecycle` is the one your root component uses for `ready()` and `on.deepLink`. Passing an explicit `url` overrides any host-injected native binding, and the cloud server explicitly allowlists the packaged desktop `shell.appOrigin` in both of its forms (`https://<appId>.app.localhost` on Windows, `app://<appId>` on macOS) alongside token auth. The desktop shell's default CSP connects only to its own origins, so the shell entrypoint adds the cloud peer to it (`ui: { dir, csp: { connectSrc: ['wss://api.example.com'] } }`, which extends the defaults rather than replacing them; backend guide §5 Stage 3):
 
 ```ts
 import { createIpc, hostService, type IpcClient } from '@mrowr/desktop-common-ipc';
@@ -698,6 +698,9 @@ if (import.meta.hot) {
   import.meta.hot.data.cloudIpc = cloudIpc;
 }
 
+// The window's lifecycle belongs to the host client: call `lifecycle.ready()` and attach `lifecycle.on.deepLink` here
+// (§6), never on cloudIpc, whose server neither reveals the window nor delivers the app's deep links.
+export const { lifecycle } = hostIpc;
 export const host = hostIpc.use(hostService);
 export const cloudTodos = cloudIpc.use(todosService);
 ```
