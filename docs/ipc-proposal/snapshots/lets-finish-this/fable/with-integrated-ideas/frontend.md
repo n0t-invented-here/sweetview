@@ -12,8 +12,15 @@ not in that file, it says so.
 1. **One file knows how the backend is reached**: `src/ipc.ts`. No other file
    imports a transport, opens a socket, calls `fetch` on the backend or looks
    at `window.__anything`.
-2. **Feature code uses two things**: a call (a `Promise`) and a signal (a
-   listener with `on`, or a loop with `watch`).
+2. **Feature code uses three things**, and the contract says which each
+   member is:
+
+   | In the contract | In the page | When you leave |
+   |---|---|---|
+   | `call` | `await service.member(input)` | You stop waiting. It may already have happened. |
+   | `signal` | `service.on.member(key, listener)` | You stop listening. The thing goes on. |
+   | `stream` | `for await (… of service.member(input))` | The work stops. |
+
 3. **Before relying on something a deployment may lack, ask `ipc.has(...)`**
    and decide what the feature does without it. Never ask which transport is
    in use.
@@ -32,14 +39,13 @@ export const ipc = createIpc({ url: "/ipc" });
 
 `createIpc` takes the first of these that works:
 
-| # | Where the page is running | What it uses | Calls | Signals |
-|---|---|---|---|---|
-| 1 | You passed `transport` | exactly that | what it has | what it has |
-| 2 | A desktop shell (sweetview, Electron, Tauri) put a bridge on the page before your code ran | the bridge | yes | yes |
-| 3 | An `<iframe>` whose parent page relays for it ([section 9](#9-iframes)) | the parent's connection | what the parent has | what the parent has |
-| 4 | A browser, and `url` was given: it asks `GET /ipc` what the server has mounted | a WebSocket when there is one | yes | yes |
-| | | otherwise HTTP, plus an event stream when there is one | yes | with the stream |
-| 5 | None of the above | nothing: `ipc.ready` rejects | | |
+| # | Where the page is running | What it uses |
+|---|---|---|
+| 1 | You passed `transport` | exactly that |
+| 2 | A desktop shell (sweetview, Electron, Tauri) put a bridge on the page before your code ran | the bridge |
+| 3 | An `<iframe>` whose parent page relays for it ([section 9](#9-iframes)) | the parent's connection |
+| 4 | A browser, and `url` was given: it asks `GET /ipc` what the server has mounted | a WebSocket when there is one; otherwise HTTP, plus an event stream when there is one |
+| 5 | None of the above | nothing: `ipc.ready` rejects |
 
 A desktop-only app leaves `url` out, and fails in a plain browser instead of
 guessing.
@@ -77,6 +83,8 @@ export const Profiles = defineService("profiles", {
   setEnabled: call<Edit, Profile>(),
   /** The current profile first, then every newer one. */
   changed:    signal<{ profileId: string }, Profile>(),
+  /** Checks every mod of the profile, reporting as it goes. For the caller only. */
+  scan:       stream<{ profileId: string }, { pct: number }>(),
 });
 ```
 
@@ -109,11 +117,11 @@ await shell.focusWindow(undefined, { timeout: 1_000 }); // a call with no input 
   resolves when the user closes the dialog. Keep long calls off plain HTTP,
   where proxies cut idle requests.
 
-## 4. Signals with `on`: stay subscribed
+## 4. Signals: `on`
 
-A signal is a Qt signal: the backend emits, the pages that subscribed hear
+A signal is a Qt signal: the backend emits, the pages that are listening hear
 it. A signal may have a key, and then you hear only what is emitted for the
-key you subscribed with.
+key you listen with.
 
 ```ts
 const sub = profiles.on.changed({ profileId }, (profile) => render(profile));   // with a key
@@ -122,62 +130,71 @@ const commands = shell.on.command(({ id }) => run(id));                         
 sub.unsubscribe();
 ```
 
-`on` means *keep me subscribed*. That is the whole reason it is not just a
-loop:
+`on` means *keep me connected*:
 
-- After a dropped connection it subscribes again by itself, with backoff, for
-  as long as you have not unsubscribed.
+- After a dropped connection it listens again by itself, with backoff, for as
+  long as you have not unsubscribed.
 - If the signal starts with the current state (the contract says so, as
-  `changed` does above), every re-subscribe starts with the current state
-  again. **That first value is the resync.** There is nothing else to write.
-- It ends for good only when you unsubscribe, the backend ends it, or the
-  backend refuses it.
+  `changed` does above), every time it listens again it starts with the
+  current state again. **That first value is the resync.** There is nothing
+  else to write.
+- It ends for good only when you unsubscribe or the backend refuses it.
 
 What you get back:
 
 | | |
 |---|---|
 | `sub.unsubscribe()` | Stop. |
-| `sub.ready` | Resolves once the backend has the subscription. Rejects if it was refused. Safe to ignore. |
-| `sub.closed` | Resolves when it is over for good: `undefined` after `unsubscribe()` or a clean end, the `IpcError` otherwise. Never rejects. |
+| `sub.ready` | Resolves once the backend has the listener. Rejects if it was refused. Safe to ignore. |
+| `sub.closed` | Resolves when it is over for good: `undefined` after `unsubscribe()`, the `IpcError` otherwise. Never rejects. |
 | `{ signal }` as the last argument | Unsubscribes when the `AbortSignal` aborts. |
 
 Listening never throws. Where the deployment has no signals, `closed`
 resolves with `UNSUPPORTED` and the listener is never called. Ask
 `ipc.has(Profiles.changed)` when the feature needs to know.
 
-## 5. Signals with `watch`: one run
+## 5. Streams: `for await`
 
-The same signal as an async iterable. `watch` means *this run, and tell me
-when it stops*: use it for something with a beginning and an end.
+A stream is one piece of work done for you, answering as it goes: a scan, an
+export you watch from start to end, a log tail, tokens from a model.
 
 ```ts
-for await (const p of jobs.watch.progress({ jobId }, { signal })) {
+for await (const p of profiles.scan({ profileId }, { signal })) {
   bar.value = p.pct;
 }
-// here the backend ended it: the job is done
+// here the backend finished it
 ```
 
 - Leaving the loop (`break`, `return`, a thrown error) or aborting `signal`
-  stops the backend's side.
+  stops the work on the backend.
 - A failure is thrown from the loop as an `IpcError`. A dropped connection
-  throws `DISCONNECTED`; nothing restarts the run.
-- Values wait in a queue while your loop body runs. If more than `buffer`
-  (1,024 by default) are waiting, the run ends with `OVERFLOW`.
+  throws `DISCONNECTED`. **Nothing starts it again**: a stream is one run.
+- A slow loop holds the backend back. It never produces more than a window
+  ahead of what you have read (64 items on a pipe; over HTTP the socket does
+  the same job), so reading slowly costs time, not memory.
 
-| | `on` | `watch` |
+Why a stream is not just a signal:
+
+| | signal | stream |
 |---|---|---|
-| Shape | a listener and a `Subscription` | `for await` |
-| After a dropped connection | subscribes again | throws `DISCONNECTED` |
-| Use it for | state you follow: a document, a list, a selection | a run: progress, a log tail, tokens from a model |
+| Shape | `on`, a listener and a `Subscription` | `for await` |
+| Who hears it | everyone listening with that key | the caller only |
+| When you leave | you stop listening; it goes on for others | the work stops |
+| After a dropped connection | listens again by itself | throws `DISCONNECTED` |
+| Use it for | state you follow: a document, a list, a selection, a job's status | a run: a scan, a tail, generated tokens |
+
+A stream cannot be listened to with `on`, and that is a compile error on
+purpose: `on` reconnects, and reconnecting to a stream would start the work
+again.
 
 ## 6. Capabilities: build the feature for the deployment it lands in
 
 ```ts
 ipc.has(Profiles.changed)   // a connected transport carries signals, and its end serves this one
+ipc.has(Profiles.scan)      // …carries streams, and serves this one
 ipc.has(Shell.pickFiles)    // this host has a native file picker
 ipc.has(Shell)              // any of it
-ipc.caps                    // { calls, signals, transport: "http+sse" }: for a debug panel
+ipc.caps                    // { calls, streams, signals, transport: "http+sse" }: for a debug panel
 ```
 
 `has` is the only question feature code asks.
@@ -204,21 +221,21 @@ async function openFile() {
 
 What each kind of deployment gives the page:
 
-| The backend offers | `call` | `signal` | The same editor then… |
-|---|---|---|---|
-| HTTP JSON only | yes | no | loads, saves, refreshes on demand |
-| An event stream only | no | yes | is a live viewer: the first value is the current state |
-| HTTP + an event stream | yes | yes | is a live editor |
-| A WebSocket | yes | yes | is a live editor, on one connection |
-| A desktop window | yes | yes | is a live editor, plus the shell's own services |
-| Your old REST API, wrapped by hand | what you mapped | no | the first step of a migration ([section 11](#11-an-existing-api-that-is-not-changing)) |
+| The backend offers | `call` | `stream` | `signal` | The same editor is then… |
+|---|---|---|---|---|
+| HTTP only | yes | yes | no | load, save, scan, refresh on demand |
+| An event stream only | no | no | yes | a live viewer: the first value is the current state |
+| HTTP + an event stream | yes | yes | yes | a live editor |
+| A WebSocket | yes | yes | yes | a live editor, on one connection |
+| A desktop window | yes | yes | yes | a live editor, plus the shell's own services |
+| Your old REST API, wrapped by hand | what you mapped | no | no | the first step of a migration ([section 11](#11-an-existing-api-that-is-not-changing)) |
 
 All six rows were run with one frontend function; see
 [proof/README.md](proof/README.md).
 
 ## 7. Live state without a sync engine
 
-The pattern that covers nearly everything: **follow a signal whose first
+The pattern that covers nearly everything: **listen to a signal whose first
 value is the current state, and accept only newer revisions.**
 
 ```ts
@@ -245,9 +262,9 @@ async function toggle(modId: string, enabled: boolean) {
   other. The revision orders them.
 - After a reconnect the signal's first value is the current state, so a
   missed change repairs itself.
-- A signal that carries *changes* instead of the whole state (text deltas,
-  log lines) cannot be coalesced or skipped. Follow those with `watch`, and
-  start over when it throws.
+- Work that should survive the page (an export that keeps going when the
+  progress bar is closed) is a call that starts it and a signal, keyed by the
+  job, that reports its status. A stream would stop with its reader.
 
 ## 8. Errors and connection state
 
@@ -263,9 +280,9 @@ try {
 ```
 
 The library's own codes are `UNSUPPORTED`, `OFFLINE`, `DISCONNECTED`,
-`CANCELLED`, `TIMEOUT`, `BAD_INPUT`, `UNAUTHENTICATED`, `OVERFLOW` and
-`INTERNAL` ([wire.md](wire.md#error-codes-the-library-itself-produces)).
-Every other code is whatever the backend threw:
+`CANCELLED`, `TIMEOUT`, `BAD_INPUT`, `UNAUTHENTICATED` and `INTERNAL`
+([wire.md](wire.md#error-codes-the-library-itself-produces)). Every other
+code is whatever the backend threw:
 `new IpcError("CONFLICT", "the profile changed", { rev })`.
 
 ```ts
@@ -275,8 +292,8 @@ const off = ipc.onState((s) => (banner.hidden = s === "open"));
 
 | Transport | What happens on a drop |
 |---|---|
-| WebSocket, event stream | `state` goes to `reconnecting`; the client retries with backoff and returns to `open`. Calls and `watch` runs that were in flight fail with `DISCONNECTED`. Calls made during the gap fail at once with `OFFLINE`. Every `on` subscribes again. |
-| HTTP only | Each call stands alone; a failed request is that call's `DISCONNECTED`. |
+| WebSocket, event stream | `state` goes to `reconnecting`; the client retries with backoff and returns to `open`. Calls and streams that were in flight fail with `DISCONNECTED`. Calls made during the gap fail at once with `OFFLINE`. Every `on` listens again. |
+| HTTP only | Each call and stream stands alone; a failed request is its own `DISCONNECTED`. |
 | Desktop window | Does not drop while the page lives. |
 
 ## 9. Iframes
@@ -298,8 +315,8 @@ container.append(el);
 export const ipc = createIpc({ url: "/ipc" });
 ```
 
-- The child's calls and signals go through the parent's connection. Three
-  iframes in a window cost no extra sockets and no extra event streams.
+- The child's calls, streams and signals go through the parent's connection.
+  Three iframes in a window cost no extra sockets and no extra event streams.
 - `name` reaches the backend as `ctx.client.frame`, next to the window's
   `ctx.client.window`.
 - `only` limits what the child can reach, by service or by member, and the
@@ -334,9 +351,9 @@ is never replayed somewhere else.
 
 ## 11. An existing API that is not changing
 
-A transport is an object with whichever of `call` and `subscribe` it has.
-A REST API you already have is one of those, written by hand, and it is the
-first step of moving an old app over: **the server stays as it is.**
+A transport is an object with whichever of `call`, `stream` and `subscribe`
+it has. A REST API you already have is one of those, written by hand, and it
+is the first step of moving an old app over: **the server stays as it is.**
 
 ```ts
 const oldApi: Transport = {
@@ -361,8 +378,8 @@ export const ipc = createIpc({ transport: oldApi });
 
 A list of transports composes by one rule: **the first one that can carry a
 kind carries it**, and `ipc.has()` is true only for what that transport says
-its end serves. `[http(url), ws(socketUrl)]` sends calls over HTTP and takes
-signals from the socket.
+its end serves. `[http(url), ws(socketUrl)]` sends calls and streams over
+HTTP and takes signals from the socket.
 
 ## 12. Auth, briefly
 
@@ -395,7 +412,7 @@ capability switched off.
 ```ts
 await ipc.call("profiles.get", { profileId });
 const sub = ipc.on("profiles.changed", { profileId }, (profile) => { … });
-for await (const p of ipc.watch("jobs.progress", { jobId })) { … }
+for await (const p of ipc.stream("profiles.scan", { profileId })) { … }
 ```
 
 The same operations without types: a command palette, a devtools panel, an
@@ -403,13 +420,13 @@ adapter. `ipc.use(Profiles)` is a typed wrapper around exactly these.
 
 ## Checklist for an agent adding a feature
 
-1. Find or add the members in the shared contract. A `call` unless the
-   backend has to tell the page something later; then a `signal`.
+1. Find or add the members in the shared contract, and pick each kind by what
+   happens when the page leaves: nothing more to wait for (`call`), it goes
+   on (`signal`), it stops (`stream`).
 2. `ipc.use(Service)` in the feature's own file.
-3. Follow state with `on`; run through something finite with `watch`.
-4. For each member a deployment may lack, write the `ipc.has(...)` branch and
+3. For each member a deployment may lack, write the `ipc.has(...)` branch and
    say what the feature does without it.
-5. Unsubscribe and abort on unmount: pass one `AbortSignal` to everything.
-6. Handle the backend's own codes by `code`; treat `OFFLINE` as "retry
+4. Unsubscribe and abort on unmount: pass one `AbortSignal` to everything.
+5. Handle the backend's own codes by `code`; treat `OFFLINE` as "retry
    freely" and `DISCONNECTED` as "look first".
-7. Test once against `memory(backend)` and once with signals switched off.
+6. Test once against `memory(backend)` and once with signals switched off.

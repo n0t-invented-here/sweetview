@@ -1,8 +1,8 @@
 # Desktop apps: windows, launches, tray, files
 
-Everything a solid desktop application needs from the IPC turns out to be the
-same two things, calls and signals. This page goes through the list, so it is
-clear the IPC has no special feature for any of it.
+Everything a solid desktop application needs from the IPC turns out to be
+ordinary calls and signals. This page goes through the list, so it is clear
+the IPC has no special feature for any of it.
 
 The shell (sweetview) owns the windows, the tray and the process. It offers
 pages a service, `Shell`, the same way an app offers its own. A web
