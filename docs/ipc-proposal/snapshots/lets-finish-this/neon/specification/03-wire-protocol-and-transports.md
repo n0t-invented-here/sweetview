@@ -37,22 +37,23 @@ type ServerHelloFrame = {
   client?: ClientInfo;               // Present on success
   services?: ServiceManifest | null; // Present on success; null = wildcard
   caps?: TransportCapabilities;      // Optional capability intersection (iframe relays)
+  conn?: string;                     // REQUIRED on multiplexed SSE hello; unique per physical SSE stream
   error?: WireError;                 // Present ONLY on handshake rejection
 };
 
 type WireFrame =
   | ClientHelloFrame
   | ServerHelloFrame
-  | { t: "call";        id: number; op: string; i?: unknown; f?: string }
-  | { t: "stream";      id: number; op: string; i?: unknown; f?: string }
-  | { t: "sub";         id: number; op: string; i?: unknown; f?: string }
-  | { t: "ok";          id: number; v?: unknown; f?: string }
-  | { t: "item";        id: number; v?: unknown; f?: string }
-  | { t: "end";         id: number; f?: string }
-  | { t: "err";         id: number; e: WireError; f?: string }
-  | { t: "cancel";      id: number; f?: string }
-  | { t: "credit";      id: number; n: number; f?: string }
-  | { t: "frame_close"; f: string };
+  | { t: "call";        id: number; op: string; i?: unknown; f?: string; fd?: string }
+  | { t: "stream";      id: number; op: string; i?: unknown; f?: string; fd?: string }
+  | { t: "sub";         id: number; op: string; i?: unknown; f?: string; fd?: string }
+  | { t: "ok";          id: number; v?: unknown; f?: string; fd?: string }
+  | { t: "item";        id: number; v?: unknown; f?: string; fd?: string }
+  | { t: "end";         id: number; f?: string; fd?: string }
+  | { t: "err";         id: number; e: WireError; f?: string; fd?: string }
+  | { t: "cancel";      id: number; f?: string; fd?: string }
+  | { t: "credit";      id: number; n: number; f?: string; fd?: string }
+  | { t: "frame_close"; f: string; fd?: string };
 ```
 
 ### 2.2 Frame Summary (`→` Client to Backend, `←` Backend to Client)
@@ -60,25 +61,25 @@ type WireFrame =
 | `t` | Dir | Required | Optional | Meaning |
 |---|---|---|---|---|
 | `hello` | → | `v` | `client`, `auth` | Opens or resets a pipe session. Client MUST speak first. |
-| `hello` | ← | `v` | `client`, `services`, `caps`, `error` | Confirms session + manifest, or rejects handshake with `error`. |
-| `call` | → | `id`, `op` | `i`, `f` | Starts a single-reply call. Omitted `i` = `undefined`. |
-| `stream` | → | `id`, `op` | `i`, `f` | Starts a caller-only ordered stream with `32` implicit initial credits. |
-| `sub` | → | `id`, `op` | `i`, `f` | Requests registration of a signal subscription. Omitted `i` = zero-topic (`undefined`). |
-| `ok` | ← | `id` | `v`, `f` | Terminal reply for `call` (omitted `v` = `undefined`), **OR** registration confirmation for `sub` (`v` omitted; MUST precede any `item` or `end` for that `sub`). |
-| `item` | ← | `id` | `v`, `f` | One yielded item of a `stream` OR one delivered event/snapshot of a confirmed `sub`. |
-| `end` | ← | `id` | `f` | Explicit clean completion of a `stream` or finite `sub`. |
-| `err` | ← | `id`, `e` | `f` | Terminal error for a `call`, `stream`, or `sub`. |
-| `cancel` | → | `id` | `f` | Cancels an active `call`, stops a `stream`, or unsubscribes a `sub`. |
-| `credit` | → | `id`, `n` | `f` | Grants `n` (`n > 0` integer) additional item credits to an active `stream`. |
-| `frame_close` | → | `f` | — | Retires ONLY the relayed frame `f` on this connection (aborts its ops & subs). |
+| `hello` | ← | `v` | `client`, `services`, `caps`, `conn`, `error` | Confirms session + manifest (and physical `conn` token on multiplexed SSE), or rejects handshake with `error`. |
+| `call` | → | `id`, `op` | `i`, `f`, `fd` | Starts a single-reply call. Omitted `i` = `undefined`. `f` = frame name, `fd` = unique frame-document ID (both present on relayed frames). |
+| `stream` | → | `id`, `op` | `i`, `f`, `fd` | Starts a caller-only ordered stream with `32` implicit initial credits. |
+| `sub` | → | `id`, `op` | `i`, `f`, `fd` | Requests registration of a signal subscription. Omitted `i` = zero-topic (`undefined`). |
+| `ok` | ← | `id` | `v`, `f`, `fd` | Terminal reply for `call` (omitted `v` = `undefined`), **OR** registration confirmation for `sub` (`v` omitted; MUST precede any `item` or `end` for that `sub`). |
+| `item` | ← | `id` | `v`, `f`, `fd` | One yielded item of a `stream` OR one delivered event/snapshot of a confirmed `sub`. |
+| `end` | ← | `id` | `f`, `fd` | Explicit clean completion of a `stream` or finite `sub`. |
+| `err` | ← | `id`, `e` | `f`, `fd` | Terminal error for a `call`, `stream`, or `sub` (`e.outcome` REQUIRED). |
+| `cancel` | → | `id` | `f`, `fd` | Cancels an active `call`, stops a `stream`, or unsubscribes a `sub`. |
+| `credit` | → | `id`, `n` | `f`, `fd` | Grants `n` (`n > 0` integer) additional item credits to an active `stream`. |
+| `frame_close` | → | `f` | `fd` | Retires ONLY the relayed frame document `(f, fd)` (or frame `f` if `fd` omitted) on this connection. |
 
 ### 2.3 Operation IDs, Attachment Isolation, and Reload Rules
 
 1. **Monotonic non-reusable operation IDs (REQUIRED):**
-   - Within a live physical connection/session and frame namespace `(f ?? "")`, every client-allocated operation ID (`call`, `stream`, `sub`) MUST be a positive integer (`1 <= id <= Number.MAX_SAFE_INTEGER`) that is **NEVER reused** for the lifetime of that connection/session and frame namespace.
+   - Within a live physical connection/session and frame-document namespace `(f ?? "", fd ?? "")`, every client-allocated operation ID (`call`, `stream`, `sub`) MUST be a positive integer (`1 <= id <= Number.MAX_SAFE_INTEGER`) that is **NEVER reused** for the lifetime of that connection/session and frame-document namespace.
    - A strictly monotonically increasing counter starting at `1` (incremented on every new `call`, `stream`, or `sub`) satisfies this requirement.
-   - Because IDs are never reused within a live connection/frame, a delayed reply (`ok`, `item`, `end`, `err`) for a timed-out or cancelled operation can NEVER accidentally settle a newer operation.
-   - Both endpoints MUST key operations by composite key `(attachmentId, f ?? "", id)` — NEVER by `id` alone.
+   - Because IDs are never reused within a live connection/frame-document, a delayed reply (`ok`, `item`, `end`, `err`) for a timed-out or cancelled operation can NEVER accidentally settle a newer operation.
+   - Both endpoints MUST key operations by composite key `(attachmentId, f ?? "", fd ?? "", id)` — NEVER by `id` alone (and on relayed frames, distinct `fd` prevents a reloaded iframe starting at `id = 1` from colliding with late frames of the previous document occupying the same frame name `f`).
 2. **Physical attachment isolation:**
    - Every live connection (Pipe, WebSocket, Multiplexed SSE stream, Pure-GET SSE stream) and every registration attempt has a distinct internal lifetime (`attachmentId`).
    - Late messages, closes, `context()` resolutions, acknowledgements, or HTTP control responses from a closed or superseded connection MUST be ignored and MUST NEVER cancel, mutate, or remove work belonging to a replacement connection or another active connection of the same logical client.
@@ -104,7 +105,7 @@ type WireFrame =
 - **Pre-dispatch failures (always `outcome: "not-sent"`):** invalid `timeoutMs` (`BAD_INPUT`), client input schema failure (`BAD_INPUT`), non-portable input (`BAD_INPUT`), pre-aborted `AbortSignal` (`CANCELLED`), unsupported op (`UNSUPPORTED`), transport `"reconnecting"` (`OFFLINE`), transport `"closed"` (`DISCONNECTED`).
 - **Post-dispatch settlement:**
   - `{ t: "ok", v? }` → validate optional output schema (failure rejects with `BAD_INPUT`/`unknown`), resolve with `v` (`undefined` if omitted).
-  - `{ t: "err", e }` → clamp any wire `"not-sent"` to `"unknown"`, reject with revived `IpcError`.
+  - `{ t: "err", e }` → normalize missing, invalid, or `"not-sent"` `e.outcome` to `"unknown"` (`01` §4.2), reject with revived `IpcError`.
   - Abort / `timeoutMs` → send `{ t: "cancel" }` (or abort HTTP fetch), reject `CANCELLED`/`TIMEOUT` (`outcome: "unknown"`).
   - Unexpected disconnect → reject `DISCONNECTED` (`outcome: "unknown"`). **MUST NEVER replay.**
 - **Backend cancellation:** On `cancel`, `frame_close`, reload, or disconnect, backend MUST abort `ctx.signal` and suppress any subsequent `ok`/`err`.
@@ -192,7 +193,7 @@ An adapter MUST NEVER falsely claim registration confirmation (sending a request
 |---|---|---|---|
 | **WebSocket (`wsTransport`)** | Client sends `{ t: "sub", id, op, i?, f? }` (monotonic `id`). Backend completes staged `startSub` and emits `{ t: "ok", id, f? }` before any `item`/`end`. Client resolves `sub.ready` ONLY on matching `{ t: "ok" }` for the active `(attachmentId, id)`. | Sending `sub`, socket `open`, `hello`, or receiving `item`. | Disconnect clears `wireId` and `confirmed`; reconnect allocates a fresh monotonic `id` on the new attachment and independently awaits `{ t: "ok" }`. |
 | **Desktop Pipes (`pipeTransport`)** | Identical `{ t: "sub" }` → `{ t: "ok" }` Pipe handshake. | Sending `sub`, `hello`, or `item`. | Factory-backed reconnecting pipe matches WS; fixed pipe terminates with `DISCONNECTED`. |
-| **Multiplexed SSE (`GET /events` + `POST /sub`)** | Client sends `POST /sub` `{ id, op, i? }` with monotonic `id`. Backend completes staged `startSub`, writes `data: {"t":"ok","id":...,"f?":...}\n\n` (followed by staged `item`s / `end`) onto the live SSE stream, and returns `204` (or `4xx/5xx` `{ error }` on failure). Client resolves `sub.ready` **ONLY upon receiving matching `{ t: "ok" }` on the live SSE stream**. | Sending `POST /sub`, receiving HTTP `204`, or SSE `hello`. | If `POST /sub` fails transiently (network error, `5xx`, or `410` stale channel) while the SSE reader has not yet observed EOF, the client MUST actively retry registration or trigger SSE channel recovery rather than hanging indefinitely waiting for an unrelated future disconnect! If caller unsubscribes while `POST /sub` is in flight, client MUST send `POST /cancel` once `POST /sub` completes so no server subscription leaks. |
+| **Multiplexed SSE (`GET /events` + `POST /sub`)** | Client opens `GET /events?client=<id>` and receives `hello` carrying unique physical connection token `conn`. Client sends `POST /sub` `{ id, op, i? }` with headers `x-ipc-client`, `x-ipc-conn: <conn>` (plus `x-ipc-frame`/`x-ipc-frame-doc` when relayed). Backend verifies `conn` matches the active SSE stream, completes staged `startSub`, writes `data: {"t":"ok","id":...,"f?":...,"fd?":...}\n\n` (followed by staged `item`s / `end`) onto that SSE stream, and returns `204` (or `4xx/5xx` `{ error }` on failure). Client resolves `sub.ready` **ONLY upon receiving matching `{ t: "ok" }` on that active SSE stream**. | Sending `POST /sub`, receiving HTTP `204`, or SSE `hello`. | If `POST /sub` fails transiently (network error, `5xx`, or `410` stale channel) for the **current** `conn` while the SSE reader has not yet observed EOF, the client MUST actively retry registration or trigger SSE channel recovery rather than hanging indefinitely waiting for an unrelated future disconnect! Any `410` or late error belonging to a **superseded** `conn` MUST be ignored. If caller unsubscribes while `POST /sub` is in flight, client MUST send `POST /cancel` (with the same `x-ipc-conn`) once `POST /sub` completes so no server subscription leaks. |
 | **Pure-GET SSE (`GET /events/<op>?topic=...`)** | Server sends `200 text/event-stream` + `hello`, completes staged `startSub` (wire `id = 1`), and writes `data: {"t":"ok","id":1}\n\n` before any staged `item`s / `end` (or `err` and closes). Client resolves `sub.ready` **ONLY on `{ t: "ok", id: 1 }`** matching the current GET attempt. | HTTP `200` headers or `hello`. | EOF / `5xx` / network error before `ok` keeps `sub.ready` pending across backoff until a fresh GET receives `{ t: "ok", id: 1 }`. HTTP `4xx` or `{ t: "err" }` is terminal. Subsequent reconnects independently await `{ t: "ok", id: 1 }`. |
 | **Iframe Relays (`relayPipe` / `relayIframe` / `enableIframeBridge`)** | Parent checks `only` allowlist (`FORBIDDEN` if denied) and subscribes upstream with `{ frame }`. Parent forwards `{ t: "ok", id }` to child **ONLY after upstream `sub.ready` resolves**, strictly BEFORE forwarding any `item` or `end` frames (`05` §2.2). | Receiving child `sub` or calling upstream `subscribe()`. | Transient parent disconnect before initial `ok` keeps both parent and child `sub.ready` pending until backend confirms on reconnect; post-ready reconnects independently re-confirm upstream and forward any `err` to child. |
 | **Custom `onSignal` (`customRoutes`)** | Adapter constructs `Unsubscribe` via `makeUnsubscribe(stop, ready, closed)` and resolves `ready` ONLY upon genuine remote registration confirmation. | Local listener installation or request dispatch. | Adapter-defined (MUST uphold §4.1 guarantees). |
@@ -213,14 +214,15 @@ Every `op` path segment MUST be encoded with `encodeURIComponent(op)` and decode
    - Otherwise respond `403 Forbidden` with `{ error: { code: "FORBIDDEN", message: "Origin not allowed", outcome: "rejected" } }` (and refuse upgrade).
 3. When `Origin` matches an entry in `options.origins`, set:
    - `Access-Control-Allow-Origin: <origin>`
-   - `Access-Control-Allow-Headers: content-type, authorization, x-ipc-client, x-ipc-frame`
+   - `Access-Control-Allow-Headers: content-type, authorization, x-ipc-client, x-ipc-conn, x-ipc-frame, x-ipc-frame-doc`
    - `Access-Control-Allow-Methods: GET, POST, OPTIONS`
    - `Vary: Origin`
 
 ### 5.2 Correlation and Auth Headers
 
 - **`x-ipc-client`:** Logical root `clientId` matching `?client=<id>` on `GET /events` and `GET /ws`. Correlation only — NEVER authentication.
-- **`x-ipc-frame`:** Frame name stamped by parent iframe relay on HTTP calls, NDJSON streams, and multiplexed SSE control POSTs (`client.id = "${rootId}:${frame}"`, `client.frame = frame`).
+- **`x-ipc-conn`:** Physical multiplexed SSE connection identifier returned in `ServerHelloFrame.conn` from `GET <base>/events`. REQUIRED on `POST <base>/sub`, `POST <base>/cancel`, and `POST <base>/frame-close` so delayed control POSTs from a closed/replaced SSE stream can NEVER affect its replacement.
+- **`x-ipc-frame` & `x-ipc-frame-doc`:** Stable human-readable frame name (`x-ipc-frame`) and parent-assigned unique per-document identifier (`x-ipc-frame-doc`) stamped by a parent iframe relay on HTTP calls, NDJSON streams, Pure-GET SSE requests, and multiplexed SSE control POSTs. Backend constructs the relayed logical client ID as `${rootId}:${frame}:${frameDocId}` (or `${rootId}:${frame}` only if `frameDocId` is omitted by a non-reloading custom peer) with `client.frame = frame`.
 - **`authorization` & `cookie`:** Extracted as lowercase keys in `auth` and passed to `context()`. On WebSocket `hello`, `{ ...upgradeAuth, ...(hello.auth ?? {}) }` is passed so browser WebSockets can supply Bearer tokens via `hello.auth`.
 
 ### 5.3 The 6 Web Routes
@@ -247,11 +249,11 @@ Every `op` path segment MUST be encoded with `encodeURIComponent(op)` and decode
 #### Route 2 — HTTP JSON Call (`POST <base>/call/<op>`) — *HTTP JSON-Only Profile*
 - **Enabled when:** `http !== false` (default `true`).
 - Requires **zero** persistent connections, **zero** streaming decoders, **zero** SSE/WS/NDJSON support.
-- **Request:** `POST <base>/call/<encodeURIComponent(op)>`, optional `x-ipc-client`, optional `x-ipc-frame`, body = UTF-8 JSON input or 0-byte empty body (`undefined`). Server MUST accept a 0-byte body regardless of `Content-Type`; malformed non-empty JSON MUST return `400 Bad Request` (`BAD_INPUT`/`rejected`).
+- **Request:** `POST <base>/call/<encodeURIComponent(op)>`, optional `x-ipc-client`, optional `x-ipc-frame` + `x-ipc-frame-doc`, body = UTF-8 JSON input or 0-byte empty body (`undefined`). Server MUST accept a 0-byte body regardless of `Content-Type`; malformed non-empty JSON MUST return `400 Bad Request` (`BAD_INPUT`/`rejected`).
 - **Response:**
   - `result === undefined`: `204 No Content`, empty body.
   - Defined `result` (including `null`): `200 OK`, `Content-Type: application/json`, body = JSON.
-  - Failure: status from `01` §4.3 (unknown custom code: `500` if `outcome === "unknown"`, else `400`), JSON body `{ error: SerializedIpcError }`.
+  - Failure: status from `01` §4.3 (unknown custom code: `500` if `outcome === "unknown"`, else `400`), JSON body `{ error: WireError }` (with required `outcome`).
 
 #### Route 3 — HTTP NDJSON Stream (`POST <base>/stream/<op>`) — *HTTP NDJSON Profile*
 - **Enabled when:** `streams === true` (default `false`; independently configurable from `http`).
@@ -268,18 +270,20 @@ Every `op` path segment MUST be encoded with `encodeURIComponent(op)` and decode
 - **Enabled when:** `sse !== false` and `http !== false` (or control POSTs enabled).
 - **`GET <base>/events?client=<id>`:**
   - Authenticates via `context()` before opening stream.
-  - Creates a new physical attachment (`attachmentId`). If a previous multiplexed SSE channel exists for the same `client` ID, tears down ONLY that prior SSE channel's attachment (NEVER touching an unrelated WS attachment for the same `client` ID!).
+  - Creates a new physical attachment with a fresh, unique, opaque connection identifier `conn` (e.g., CSPRNG UUID). If a previous multiplexed SSE channel exists for the same `client` ID, tears down ONLY that prior SSE channel's attachment (NEVER touching an unrelated WS attachment for the same `client` ID!).
   - Headers: `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`. Idle timeout disabled.
-  - Emits `data: {"t":"hello","v":1,"client":...,"services":...}\n\n`, then `: ping\n\n` keepalives (default `ssePingMs = 15000`, ignored by clients), and `data: <WireFrame>\n\n` for `ok`, `item`, `end`, `err` (with `f?`).
+  - Emits `data: {"t":"hello","v":1,"client":...,"services":...,"conn":"<connId>"}\n\n`, then `: ping\n\n` keepalives (default `ssePingMs = 15000`, ignored by clients), and `data: <WireFrame>\n\n` for `ok`, `item`, `end`, `err` (with `f?`, `fd?`).
 - **`POST <base>/sub`, `POST <base>/cancel`, `POST <base>/frame-close`:**
-  - Require `x-ipc-client` matching a live SSE channel; if missing/stale, respond `410 Gone` (`DISCONNECTED`/`unknown`).
-  - Optional `x-ipc-frame` scopes the peer to `${rootId}:${frame}`.
-  - `POST /sub` `{ id, op, i? }`: runs staged `startSub` (`04` §4), writing `ok` → staged `item`s (→ `end`) or `err` onto the SSE channel; responds `204` on registration or `{ error }` (`4xx/5xx`) on registration failure.
-  - `POST /cancel` `{ id }`: tears down subscription `(frame, id)` on the SSE channel, returns `204`.
-  - `POST /frame-close` `{ f }`: tears down ONLY frame `f` on that SSE channel, returns `204`.
+  - MUST include BOTH `x-ipc-client` AND `x-ipc-conn`.
+  - Server MUST verify that an active multiplexed SSE channel exists for `x-ipc-client` **AND** that `x-ipc-conn` matches that channel's exact current `conn` identifier. If missing, unknown, or stale (belonging to a closed/replaced SSE connection), the server MUST reject with **`410 Gone`** (`{ error: { code: "DISCONNECTED", message: ..., outcome: "unknown" } }`) and MUST NOT mutate the replacement SSE channel!
+  - Optional `x-ipc-frame` + `x-ipc-frame-doc` identify the relayed iframe document peer `${rootId}:${frame}:${frameDocId}` with `client.frame = frame`.
+  - `POST /sub` `{ id, op, i? }`: runs staged `startSub` (`04` §4), writing `ok` → staged `item`s (→ `end`) or `err` onto the matching SSE channel; responds `204` on registration or `{ error }` (`4xx/5xx`) on registration failure.
+  - `POST /cancel` `{ id }`: tears down subscription `(frame, frameDocId, id)` on the matching SSE channel, returns `204`.
+  - `POST /frame-close` `{ f, fd? }`: tears down ONLY the peer matching `(f, fd)` (or frame `f` if `fd` omitted) on the matching SSE channel, returns `204`.
 
 #### Route 4b — Pure-GET SSE (`GET <base>/events/<op>?client=<id>&topic=<json>`) — *Pure-GET SSE Profile*
 - **Enabled when:** `sse !== false`. Requires **zero** `POST` routes.
+- Supports optional `x-ipc-frame` and `x-ipc-frame-doc` headers when a parent iframe relay forwards a Pure-GET SSE subscription (deriving the exact logical `ClientInfo` `{ id: "${rootId}:${frame}:${frameDocId}", transport: "http", frame }`).
 - Malformed `?topic=` JSON MUST return `400 Bad Request` (`BAD_INPUT`/`rejected`).
 - Authenticates via `context()` before opening stream.
 - Registers `req.signal` abort cleanup BEFORE awaiting `startSub`.

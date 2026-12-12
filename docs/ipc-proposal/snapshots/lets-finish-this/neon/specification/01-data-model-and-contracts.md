@@ -75,11 +75,13 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 
 ### 4.2 Construction, Revival, and Preservation Rules
 
-1. **Constructor defaults:** `new IpcError(code, message?, options?)` defaults `message` to `code` and `outcome` to `"rejected"` (explicit intentional business refusals in handlers; unhandled non-`IpcError` throws always map to `INTERNAL` with `outcome: "unknown"`).
-2. **`toJSON()`:** MUST return `{ code, message, outcome }` and include `data` ONLY when `data !== undefined`.
+1. **Constructor defaults:** `new IpcError(code, message?, options?)` defaults `message` to `code` and `outcome` to `"rejected"` (explicit intentional business refusals in handlers; unhandled non-`IpcError` throws always map to `INTERNAL` with `outcome: "unknown"`). Authors choosing `"rejected"` assert that the requested side effect did not occur.
+2. **`toJSON()` and normative wire format:** Every conformant backend MUST include a valid `outcome` (`"rejected"` or `"unknown"`) on every `WireError` transmitted over any transport (`toJSON()` returns `{ code, message, outcome }` and includes `data` ONLY when `data !== undefined`).
 3. **Cross-realm `isIpcError(error, code?)`:** MUST identify `IpcError` across JS realms (iframes, workers, dual module instances) using an internal brand property or global symbol (e.g., `Symbol.for("sweetipc.error")` or a non-enumerable brand), NOT solely `instanceof`. When `code` is provided, returns `true` iff the brand matches AND `error.code === code`.
 4. **Custom application error codes:** Backend handlers MAY throw `new IpcError("<CUSTOM_CODE>", message, { outcome, data })`. Implementations MUST preserve `code`, `message`, `outcome`, and JSON-serializable `data` verbatim across every transport.
-5. **Remote `"not-sent"` prohibition:** A backend wire response MUST NEVER cause a client to report `outcome: "not-sent"` for a request that was already dispatched. If a remote wire error arrives with `outcome: "not-sent"`, the client MUST clamp `outcome` to `"unknown"`.
+5. **Defensive wire error revival:** When a client revives a remote `WireError` from an already-dispatched request:
+   - If `outcome` is `"rejected"` or `"unknown"`, preserve it verbatim.
+   - If `outcome` is **missing, invalid (any value other than `"rejected"` or `"unknown"`), or `"not-sent"`** (since an already-dispatched remote request can never be `"not-sent"`), the client MUST normalize `outcome` to **`"unknown"`**.
 6. **Unhandled backend exceptions:** Any non-`IpcError` exception thrown by a backend handler MUST be converted to `IpcError("INTERNAL", message, { outcome: "unknown" })`. Never infer retry safety solely from a code or HTTP status — always inspect `outcome`.
 
 ### 4.3 Standard Error Codes

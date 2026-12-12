@@ -11,13 +11,6 @@ export type ErrorOutcome = "not-sent" | "rejected" | "unknown";
 export interface WireError {
   code: string;
   message: string;
-  outcome?: ErrorOutcome;
-  data?: unknown;
-}
-
-export interface SerializedIpcError {
-  code: string;
-  message: string;
   outcome: ErrorOutcome;
   data?: unknown;
 }
@@ -33,7 +26,7 @@ export class IpcError extends Error {
     options?: { outcome?: ErrorOutcome; data?: unknown },
   );
 
-  toJSON(): SerializedIpcError;
+  toJSON(): WireError;
 }
 
 export function isIpcError(error: unknown, code?: string): error is IpcError;
@@ -300,7 +293,7 @@ type EmitArgs<M> = M extends SignalSpec<infer T, infer P>
     ? [P] extends [void]
       ? []
       : [payload: P]
-    : [topic: T, payload: P]
+    : [topic: T, payload: [P] extends [void] ? undefined : P]
   : never;
 
 export type ServiceEmitter<S extends ServiceShape> = {
@@ -431,7 +424,10 @@ export interface Pipe {
 
 export interface SubscriptionDispatch {
   readonly clientId: string;
+  /** Stable human-readable frame name assigned by a parent iframe relay. */
   readonly frame?: string;
+  /** Unique per-document identity assigned by the parent relay for this frame attachment. */
+  readonly frameDocId?: string;
   signal?: AbortSignal;
 }
 
@@ -456,7 +452,7 @@ export interface Transport {
     listener: (value: unknown) => void,
     opts: SubscriptionDispatch,
   ): Unsubscribe;
-  closeFrame?(frame: string): void;
+  closeFrame?(frame: string, frameDocId?: string): void;
   close?(): void;
 }
 

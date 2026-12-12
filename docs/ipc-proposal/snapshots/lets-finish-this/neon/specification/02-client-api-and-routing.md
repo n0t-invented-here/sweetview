@@ -79,7 +79,9 @@ resolveFor(op, kind):
 
 **Normative routing invariants:**
 - **Order-independent:** Reordering `transports: [...]` MUST resolve every `(op, kind)` to the exact same transport.
-- **Manifest semantics:** `services === null` is an explicit wildcard for the transport's supported kinds; `services === {}` (empty manifest) serves nothing.
+- **Manifest semantics (`services === null` vs concrete manifest):**
+  - `services === null` (the default on explicit `httpTransport({ baseUrl })` and pure-GET `sseTransport({ baseUrl, multiplex: false })` when no `services` option is supplied) means **optimistic kind-level wildcard**: the transport accepts any op of its supported `capabilities` kinds because no backend manifest was discovered or supplied.
+  - A concrete `ServiceManifest` (obtained from `GET <base>` discovery, Pipe/WS/SSE `hello`, `customRoutes`, or an explicit `services` option) gives **exact per-member availability**; an empty manifest `{}` serves nothing.
 - **No fallback leak or silent migration:** If an explicitly assigned transport omits `op` from its manifest, permanently closes, or fails at runtime, the client MUST NOT route or retry `op` on a wildcard fallback or another transport.
 - **Local unavailability:** If `resolveFor(op, kind)` returns `undefined`, invoking `op` MUST fail locally without network I/O with `IpcError("UNSUPPORTED", ..., { outcome: "not-sent" })`.
 
@@ -95,8 +97,8 @@ One `IpcClient` instance represents **one logical caller** (one page or one rela
    - If two transports specify different `configuredClientId`s, `createIpc` throws `CONFIG_ERROR` (§2.2 #4).
 2. **Propagation to all transports:**
    - `createIpc` MUST pass `rootClientId` to `transport.connect?.(rootClientId)` on startup.
-   - `createIpc` MUST pass `clientId: rootClientId` (and `frame` on relayed calls/streams/subs) in `DispatchOpts` / `SubscriptionDispatch` on **every** `call`, `stream`, and `subscribe` invocation — including stateless `httpTransport`, pure-GET `sseTransport`, and `customRoutes` (`onCall`, `onStream`, `onSignal`).
-   - Built-in transports MUST send that `clientId` on `hello.client`, `?client=<id>`, and `x-ipc-client` so `emitTo(ctx.client.id)` works seamlessly across HTTP, SSE, and WebSocket for the same client!
+   - `createIpc` MUST pass `clientId: rootClientId` (plus `frame` and `frameDocId` on relayed calls/streams/subs) in `DispatchOpts` / `SubscriptionDispatch` on **every** `call`, `stream`, and `subscribe` invocation — including stateless `httpTransport`, pure-GET `sseTransport`, and `customRoutes` (`onCall`, `onStream`, `onSignal`).
+   - Built-in transports MUST send `clientId` on `hello.client`, `?client=<id>`, and `x-ipc-client` (plus `f`/`fd` on Pipe frames or `x-ipc-frame`/`x-ipc-frame-doc` on HTTP/SSE when relaying an iframe) so `emitTo(ctx.client.id)` works seamlessly across HTTP, SSE, and WebSocket for both top-level pages and specific iframe documents!
 3. **Separate authorities:** To talk to two distinct backends (e.g., local desktop shell + remote cloud API), create two separate `IpcClient` instances (using `skipHost: true` for the remote client).
 4. **Principal changes:** Credentials (`auth`) and `clientId` are distinct. Switching authenticated user/account requires closing the old client (`ipc.close()`) and creating a fresh `IpcClient` so no old subscriptions or state carry across principals.
 
@@ -137,6 +139,9 @@ One `IpcClient` instance represents **one logical caller** (one page or one rela
 3. After `ipc.ready` resolves:
    - `ipc.has(member)` returns `resolveFor(member.op, member.kind) !== undefined`.
    - `ipc.has(service)` returns `true` iff at least one member in `service.$members` has `ipc.has(member) === true`.
+   - **Capability detection without discovery (`services === null`):** When a client uses an explicit wildcard transport with no discovery and no `services` manifest (for example, `createIpc({ transports: httpTransport({ baseUrl: "/ipc" }) })`), `ipc.has(member)` is **optimistic by operation kind** — it returns `true` for any `call` (including optional services like `Shell.pickFiles`, which will return server `UNSUPPORTED` if invoked) and `false` for `signal` and `stream` (when `streams: false`). Applications that require **exact per-member capability detection without discovery** MUST either:
+     1. Pass a concrete `services` manifest to the transport (`httpTransport({ baseUrl, services })`), OR
+     2. Bind members via explicit per-member ownership (`via(http).only(...)` / `via(http).calls(Notes)` / `customRoutes(...)`) with **no** wildcard fallback (in which case unassigned members such as `Shell.*` accurately report `ipc.has(...) === false` even when `transport.services === null`).
 4. **Transient reconnect vs permanent closure:**
    - During a temporary `"reconnecting"` outage, `ipc.has(...)` MUST remain `true` for structurally supported members (transient reachability is reported via `ipc.state`, not `ipc.has`).
    - If a transport permanently closes (e.g., permanent `hello` rejection or non-reconnecting drop) OR a reconnected session advertises a changed `services` manifest, `ipc.has(...)` MUST reflect the updated live availability immediately.

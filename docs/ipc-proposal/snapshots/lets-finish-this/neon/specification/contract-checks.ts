@@ -29,6 +29,7 @@ import {
   type StandardSchemaV1,
   type Unsubscribe,
   type WebMount,
+  type WireError,
 } from "./api.js";
 import {
   Shell,
@@ -85,16 +86,27 @@ const Notes = defineService("notes", {
   feed: stream(undefined, NoteParseSchema),
 });
 
-// Degenerate shapes: calls-only service and signals-only service must not break inference
+// Degenerate shapes: calls-only service, signals-only service, and keyed void-payload signal
 const CallsOnly = defineService("callsOnly", { ping: call<void, string>() });
 const SignalsOnly = defineService("signalsOnly", { tick: signal<number>() });
+const Jobs = defineService("jobs", { done: signal<{ id: string }, void>() });
 const callsOnlyImpl = implement(CallsOnly, () => ({ ping: () => "pong" }));
 const signalsOnlyImpl = implement(SignalsOnly, ({ emit }) => {
   emit.tick(1);
   return {};
 });
+const jobsImpl = implement(Jobs, ({ emit, emitTo }) => {
+  emit.done({ id: "123" }, undefined);
+  emitTo("c1").done({ id: "123" }, undefined);
+  // @ts-expect-error keyed void signal must pass explicit undefined payload arg (never 1 arg)
+  emit.done({ id: "123" });
+  // @ts-expect-error keyed void signal must pass explicit undefined payload arg (never 1 arg)
+  emitTo("c1").done({ id: "123" });
+  return {};
+});
 void callsOnlyImpl;
 void signalsOnlyImpl;
+void jobsImpl;
 
 // ============================================================================
 // 2. Backend Authoring & Strict Positional Emits
@@ -170,8 +182,14 @@ const backend = createBackend([notesImpl], {
 backend.emit(Notes.changed, sampleKey, sampleNote);
 backend.emit(Notes.notice, { to: "alice" });
 backend.emit(Notes.heartbeat);
+backend.emit(Jobs.done, { id: "123" }, undefined);
+backend.emitTo("c1", Jobs.done, { id: "123" }, undefined);
 backend.emitTo((c) => c.frame === "panel", Notes.changed, sampleKey, sampleNote);
 
+// @ts-expect-error keyed void signal must pass explicit undefined payload arg on backend.emit
+backend.emit(Jobs.done, { id: "123" });
+// @ts-expect-error keyed void signal must pass explicit undefined payload arg on backend.emitTo
+backend.emitTo("c1", Jobs.done, { id: "123" });
 // @ts-expect-error a call member cannot be passed to backend.emit
 backend.emit(Notes.get, sampleKey);
 // @ts-expect-error wrong payload type on backend.emit
@@ -210,6 +228,7 @@ const legacy = customRoutes("legacy-rest", [
   onCall(Notes.get, async ({ id }, opts) => {
     void opts.clientId;
     void opts.frame;
+    void opts.frameDocId;
     return { ...sampleNote, id };
   }),
   onStream(Notes.scan, async function* ({ id }) {
@@ -217,6 +236,7 @@ const legacy = customRoutes("legacy-rest", [
   }),
   onSignal(Notes.notice, (_topic, listener, opts) => {
     void opts.clientId;
+    void opts.frameDocId;
     listener({ to: "ok" });
     return makeUnsubscribe(() => {}, Promise.resolve(), new Promise(() => {}));
   }),
@@ -366,7 +386,11 @@ export async function consume(ipc: IpcClient = client) {
   handle.close();
 
   const err = new IpcError("CONFLICT", "stale", { outcome: "rejected" });
-  void err.toJSON();
+  const wireErr: WireError = err.toJSON();
+  // @ts-expect-error WireError.outcome is required on normative wire errors
+  const badWireErr: WireError = { code: "CONFLICT", message: "stale" };
+  void wireErr;
+  void badWireErr;
 
   return { hasNotes, hasGet, got, checkedNote, voidValidated, termErr, badStream, endpoint };
 }

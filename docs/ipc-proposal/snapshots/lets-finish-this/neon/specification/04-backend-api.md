@@ -25,9 +25,9 @@ Normative TypeScript declarations for all backend symbols live in [`api.d.ts`](.
 Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separated by method; no key inside a signal payload (such as `{ to: string }`) is ever interpreted as a routing directive.
 
 1. **Positional argument mapping:**
-   - `0` args → `(topic = undefined, payload = undefined)`.
-   - `1` arg → `(topic = undefined, payload = args[0])`.
-   - `2` args → `(topic = args[0], payload = args[1])`.
+   - `0` args → `(topic = undefined, payload = undefined)` (zero-topic void signal).
+   - `1` arg → `(topic = undefined, payload = args[0])` (zero-topic payload signal).
+   - `2` args → `(topic = args[0], payload = args[1])` (topic-keyed signal — including keyed `void`-payload signals, which MUST pass `(topic, undefined)` as enforced by `EmitArgs` in [`api.d.ts`](./api.d.ts)).
 2. **Delivery matching:** An emission to `(op, topic, payload, target?)` delivers `payload` to every currently **active** (already confirmed — NEVER `"registering"` or `"closed"`) subscription `sub` across ALL live physical attachments where:
    - `sub.op === op`, AND
    - `sub.topicKey === canonicalKey(topic)` (`01` §3), AND
@@ -40,13 +40,13 @@ Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separa
 
 ## 3. Logical Client Presence and Independent Physical Attachments
 
-One logical client (`clientId`, or `${rootId}:${frame}` for a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
+One logical client (`clientId`, or `${rootId}:${frame}:${frameDocId}` for a specific document occupying a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
 
 1. **Logical vs physical separation:**
-   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream, each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
-   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** (keyed by `(attachmentId, frame ?? "", opId)`), NOT solely to `clientId`.
+   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream — identified on the wire by its unique `conn` token — and each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
+   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** (keyed by `(attachmentId, f ?? "", fd ?? "", opId)`), NOT solely to `clientId`.
    - Closing or replacing attachment `A1` MUST tear down ONLY the ops and subscriptions owned by `A1`, leaving attachment `A2` (e.g., an SSE subscription for the same logical `clientId` when a WebSocket closes) completely intact!
-   - Late messages, closes, `context()` results, or HTTP control POSTs from a closed/superseded attachment MUST be ignored and MUST NEVER interfere with its replacement.
+   - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-conn` from a closed/superseded attachment MUST be rejected/ignored (`410 Gone` for stale SSE control POSTs) and MUST NEVER interfere with its replacement.
 2. **Presence (`backend.clients()`, `onConnect`, `onDisconnect`):**
    - A logical client (`ClientInfo`) is considered connected while it has **at least one** live physical attachment (`attachmentCount >= 1`).
    - `onConnect(client)` MUST fire when a logical client transitions `0 → 1` live attachments (including for relayed frame clients once they first attach/send work on a live attachment).
@@ -197,4 +197,4 @@ A backend written in Rust, C++, Go, or another language does NOT need the TypeSc
 2. Advertises its actual `ServiceManifest` and enabled facilities accurately in `hello` and `GET <base>`.
 3. Implements `void` vs `null` distinction (`01` §2), `WireError` codes and outcomes (`01` §4), and canonical topic equality (`01` §3).
 4. Enforces the staged `startSub` ordering in §4 (never emitting `item` before `ok`, discarding staged items on failure/cancel, emitting `ok` → staged items → `end` on clean one-shot signals).
-5. Maintains independent physical attachment lifetimes (`§3`), monotonic non-reusable ID scoping `(attachmentId, f ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `frame_close` isolation (`05` §2).
+5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `conn` verification on control POSTs), monotonic non-reusable ID scoping `(attachmentId, f ?? "", fd ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(f, fd)` `frame_close` isolation (`05` §2).
