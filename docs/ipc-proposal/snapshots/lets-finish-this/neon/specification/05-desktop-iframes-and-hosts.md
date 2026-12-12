@@ -1,237 +1,178 @@
-# 05 — Multi-Window Identity, Iframe Relays, Desktop `Shell`, Single-Instance, and Host Adapters
+# 05 — Multi-Window Identity, Iframe Relays, Optional Desktop `Shell`, Single-Instance, and Host Adapters
 
-This document specifies how multiple native windows and multiple child `<iframe>` views share one backend without cross-talk, the exact `MessageChannel` iframe relay protocol, the optional desktop `Shell` service contract, the OS-level single-instance CLI forwarding protocol, and normative host adapter requirements.
+**Conformance Scope:** This document defines **Layer 4 (Optional Desktop & Iframe Profiles)**. A plain web deployment (e.g., HTTP JSON-only, SSE, or WebSocket without iframes or desktop shell features) inherits **zero** obligations from this document. Browser deployments using iframes inherit §1–§2. Desktop hosts exposing `Shell` or native WebView bridges inherit §1 and §3–§5 as applicable.
 
----
-
-## 1. Multi-Window and Multi-Iframe Identity Model
-
-Every view talking to a backend is identified by a host/backend-assigned `ClientInfo`:
-
-```ts
-export interface ClientInfo {
-  readonly id: string;
-  readonly transport: string;
-  readonly window?: string;
-  readonly frame?: string;
-}
-```
-
-### Normative Identity Rules
-
-1. **Top-level view:**
-   - `id`: root client ID (`hello.client`, `x-ipc-client`, or backend-generated UUID if absent).
-   - `transport`: transport kind assigned by the backend/host (`"http"`, `"ws"`, `"native"`, `"electron"`, `"tauri"`, `"wry"`, `"qt"`, `"memory"`, etc.).
-   - `window`: assigned EXCLUSIVELY by the desktop host in `backend.attach(pipe, { transport, window })`; omitted on plain browser connections. Backends MUST NOT accept `window` from client messages.
-   - `frame`: omitted (`undefined`) for top-level frames.
-2. **Relayed `<iframe>` view:**
-   - `id`: MUST be `${rootId}:${frameName}`.
-   - `transport`: inherited from parent connection.
-   - `window`: inherited from parent connection (when present).
-   - `frame`: `frameName`, assigned EXCLUSIVELY by the parent relay (stamped onto `frame.f` on Pipe frames or `x-ipc-frame` on HTTP/SSE requests).
-3. **Targeting invariants:**
-   - `emitTo(ctx.client.id)` MUST reach ONLY the exact invoking view (top-level window OR specific iframe), including across HTTP calls + multiplexed SSE.
-   - `emitTo((c) => c.window === "win-1")` MUST reach `win-1` main frame AND all iframes inside `win-1`.
-   - `emitTo((c) => c.window === "win-1" && !c.frame)` MUST reach ONLY `win-1`'s main frame.
-   - `emitTo((c) => c.window === "win-1" && c.frame === "inspector")` MUST reach ONLY that specific iframe.
+Normative TypeScript declarations for the optional desktop profile live in [`shell.d.ts`](./shell.d.ts).
 
 ---
 
-## 2. Iframe Relay Specification (`relayPipe`, `relayIframe`, `enableIframeBridge`)
+## 1. Multi-Window and Multi-Iframe Identity (`I1`–`I7`)
 
-Iframes share their parent window's single backend connection (1 Pipe, 1 WebSocket, or 1 multiplexed SSE stream per window/tab) instead of opening separate sockets or exhausting HTTP/1.1 connection limits.
+Every view talking to a backend is identified by a host/backend-assigned `ClientInfo` (`{ id, transport, window?, frame? }` in [`api.d.ts`](./api.d.ts) §5):
+
+1. **One logical caller (`I1`):**
+   - One `IpcClient` instance represents one page or one relayed frame at one backend authority.
+   - `ctx.client.id` is its stable, opaque correlation ID for that document lifetime — identical across HTTP, SSE, and WebSocket transports bound to the same `IpcClient` (`02` §3).
+   - Each operation reports the actual `transport` that carried it (`"http"`, `"ws"`, `"native"`, `"electron"`, `"tauri"`, `"wry"`, `"qt"`, `"memory"`, etc.).
+   - Client IDs are correlation handles only and NEVER grant permissions.
+2. **Independent physical connection lifetimes (`I2`):**
+   - Each live connection (Pipe, WebSocket, Multiplexed SSE, Pure-GET SSE) and each subscription attempt has a distinct internal lifetime (`attachmentId`).
+   - Closing or replacing one connection retires ONLY its own work (`04` §3): closing a WebSocket leaves an independently connected SSE listener for the same page intact.
+   - Late messages, closes, acknowledgements, `context()` results, or HTTP control responses from a retired connection MUST NOT remove a replacement, revive a departed client, or settle an operation on a newer connection.
+3. **Host/parent provenance (`I4`):**
+   - Desktop hosts assign `window` via `backend.attach(pipe, { transport, window })`. Backends MUST NEVER accept `window` from client messages.
+   - Parent relays assign `frame` (`f` on Pipe frames, `x-ipc-frame` on HTTP/SSE requests). Backends form relayed client IDs as `${rootId}:${frame}` inheriting the parent's `window` and `transport`.
+   - `emitTo(ctx.client.id)` MUST deliver ONLY to the exact originating view (parent or specific iframe), even across split transports (e.g., HTTP call → SSE signal).
+   - A parent retains its own logical identity (`frame === undefined`) regardless of relayed child traffic.
+4. **Distinct live siblings (`I5`):**
+   - Simultaneously attached sibling iframes on the same parent MUST have distinct frame names.
+   - Calling `relayPipe` with a `name` already held by another live sibling MUST throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })`. Auto-generated names MUST be unique across live siblings.
+5. **Document & window lifetime (`I7`):**
+   - A new document loaded on an existing bridge (second `hello` on Pipe, or iframe reload) replaces its predecessor: retire all old calls, streams, listeners, relays, and document-owned close guards BEFORE accepting work for the replacement, and assign the new document a fresh logical `clientId`.
+   - Closing any native window — including the first window opened — MUST leave all surviving windows and the shared backend completely operational.
+
+---
+
+## 2. Iframe Relay Protocol (`relayPipe`, `relayIframe`, `enableIframeBridge`)
+
+Iframes share their parent window's single backend connection (1 Pipe, 1 WebSocket, or 1 multiplexed SSE stream per window/tab) instead of opening separate connections.
 
 ### 2.1 Child ↔ Parent `MessageChannel` Handshake
 
-When `createIpc` runs inside an iframe (`window.parent && window.parent !== window`, `!options.skipHost`, `window.__sweetipc__` absent):
+When `createIpc` runs in a child frame (`window.parent && window.parent !== window`, `!options.skipHost`, `window.__sweetipc__` absent):
 
-1. Child creates a `MessageChannel` (`port1`, `port2`), wraps `port1` as a `Pipe`, and listens on `port1` for the exact control string `"__sweetipc_ready__"`.
-2. Child calls:
+1. Child creates a `MessageChannel` (`port1`, `port2`), wraps `port1` as a `Pipe`, listens on `port1` for the exact string `"__sweetipc_ready__"`, and posts:
    ```ts
    const targetOrigin =
      options.parentOrigin ??
      (window.location.origin !== "null" ? window.location.origin : "*");
    window.parent.postMessage({ sweetipc: "connect" }, targetOrigin, [port2]);
    ```
-3. Child waits up to `400ms` (default) for `"__sweetipc_ready__"` on `port1`:
-   - If received: removes the ready listener and proceeds with standard `pipeTransport(pipe, { label: "iframe" })` `hello` handshake.
-   - If timed out: closes `port1` and falls through to `options.url` discovery (if configured).
-4. **Parent-side acceptance:**
+2. Child waits up to `400ms` (default) for `"__sweetipc_ready__"`:
+   - On receipt: removes the ready listener and begins the standard `pipeTransport` `hello` handshake over `port1`.
+   - On timeout: closes `port1` and falls through to `options.url` discovery (if configured).
+3. **Parent acceptance:**
    - **`relayIframe(iframe, { name?, origin?, only? })`:**
-     - MUST check `event.source === iframe.contentWindow`.
-     - MUST check `event.origin === expectedOrigin` (where `expectedOrigin = opts.origin ?? location.origin`, when non-empty).
-     - MUST check `event.data?.sweetipc === "connect"` and `event.ports[0]` is a `MessagePort`.
-     - Frame name defaults to `opts.name ?? iframe.dataset.ipcFrame ?? (iframe.name || generatedName)`.
+     - MUST verify `event.source === iframe.contentWindow`, `event.origin === (opts.origin ?? location.origin)` (when non-empty), `event.data?.sweetipc === "connect"`, and `event.ports[0]` is a `MessagePort`.
+     - Frame name defaults to `opts.name ?? iframe.dataset?.ipcFrame ?? (iframe.name || uniqueGeneratedName)`.
    - **`enableIframeBridge({ allowedOrigins? })`:**
      - `allowedOrigins` defaults to `[location.origin]`.
-     - MUST verify `event.origin` is in `allowedOrigins` (when non-empty) AND `event.source` matches an existing child `<iframe>` element's `contentWindow`.
-     - Frame name defaults to `iframe.dataset.ipcFrame || iframe.name || "iframe-<seq>"`.
-   - **Iframe reload teardown:** If a previous relay attachment exists for that same `iframe` / `contentWindow`, the parent MUST invoke the previous relay's cleanup (aborting old ops/subs and sending `frame_close` to the backend) BEFORE attaching the new port.
-   - Parent attaches `relayPipe(portToPipe(port), { name, only })` and immediately sends `"__sweetipc_ready__"` on `port`.
+     - MUST verify `event.origin` is in `allowedOrigins` (when non-empty) and `event.source` matches an existing child `<iframe>` element's `contentWindow`.
+   - **Iframe reload:** If a previous relay attachment exists for that same `iframe` / `contentWindow`, parent MUST invoke the previous attachment's cleanup (aborting old ops/subs and sending `frame_close`) BEFORE attaching the new port and posting `"__sweetipc_ready__"`.
 
-### 2.2 Parent `relayPipe(childPipe, { name, only? })` Normative Behavior
+### 2.2 Parent `relayPipe(childPipe, { name, only? })` Normative Rules
 
-1. **Handshake gating & `hello` handling:**
-   - Frames arriving from the child BEFORE the child's `hello` handshake completes MUST be ignored.
-   - Upon receiving child `{ t: "hello" }`, parent MUST `await parentIpc.ready`. If a second `hello` arrives on the same `childPipe`, parent MUST tear down prior child ops/subs first (same reload rule as `03` §2.3).
-   - Parent computes child `services`:
-     - If parent's combined manifest is concrete (`!== null`): filter it by `only` (if provided).
-     - If parent's combined manifest is wildcard (`null`) and `only` is provided: build a manifest containing exactly the allowed `BoundMember`s (preserving their `kind`).
-     - If wildcard and no `only`: `services = null`.
-   - Parent replies:
-     ```json
-     {
-       "t": "hello",
-       "v": 1,
-       "client": { "id": "<parentId>:<name>", "transport": "<parentTransport>", "window": "<parentWindow>", "frame": "<name>" },
-       "services": "<childServices>",
-       "caps": { "calls": "<bool>", "streams": "<bool>", "signals": "<bool>" }
-     }
-     ```
+1. **Handshake gating & manifest intersection:**
+   - Ignore all frames from `childPipe` arriving before child's `hello` completes.
+   - A second `hello` on the same `childPipe` retires prior child ops/subs first (reload rule).
+   - Await `parentIpc.ready`, compute child `services` by intersecting the parent's effective routes with `only` (preserving every allowed member's exact `MemberKind` — NEVER defaulting wildcard members to `"call"`!), and reply `{ t: "hello", v: 1, client: { id: "${parentId}:${name}", transport, window, frame: name }, services, caps }`.
 2. **Allowlist enforcement (`only`):**
-   - Before forwarding ANY `call`, `stream`, or `sub` frame from the child, parent MUST check `only` (if configured).
-   - If disallowed, parent MUST reply `{ t: "err", id: frame.id, e: { code: "FORBIDDEN", message: ..., outcome: "rejected" } }` directly to the child and MUST NOT forward the frame upstream.
-3. **Frame stamping:**
-   - Every forwarded `call`, `stream`, and `sub` MUST carry `{ frame: name }` into the parent's dispatch options, causing the upstream transport to stamp `f: name` (Pipe/WS) or `x-ipc-frame: name` (HTTP/SSE). Any `f` field present on the child's inbound frame MUST be ignored/overwritten.
-4. **Relayed `stream` backpressure:**
-   - Parent MUST maintain an independent `32`-item credit window toward the child (`credit` frames from child replenish credits) and pause pulling from the upstream `AsyncIterable` when child credits reach `0`.
-   - Child `cancel` MUST abort the upstream `AbortController` so the backend generator stops cleanly.
-5. **Relayed `sub` and end-to-end `sub.ready` confirmation:**
+   - Check `only` on every inbound `call`, `stream`, and `sub` (both typed and by-name).
+   - Refused ops MUST return `{ t: "err", id: frame.id, e: { code: "FORBIDDEN", message: ..., outcome: "rejected" } }` directly to the child and MUST NOT reach upstream.
+   - A blocked child MUST NOT bypass its relay by silently establishing an alternate direct connection.
+3. **Frame stamping & monotonic IDs:**
+   - Ignore/overwrite any `f` sent by the child; stamp `{ frame: name }` onto every upstream dispatch (`f: name` on Pipe/WS, `x-ipc-frame: name` on HTTP/SSE).
+   - Maintain monotonic non-reusable upstream IDs (`03` §2.3) so late replies from a retired child attachment cannot settle a replacement attachment that reuses `name`.
+4. **Relayed `stream` backpressure & cancellation:**
+   - Maintain a bounded `32`-item credit window toward the child (`credit` refills from child resume pulling upstream).
+   - Child `cancel` MUST abort the upstream stream so the backend generator's `finally` runs.
+5. **Relayed `sub` with staged `ok` → `item` → `end` ordering:**
    - Parent MUST NOT send `{ t: "ok", id }` upon receiving child's `{ t: "sub" }`.
-   - Parent subscribes upstream via `rawSubscribe(frame.op, frame.i, onItem, { frame: name })`.
-   - Parent MUST send `{ t: "ok", id }` to child **ONLY after upstream `sub.ready` resolves** (and only if the child has not cancelled or detached).
-   - Parent MUST register the `sub.ready.then(...)` handler BEFORE `sub.closed.then(...)` so that on clean one-shot signals (`ok` followed immediately by `end`), `{ t: "ok" }` is ALWAYS delivered to the child before `{ t: "end" }`.
-   - If upstream `sub.closed` resolves with `err`, parent sends `{ t: "err", id, e: err.toJSON() }` to child; if `undefined`, parent sends `{ t: "end", id }`.
-   - If child sends `{ t: "cancel", id }`, parent marks the relayed sub as cancelled-by-child, calls upstream `sub()`, and MUST NOT send late `ok`/`end`/`err` back to the child.
-6. **Isolated single-iframe teardown (`detach()` or `childPipe.onClose`):**
-   - Abort all active relayed calls and streams for that frame.
-   - Unsubscribe all active relayed subscriptions for that frame.
-   - Invoke `transport.closeFrame?.(name)` on all parent transports (sending `{ t: "frame_close", f: name }` on Pipes/WS or `POST <base>/frame-close` `{ f: name }` on multiplexed SSE).
-   - Sibling iframes and the parent top-level window MUST remain completely unaffected.
+   - Parent subscribes upstream via `subscribe(..., { frame: name })` and forwards `{ t: "ok", id }` to the child **ONLY after upstream `sub.ready` resolves** (unless child cancelled or detached).
+   - Parent MUST preserve strict FIFO order on `childPipe`: `{ t: "ok", id }` MUST ALWAYS be sent to the child **before** any `{ t: "item", id, v }` or `{ t: "end", id }` frames (avoiding microtask inversion between `sub.ready.then` and `onItem`!).
+   - Upstream `sub.closed` failure sends `{ t: "err", id, e }` to child; clean end sends `{ t: "end", id }`.
+   - Child `cancel` stops forwarding immediately and cancels upstream.
+6. **Isolated teardown (`I6`):**
+   - Calling the disposer returned by `relayPipe`/`relayIframe`, removing an automatically bridged iframe, or closing `childPipe` MUST retire ONLY that attachment's ops/subs and call `transport.closeFrame?.(name)` on all parent transports (`{ t: "frame_close", f: name }` on Pipe/WS; `POST <base>/frame-close` on multiplexed SSE).
+   - Sibling iframes and the parent window MUST continue uninterrupted.
+   - Reusing `name` for a later frame MUST NOT revive or receive messages from retired work.
 
 ---
 
-## 3. Optional Standard `Shell` Service Contract
+## 3. Optional Standard `Shell` Service Profile (`D1`–`D10`)
 
-Desktop hosts SHOULD expose desktop-native features through the standard optional `Shell` service contract. Web backends that do not register `Shell` automatically report `ipc.has(Shell) === false`. Hosts that implement a subset MUST use `implement.partial(Shell, ...)` so `ipc.has(Shell.<member>)` is exact per feature.
+Authoritative TypeScript contract: [`shell.d.ts`](./shell.d.ts).
 
-### 3.1 Contract Definition
+Web deployments MAY omit `Shell` completely (`ipc.has(Shell) === false`). Desktop hosts implementing a subset MUST use `implement.partial(Shell, ...)` so `ipc.has(Shell.<member>)` accurately reflects availability. Any host advertising a `Shell` member MUST implement its normative semantics below:
 
-```ts
-export interface WindowInfo {
-  id: string;
-  title: string;
-  route: string;
-  focused: boolean;
-  visible: boolean;
-}
+### 3.1 Windows (`D1`–`D4`)
 
-export interface LaunchPayload {
-  argv: string[];
-  cwd: string;
-}
+- **`D1` — Window identity (`windows`, `thisWindow`):**
+  - `windows()` returns a snapshot of all live application windows, including hidden ones. Two top-level windows with three iframes each contribute **two** window entries.
+  - `thisWindow()` returns the `WindowInfo` of the window containing the calling document, including when invoked from a relayed iframe (or fails `NOT_FOUND` if the caller has no window).
+  - `WindowInfo.id` is opaque, stable across document navigation/reloads, and distinct from `ClientInfo.id` and `ClientInfo.frame`.
+- **`D2` — Creation (`openWindow`):**
+  - Creates a window at `route` (treating `title`, `width`, `height` as initial preferences) and resolves once the host can address it.
+  - When `key` is provided: concurrent and subsequent `openWindow` calls with the same `key` in the same app instance MUST return the existing live window and request its activation WITHOUT resetting its `route`. Closing that window releases `key`. Unkeyed calls create independent windows.
+- **`D3` — Focus, close, and guards (`focusWindow`, `closeWindow`, `setCloseGuard`):**
+  - `focusWindow({ id })` requests showing and activating window `id` (unknown ID fails `NOT_FOUND`; OS focus stealing rules may still decline foreground focus).
+  - `closeWindow({})` (omitted `id`) targets the caller's window; explicit `id` targets that window (unknown ID fails `NOT_FOUND`).
+  - `setCloseGuard({ message })` sets the caller's current window close prompt (`null` clears it). On an ordinary close request while non-null, the host MUST prompt for confirmation; if the user declines, the window stays open and `closeWindow` rejects with `CANCELLED` (`outcome: "rejected"`). Hosts MUST clear document-owned guards when that document retires/reloads.
+- **`D4` — Window list changes (`windowsChanged`):**
+  - State signal: MUST deliver the current `WindowInfo[]` snapshot first upon every confirmed registration (including reconnects), then subsequent snapshots when windows open, close, or change `title`/`route`/`focused`/`visible` (coalescing permitted).
 
-export interface FilePick {
-  name: string;
-  size: number;
-  mime: string;
-  url: string; // Range-capable fileUrl; never raw bytes
-}
+### 3.2 Dialogs (`D5`)
 
-export const Shell = defineService("shell", {
-  windows:        call<void, WindowInfo[]>(),
-  thisWindow:     call<void, WindowInfo>(),
-  openWindow:     call<{ route: string; key?: string; title?: string; width?: number; height?: number }, WindowInfo>(),
-  focusWindow:    call<{ id: string }>(),
-  closeWindow:    call<{ id?: string }>(),
-  windowsChanged: signal<WindowInfo[]>(),
+- **`dialog` and `finishDialog`:**
+  - A host advertising either `dialog` or `finishDialog` MUST advertise and support **both**.
+  - `dialog({ route, title?, width?, height? })` opens a dialog window and keeps its call pending for one result.
+  - ONLY the opened dialog window may settle it via `finishDialog({ result? })`; the first accepted result completes the opener's `dialog` call.
+  - User dismissal without calling `finishDialog` MUST resolve `dialog` with `undefined`.
+  - If the opening document/window retires, the host MUST retire the waiter; a late `finishDialog` MUST NEVER settle an unrelated dialog.
 
-  dialog:         call<{ route: string; title?: string; width?: number; height?: number }, unknown>(),
-  finishDialog:   call<{ result?: unknown }>(),
+### 3.3 Launches and Commands (`D7`–`D8`)
 
-  takeLaunches:   call<void, LaunchPayload[]>(),
-  launched:       signal<void>(),
+- **`D7` — Launch inbox (`takeLaunches`, `launched`):**
+  - Hosts offering launch handoff MUST enqueue the initial launch and every accepted second-instance `LaunchPayload` into the designated recipient window's FIFO inbox BEFORE emitting `launched`.
+  - Pending entries MUST survive while that page loads or reloads.
+  - `launched` is a void wake-up signal (`signal<void>()`). Upon confirmed registration of `launched`, if entries are already pending in the inbox, the host MUST also emit `launched` so the subscriber immediately drains.
+  - `takeLaunches()` atomically drains and returns pending entries in arrival order (returning `[]` when empty). Other windows and relayed panels MUST NOT accidentally drain the designated recipient window's inbox.
+  - Process singleton policy, keyed window reuse, and keep-alive-in-tray behavior are independent application choices.
+- **`D8` — Commands (`command`):**
+  - Occurrence signal delivering `{ id }` for tray/menu/accelerator actions to designated subscriber(s). MUST NOT be replayed on reconnect.
 
-  setCloseGuard:  call<{ message: string | null }>(),
-  pickFiles:      call<{ title?: string; accept?: string[]; multiple?: boolean }, { cancelled: boolean; files: FilePick[] }>(),
-  filesDropped:   signal<{ files: FilePick[]; x: number; y: number }>(),
-  command:        signal<{ id: string }>(),
-});
-```
+### 3.4 Native Files (`D9`–`D10`)
 
-### 3.2 Member Semantics
-
-1. **`openWindow({ route, key?, title?, width?, height? })`:**
-   - When `key` is provided and an open window already holds that `key`, the host MUST focus/restore the existing window and return its `WindowInfo` instead of opening a duplicate.
-2. **`closeWindow({ id? })`:**
-   - When `id` is omitted, MUST target `ctx.client.window` (the calling window).
-3. **`thisWindow()`:**
-   - MUST return the `WindowInfo` corresponding to `ctx.client.window` (or throw `NOT_FOUND` if the caller has no window).
-4. **`dialog(...)` and `finishDialog({ result? })`:**
-   - `dialog` opens a modal/child window at `route` and keeps its call Promise pending until that dialog window invokes `finishDialog({ result })` (resolving `dialog` with `result`) or is closed by the user (resolving `dialog` with `undefined` or rejecting `CANCELLED`, documented consistently per host).
-5. **`takeLaunches()` and `launched` (Launch Inbox Pattern):**
-   - Hosts MUST buffer incoming cold-start and warm second-instance `LaunchPayload`s in a FIFO queue and emit `Shell.launched` on each arrival.
-   - `takeLaunches()` MUST atomically drain and return all queued `LaunchPayload`s so no launch is lost during startup or page reload.
-6. **`setCloseGuard({ message })`:**
-   - Stores a per-window unsaved-changes prompt (`string`) or clears it (`null`). When non-null and the user attempts to close that window, the host intercepts close synchronously and shows a native confirmation prompt (no backend-to-page reverse RPC required).
-7. **`pickFiles` and `filesDropped`:**
-   - Every `FilePick.url` MUST be a `Range`-capable `fileUrl` minted by the host for the chosen/dropped file (zero file bytes cross JSON IPC).
-8. **`command`:**
-   - Emits menu bar, keyboard accelerator, or system-tray action identifiers `{ id }`.
+- **`D9` — File picker (`pickFiles`):**
+  - User dismissal MUST resolve with `{ cancelled: true, files: [] }` (distinct from aborting the IPC call via `AbortSignal`, which rejects `CANCELLED`).
+  - Selection resolves with `{ cancelled: false, files }`. Unless `multiple === true`, MUST return at most one entry. `title` and `accept` are picker preferences.
+  - Every `FilePick` MUST carry `{ name, size, mime, url }` where `url` satisfies the Resource URL profile (`03` §5.3 Route 6, `04` §6).
+- **`D10` — File drops (`filesDropped`):**
+  - Window-targeted occurrence signal. `x` and `y` MUST be CSS pixels relative to the receiving document's viewport at drop time.
+  - Closing a different window MUST NOT invalidate resource URLs delivered to a surviving window.
 
 ---
 
-## 4. Single-Instance Lock and CLI Forwarding Protocol (`acquireSingleInstance`)
+## 4. Single-Instance Lock & CLI Forwarding Protocol (`D6`)
 
-```ts
-export interface SingleInstanceHandle {
-  readonly isPrimary: boolean;
-  close(): void;
-}
+Authoritative TypeScript declarations: [`shell.d.ts`](./shell.d.ts) (`SingleInstanceHandle`, `singleInstanceEndpoint`, `acquireSingleInstance`).
 
-export function singleInstanceEndpoint(appId: string): string;
-
-export function acquireSingleInstance(opts: {
-  appId: string;
-  argv: string[];
-  cwd: string;
-  onSecondLaunch: (launch: LaunchPayload) => void;
-}): Promise<SingleInstanceHandle>;
-```
-
-### Normative Protocol
-
-1. **Endpoint derivation (`singleInstanceEndpoint(appId)`):**
-   - Sanitize `appId` by replacing every character outside `[a-zA-Z0-9._-]` with `_`.
-   - **Windows:** `\\.\pipe\<sanitized>`.
-   - **POSIX (macOS / Linux):** `${XDG_RUNTIME_DIR || TMPDIR || "/tmp"}/${sanitized}.sock` (with trailing slash stripped from directory).
-2. **Handoff attempt first:**
-   - Connect to `endpoint` with a `1500ms` timeout.
-   - Upon connect, write one UTF-8 JSON line: `JSON.stringify({ argv, cwd }) + "\n"`.
-   - Wait for the primary to reply `"OK\n"`. If received, close socket and return `{ isPrimary: false, close() {} }` (caller exits cleanly).
-3. **Becoming primary (when connect fails or times out):**
-   - On POSIX, unlink any stale socket file at `endpoint` (ONLY after the connect attempt above failed!).
-   - Listen on `endpoint`. For each accepted secondary connection, buffer UTF-8 bytes until `\n`, parse `{ argv, cwd }`, invoke `onSecondLaunch({ argv: parsed.argv ?? [], cwd: parsed.cwd ?? "" })`, write `"OK\n"`, and close the secondary socket.
-   - Return `{ isPrimary: true, close() }`. Calling `close()` MUST stop the listener and (on POSIX) unlink `endpoint`.
+1. **Guarantees (`D6`):**
+   - Selects at most one live primary process per `appId` within the same OS user session.
+   - Preserves exact `argv` order, empty string arguments, Unicode characters, and the secondary process's `cwd` (primary resolves relative paths against `launch.cwd`).
+   - Secondary returns `{ isPrimary: false, close() {} }` **only** after the primary acknowledges receipt (`"OK\n"`). If handoff fails and the secondary cannot claim primary either, MUST reject rather than falsely acknowledging a lost launch.
+   - `handle.close()` MUST be idempotent; a secondary's `close()` MUST NEVER release the primary's claim.
+2. **Interoperable OS wire protocol:**
+   - `singleInstanceEndpoint(appId)`: replace every character outside `[a-zA-Z0-9._-]` with `_` (`safe`).
+     - **Windows:** `\\.\pipe\<safe>`.
+     - **POSIX (macOS / Linux):** `${XDG_RUNTIME_DIR || TMPDIR || "/tmp"}/${safe}.sock` (with trailing `/` stripped).
+   - **Handoff attempt:** Connect to endpoint (`1500ms` timeout), write UTF-8 line `JSON.stringify({ argv, cwd }) + "\n"`, await `"OK\n"`, close socket, return `{ isPrimary: false, close() {} }`.
+   - **Claim primary (only after connect attempt fails):** On POSIX, unlink any stale socket file at endpoint; listen on endpoint; for each secondary connection, buffer until `\n`, parse JSON `{ argv, cwd }`, invoke `onSecondLaunch`, write `"OK\n"`, close secondary socket. On `close()`, stop listener and (on POSIX) unlink endpoint.
 
 ---
 
-## 5. Desktop Host Adapter Requirements
+## 5. Desktop Host Adapter Conventions
 
-Every desktop host adapter (Sweetview, Electron, Tauri 2, Rust `wry`, C++ Qt `QWebChannel`) MUST satisfy all of the following invariants so the exact same frontend bundle runs unchanged:
+These integration requirements apply ONLY to desktop shells hosting WebViews:
 
-1. **Pre-script injection:** The host MUST inject `window.__sweetipc__` into top-level pages BEFORE application scripts execute (e.g., `webview_init`, Electron `preload` + `contextBridge`, Tauri init script, `wry::with_initialization_script`, Qt `QWebChannel` bootstrap), matching:
-   ```ts
-   declare global {
-     interface Window {
-       __sweetipc__?: Pipe | Promise<Pipe>;
-     }
-   }
-   ```
-2. **Main-frame-only direct pipe:** Direct host-to-backend pipe attachment MUST be restricted to each window's **main frame** (e.g., Electron checks `event.senderFrame === event.sender.mainFrame`). Child iframes MUST communicate through the parent's `MessageChannel` relay (§2) so `frameId` stamping and `only` allowlists cannot be bypassed.
-3. **Host-assigned `window` identity:** Each top-level native window attaches its pipe via `backend.attach(pipe, { transport, window: winId })` using a stable host-owned window ID.
-4. **Destroy & reload cleanup:**
-   - When a window closes/destroys, the host MUST fire the pipe's `onClose` callback so the backend tears down that window's peer and all of its relayed frame peers.
-   - When a top-level window reloads (re-sending `hello` on the same pipe), the backend's second-`hello` teardown rule (`03` §2.3) automatically cleans up the old document even without a native navigation hook.
-5. **Non-blocking `Range`-capable local files:** The host MUST supply a `fileUrlProvider` backed either by a custom protocol/asset handler (`protocol.handle`, Tauri `asset:`, `wry` custom protocol, `QWebEngineUrlSchemeHandler`, `webview_set_asset_file`) or a loopback `127.0.0.1:0` HTTP server supporting `200`/`206 Partial Content` `Range` requests behind 128-bit random capability tokens.
-6. **Multi-window UI wakeup (Sweetview / native event loops):** When a single shared backend runs on a worker thread serving `N` native windows, the host's UI wakeup mechanism MUST be tied to **application lifetime** (e.g., a dedicated hidden Win32 message window or main-queue dispatch), NOT to Window 1's handle, so closing Window 1 while Window 2 remains open never stalls IPC delivery.
+- **Primary desktop targets:** Bun main process with custom C++ WebView bindings (Sweetview) or Bun main process with Rust WebView bindings. Both host the exact same TypeScript `Backend` in Bun — swapping C++ WebView bindings for Rust bindings leaves all service handlers and frontend code unchanged.
+- **Secondary future targets:** Node, Electron, Tauri 2, and Qt (`QWebChannel`).
+
+### Normative Host Adapter Requirements
+
+1. **Pre-script injection:** Inject `window.__sweetipc__` (`Pipe | Promise<Pipe>`, declared in [`shell.d.ts`](./shell.d.ts)) into top-level WebView documents BEFORE application scripts execute.
+2. **Main-frame-only direct pipe:** Attach the direct host `Pipe` ONLY for each window's **main frame** (e.g., Electron verifies `event.senderFrame === event.sender.mainFrame`). Child iframes MUST traverse the parent's `MessageChannel` relay (§2) so frame identity and `only` allowlists cannot be bypassed.
+3. **Host-assigned `window`:** Attach each window via `backend.attach(pipe, { transport, window: winId })` using a stable host-owned `winId`.
+4. **Window destroy & reload cleanup:** Fire the pipe's `onClose` (or invoke the detach function returned by `backend.attach`) when a window destroys. Top-level reloads are cleaned up automatically by the backend's second-`hello` teardown rule (`03` §2.3).
+5. **Non-blocking `Range`-capable local files:** Supply `BackendOptions.fileUrlProvider` (and `revokeFileUrl`) backed either by a native custom protocol/asset handler answering `200`/`206 Range` directly from disk or by a `127.0.0.1:0` loopback HTTP Range server behind 128-bit random tokens.
+6. **App-lifetime multi-window wakeup:** When a shared backend runs on a worker thread serving `N` native windows (e.g. Sweetview), UI thread wakeup MUST be bound to application lifetime (e.g. a dedicated hidden Win32 message window or main-queue dispatch), NEVER to Window 1's handle, so closing Window 1 never stalls IPC to surviving windows.

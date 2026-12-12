@@ -1,453 +1,182 @@
-# 02 — Client API, Positional Signatures, Transport SPI, and Ownership Routing
+# 02 — Client API, Positional Signatures, Explicit Ownership, and Lifecycle
 
-This document specifies the complete frontend TypeScript API, strict positional invocation rules, the Layer 1A `Transport` SPI, explicit per-member transport ownership (`via`, `customRoutes`), initialization/bootstrap resolution, synchronous capability checks, and client state transitions.
-
----
-
-## 1. Client Invocation Options and Handles
-
-```ts
-export interface CallOpts {
-  signal?: AbortSignal;
-  timeoutMs?: number;
-}
-
-export interface SignalOpts {
-  signal?: AbortSignal;
-  onError?: (err: IpcError) => void;
-}
-
-export type Unsubscribe = (() => void) & {
-  readonly ready: Promise<void>;
-  readonly closed: Promise<IpcError | undefined>;
-};
-
-export interface ReconnectOpts {
-  /** Initial backoff delay in milliseconds. Default: 250. */
-  initialMs?: number;
-  /** Maximum backoff delay in milliseconds. Default: 5000. */
-  maxMs?: number;
-}
-```
-
-### 1.1 `Unsubscribe` Helper
-
-```ts
-export function makeUnsubscribe(
-  teardown: () => void,
-  readyPromise: Promise<void>,
-  closedPromise: Promise<IpcError | undefined>,
-): Unsubscribe;
-```
-
-1. Calling the returned `Unsubscribe` function MUST be **idempotent**: calling it multiple times MUST only tear down the subscription once.
-2. `makeUnsubscribe` MUST attach an internal no-op rejection handler (`readyPromise.catch(() => {})`) on `readyPromise` so that callers who ignore `sub.ready` NEVER trigger an unhandled promise rejection in any JS runtime, while callers who DO `await sub.ready` or attach `.catch(...)` still receive the exact rejection.
-3. `sub.ready` and `sub.closed` MUST be independent promises with the exact lifecycle defined in [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) §4.
+Normative TypeScript declarations for all client and transport interfaces live in [`api.d.ts`](./api.d.ts) (§4 and §6). This document defines the client's observable behavioral guarantees.
 
 ---
 
-## 2. Strict Positional Invocation Signatures
+## 1. Strict Positional Invocation Signatures
 
-Every `call` and `stream` method on a `ServiceProxy` MUST distinguish application payloads from IPC options **strictly by argument position**. Implementations MUST NEVER inspect properties of an application payload (such as checking for `signal` or `timeoutMs` keys) to guess whether an argument is `CallOpts`.
+Payload contents MUST NEVER be inspected to distinguish application data from IPC options.
 
-### 2.1 `ServiceProxy` Type Definition
-
-```ts
-export type ServiceProxy<Shape extends ServiceShape> = {
-  [K in keyof Shape as Shape[K] extends SignalSpec<any, any> ? never : K]:
-    Shape[K] extends CallSpec<infer In, infer Out>
-      ? [In] extends [void]
-        ? (input?: void, opts?: CallOpts) => Promise<Out>
-        : (input: In, opts?: CallOpts) => Promise<Out>
-      : Shape[K] extends StreamSpec<infer In, infer Item>
-        ? [In] extends [void]
-          ? (input?: void, opts?: CallOpts) => AsyncIterable<Item>
-          : (input: In, opts?: CallOpts) => AsyncIterable<Item>
-        : never;
-} & {
-  readonly on: {
-    [K in keyof Shape as Shape[K] extends SignalSpec<any, any> ? K : never]:
-      Shape[K] extends SignalSpec<infer Topic, infer Payload>
-        ? [Topic] extends [void]
-          ? (cb: (payload: Payload) => void, opts?: SignalOpts) => Unsubscribe
-          : (topic: Topic, cb: (payload: Payload) => void, opts?: SignalOpts) => Unsubscribe
-        : never;
-  };
-};
-```
-
-### 2.2 Required Invocation Rules
-
-1. **Non-void `call` and `stream`:**
-   - Argument 0 is ALWAYS the application input (`input`).
-   - Argument 1 is ALWAYS optional IPC options (`opts?: CallOpts`).
-   - Example: `settings.save({ timeoutMs: 5000 })` passes `{ timeoutMs: 5000 }` as application input with NO IPC timeout; `settings.save({ timeoutMs: 5000 }, { timeoutMs: 10_000 })` passes `{ timeoutMs: 5000 }` as application input and `10_000` ms as the IPC timeout.
-2. **Void-input `call` and `stream`:**
-   - Zero arguments (`service.refresh()`) passes `input = undefined` and `opts = {}`.
-   - With options (`service.refresh(undefined, { signal, timeoutMs: 5000 })`), argument 0 MUST be `undefined` and argument 1 carries `CallOpts`.
-   - Passing an object in argument 0 of a void-input method (e.g. `service.refresh({ timeoutMs: 5000 })`) MUST fail TypeScript typechecking and MUST NOT be reinterpreted as `CallOpts` at runtime.
-3. **`signal` (`service.on.<member>`):**
-   - Zero-topic signals: `(cb, opts?)`.
-   - Topic-keyed signals: `(topic, cb, opts?)`.
-   - Because JSON topics are never functions and `cb` is always a function, topic vs callback position is unambiguous without inspecting any object properties.
-4. **Proxy caching:** `ipc.use(Service)` MUST be synchronous and SHOULD cache the proxy per `(ipc, Service)` pair (e.g., via `WeakMap`) so repeated `ipc.use(Notes)` calls do not allocate fresh proxies.
+1. **`call` and `stream` methods on `ipc.use(Service)`:**
+   - Non-void input: `service.method(input, opts?)` — argument `0` is ALWAYS application input; argument `1` is ALWAYS optional `CallOpts`.
+   - Void input: `service.method()` or `service.method(undefined, opts?)` — argument `0` MUST be omitted or `undefined`; passing an object in argument `0` MUST NOT be reinterpreted as `CallOpts`.
+   - Payload keys named `timeoutMs`, `signal`, `to`, or `frame` ALWAYS belong to the application.
+2. **`signal` listeners on `ipc.use(Service).on`:**
+   - Zero-topic signals: `service.on.member(listener, opts?)`.
+   - Topic-keyed signals: `service.on.member(topic, listener, opts?)`.
+   - Topic presence is determined by the contract (and unambiguously distinguished from `listener`, which is always a function).
+3. **Low-level by-name dispatch (`ipc.call`, `ipc.stream`, `ipc.subscribe`):**
+   - `ipc.call(op, input?, opts?)`, `ipc.stream(op, input?, opts?)`, and `ipc.subscribe(op, topic, listener, opts?)` MUST use the exact same routing, logical client identity, deadlines, errors, reconnection, and `sub.ready` / `sub.closed` lifetimes as `ipc.use(Service)` (without contract schema validation).
+   - For zero-topic signals, `ipc.subscribe` passes `undefined` as `topic`.
+4. **`ipc.use(Service)`:**
+   - MUST be synchronous, including before `ipc.ready` resolves.
+   - Calling `ipc.use(Service)` does NOT assert that the service is supported (use `ipc.has(...)`).
+   - Implementations SHOULD cache the proxy per `(client, Service)` pair.
 
 ---
 
-## 3. Layer 1A: Operation-Level `Transport` SPI
+## 2. Explicit Per-Member Transport Ownership
 
-A transport declares only the operation kinds it supports. It does NOT need to emulate a stateful socket if it is stateless (e.g., plain HTTP).
+Clients compose transports using **explicit per-member ownership** plus optional unambiguous **wildcard fallbacks**. Array order in `transports: [...]` MUST NEVER change where any operation executes.
 
-```ts
-export type ServiceManifest = Record<string, Record<string, MemberKind>>;
+### 2.1 Binding Forms (`api.d.ts` §6)
 
-export interface ClientInfo {
-  readonly id: string;
-  readonly transport: string;
-  readonly window?: string;
-  readonly frame?: string;
-}
+- `via(t).only(...members)` — explicitly assigns the named `BoundMember`s to transport `t`.
+- `via(t).calls(...services)` / `.signals(...services)` / `.streams(...services)` — explicitly assigns all members of that kind from the supplied `ServiceRef`s to `t`.
+- `via(t).all(...services)` — explicitly assigns all members of the supplied `ServiceRef`s to `t`.
+- `customRoutes(label, bindings)` — creates an explicit `RouteBinding` for the members bound with `onCall`, `onStream`, and `onSignal`.
+- A bare `Transport` or `via(t).fallback()` — registers `t` as a wildcard fallback for every `MemberKind` where `t.capabilities[capKey(kind)] === true`.
 
-export interface TransportCapabilities {
-  readonly calls: boolean;
-  readonly streams: boolean;
-  readonly signals: boolean;
-}
+### 2.2 Synchronous Configuration Validation (MUST Fail Before Any I/O)
 
-export interface DispatchOpts extends CallOpts {
-  /** Frame identifier stamped by a parent iframe relay. */
-  frame?: string;
-}
+During `createIpc(options)`, BEFORE opening any connection or issuing any I/O, the client MUST validate the transport configuration synchronously and throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })` if ANY of the following holds:
 
-export interface Transport {
-  /** Diagnostic label only (e.g. "http", "sse", "ws", "host", "iframe", "memory"). */
-  readonly label: string;
-  readonly capabilities: TransportCapabilities;
-  /**
-   * Advertised operations served by this transport:
-   * - `null`: wildcard (accepts any op of its supported capability kinds)
-   * - `ServiceManifest`: explicit allowlist of served operations
-   */
-  readonly services: ServiceManifest | null;
-  readonly client?: ClientInfo;
-  readonly state: "connecting" | "open" | "reconnecting" | "closed";
+1. **Duplicate explicit assignment:** Two explicit bindings claim the same `op` (including `via` vs `via`, `via.all` vs `via.only`, `customRoutes` vs `via`, or the same member repeated inside a single `via(t).only(m, m)` or `customRoutes` call).
+2. **Unsupported assigned kind:** An explicit binding assigns member `m` (of kind `k`) to transport `t` where `t.capabilities[capKey(k)] === false` (for example, assigning a signal to `httpTransport`, or assigning a stream to `httpTransport({ baseUrl, streams: false })`).
+3. **Ambiguous wildcard fallback:** Two distinct fallback transports both advertise `capabilities[capKey(k)] === true` for the same `MemberKind` `k`.
+   - Disjoint fallbacks are VALID (e.g. `[httpTransport({ baseUrl }) /* calls */, sseTransport({ baseUrl }) /* signals */]`).
+   - Combining an explicit binding with a fallback for the same kind is VALID (e.g. `[via(http).only(Notes.get), via(ws).fallback()]`).
+4. **Conflicting explicit `clientId`s:** Two transports in the same `createIpc(...)` specify different non-empty `configuredClientId` values (see §3).
 
-  connect?(): Promise<void>;
-  onStateChange?(cb: () => void): () => void;
-  call?(op: string, input: unknown, opts: DispatchOpts): Promise<unknown>;
-  stream?(op: string, input: unknown, opts: DispatchOpts): AsyncIterable<unknown>;
-  subscribe?(
-    op: string,
-    topic: unknown,
-    onItem: (value: unknown) => void,
-    opts: { signal?: AbortSignal; frame?: string },
-  ): Unsubscribe;
-  closeFrame?(frame: string): void;
-  close?(): void;
-}
-```
+### 2.3 Unique Transport Deduplication
 
-### 3.1 `Transport` Invariants
+If the same `Transport` instance appears in multiple `RouteBinding` entries (e.g., `via(ws).only(Notes.rename)` and `via(ws).only(Notes.export)`), `createIpc` MUST deduplicate unique transport instances so `connect(clientId)` and `close()` are each called **at most once** per instance.
 
-1. If `capabilities.calls` is `true`, `call` MUST be implemented.
-2. If `capabilities.streams` is `true`, `stream` MUST be implemented.
-3. If `capabilities.signals` is `true`, `subscribe` MUST be implemented.
-4. `connect()` (if present) MUST be idempotent: calling `connect()` multiple times on the same `Transport` instance MUST return the same initialization Promise without opening duplicate connections.
-5. `close()` (if present) MUST be idempotent, stop any pending reconnect timers, abort in-flight operations, and transition `state` to `"closed"`.
-6. `onStateChange` callbacks MUST be invoked whenever `state` changes and MUST return a cleanup function removing that listener.
+### 2.4 Deterministic Resolution (`resolveFor`)
 
----
-
-## 4. Explicit Per-Member Transport Ownership
-
-Clients compose multiple transports using **explicit per-member ownership** plus optional unambiguous **wildcard fallbacks**. Transport array ordering MUST NOT determine which transport executes an operation.
-
-### 4.1 Ownership & Custom Route Types
-
-```ts
-export interface RouteBinding {
-  readonly $routeBinding: true;
-  readonly transport: Transport;
-  readonly mode: "explicit" | "fallback";
-  readonly members?: ReadonlyArray<BoundMember<any>>;
-}
-
-export type TransportEntry = Transport | RouteBinding;
-
-export function via(transport: Transport): {
-  only(...members: ReadonlyArray<BoundMember<any>>): RouteBinding;
-  calls(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding;
-  signals(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding;
-  streams(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding;
-  all(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding;
-  fallback(): RouteBinding;
-};
-
-export interface CustomBinding {
-  readonly kind: MemberKind;
-  readonly op: string;
-  readonly call?: (input: unknown, opts: DispatchOpts) => Promise<unknown>;
-  readonly stream?: (input: unknown, opts: DispatchOpts) => AsyncIterable<unknown>;
-  readonly subscribe?: (
-    topic: unknown,
-    onItem: (v: unknown) => void,
-    opts: { signal?: AbortSignal },
-  ) => Unsubscribe;
-}
-
-export function onCall<In, Out>(
-  member: BoundMember<CallSpec<In, Out>>,
-  fn: (input: In, opts: CallOpts) => Promise<Out>,
-): CustomBinding;
-
-export function onStream<In, Item>(
-  member: BoundMember<StreamSpec<In, Item>>,
-  fn: (input: In, opts: CallOpts) => AsyncIterable<Item>,
-): CustomBinding;
-
-export function onSignal<Topic, Payload>(
-  member: BoundMember<SignalSpec<Topic, Payload>>,
-  fn: (
-    topic: Topic,
-    onItem: (v: Payload) => void,
-    opts: { signal?: AbortSignal },
-  ) => Unsubscribe,
-): CustomBinding;
-
-/**
- * Wraps legacy REST / SSE / WS endpoints as an explicit RouteBinding so custom routes
- * participate directly in conflict detection with `via(...)`.
- */
-export function customRoutes(
-  label: string,
-  bindings: ReadonlyArray<CustomBinding>,
-): RouteBinding;
-```
-
-### 4.2 Normative Validation Rules (Synchronous at `createIpc`)
-
-When `options.transports` is supplied to `createIpc(options)`, the client MUST validate the entire transport plan **synchronously** before opening any connection and throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })` on any violation:
-
-1. **Duplicate explicit owner:** If two explicit bindings (any combination of `via(...).only/calls/signals/streams/all` and `customRoutes(...)`, even referencing the same `Transport` instance, or the same member listed twice within one `via(t).only(m, m)` call) claim the same `op`, `createIpc` MUST throw `CONFIG_ERROR`.
-2. **Duplicate binding inside `customRoutes`:** If two `CustomBinding` entries in the same `customRoutes(...)` call specify the same `op`, `customRoutes` MUST throw synchronously (`CONFIG_ERROR` or `Error`).
-3. **Capability mismatch:** If an explicit binding assigns member `m` (of kind `k`) to transport `t` where `t.capabilities[capKey(k)] === false` (e.g., `via(http).only(Notes.changed)`), `createIpc` MUST throw `CONFIG_ERROR`.
-4. **Ambiguous wildcard fallback:** Each bare `Transport` or `via(t).fallback()` registers `t` as the wildcard fallback for every `MemberKind` where `t.capabilities[capKey(k)] === true`. If two distinct transports claim fallback ownership for the same `MemberKind`, `createIpc` MUST throw `CONFIG_ERROR`.
-   - Disjoint fallbacks are VALID (e.g. `[httpTransport(...), sseTransport(...)]` because HTTP claims `call` + `stream` while SSE claims `signal`).
-   - Combining an explicit binding with a fallback for the same kind is VALID (e.g. `[via(http).only(Notes.get), via(ws).fallback()]`): `Notes.get` is explicitly owned by `http`, and every unassigned call/stream/signal routes to `ws`.
-5. **Transport instance deduplication:** If the same `Transport` object appears in multiple `RouteBinding` entries (e.g., `via(ws).only(Notes.rename)` and `via(ws).only(Notes.export)`), `createIpc` MUST deduplicate unique transport instances so `connect()` and `close()` are each called at most once per instance.
-
-### 4.3 Deterministic Resolution Algorithm (`resolveFor`)
-
-To resolve the owning transport for `(op, kind)` with `capKey = kind === "call" ? "calls" : kind === "stream" ? "streams" : "signals"`:
+Let `capKey(kind)` be `"calls"` for `"call"`, `"streams"` for `"stream"`, and `"signals"` for `"signal"`.
 
 ```text
 resolveFor(op, kind):
   1. If explicitOwners has op:
        { kind: ownedKind, transport } = explicitOwners.get(op)
        if ownedKind !== kind: return undefined
-       if not transport.capabilities[capKey]: return undefined
+       if transport.state === "closed" and transport permanently closed: return undefined
+       if not transport.capabilities[capKey(kind)]: return undefined
        if transport.services !== null and not manifestHas(transport.services, op, kind):
          return undefined
-       return transport        // NEVER falls through to fallbackByKind!
+       return transport        // MUST NEVER fall through to fallbackByKind!
 
   2. fb = fallbackByKind[kind]
      if fb is undefined: return undefined
-     if not fb.capabilities[capKey]: return undefined
+     if fb.state === "closed" and fb permanently closed: return undefined
+     if not fb.capabilities[capKey(kind)]: return undefined
      if fb.services !== null and not manifestHas(fb.services, op, kind):
        return undefined
      return fb
 ```
 
-**Invariants guaranteed by this algorithm:**
-- **Order-independence:** Permuting the order of entries in `transports: [...]` MUST produce the exact same resolution for every `(op, kind)`.
-- **No fallback leak on explicit refusal:** If an op is explicitly assigned to transport `A`, and `A`'s backend does not advertise `op` in its manifest, `resolveFor` returns `undefined` (`UNSUPPORTED`) rather than silently falling back to wildcard transport `B`.
-- **No runtime migration:** Once `resolveFor` selects a transport for an invocation, any runtime failure (`DISCONNECTED`, `OFFLINE`, `TIMEOUT`, server `UNSUPPORTED`, `5xx`, etc.) MUST be surfaced to the caller and MUST NOT retry on another transport.
+**Normative routing invariants:**
+- **Order-independent:** Reordering `transports: [...]` MUST resolve every `(op, kind)` to the exact same transport.
+- **Manifest semantics:** `services === null` is an explicit wildcard for the transport's supported kinds; `services === {}` (empty manifest) serves nothing.
+- **No fallback leak or silent migration:** If an explicitly assigned transport omits `op` from its manifest, permanently closes, or fails at runtime, the client MUST NOT route or retry `op` on a wildcard fallback or another transport.
+- **Local unavailability:** If `resolveFor(op, kind)` returns `undefined`, invoking `op` MUST fail locally without network I/O with `IpcError("UNSUPPORTED", ..., { outcome: "not-sent" })`.
 
 ---
 
-## 5. `createIpc` Client API and Bootstrap
+## 3. Logical Client Identity Across Split Transports
 
-### 5.1 TypeScript Declarations
+One `IpcClient` instance represents **one logical caller** (one page or one relayed frame) communicating with one backend authority, even when its operations are split across HTTP, SSE, WebSocket, and `customRoutes`.
 
-```ts
-export interface IpcClientOptions {
-  /** Auto-discovery base URL (e.g. "/ipc" or "http://127.0.0.1:3000/ipc"). */
-  url?: string;
-  /** Explicit transport(s) and/or via(...) route bindings. Skips host detection & GET discovery. */
-  transports?: TransportEntry | ReadonlyArray<TransportEntry>;
-  /** Skip checking window.__sweetipc__ and parent iframe bridge (e.g. for a second cloud client). */
-  skipHost?: boolean;
-  /** Expected parent origin when running inside a cross-origin iframe. Defaults to location.origin. */
-  parentOrigin?: string;
-  /** Auth headers / pipe hello auth provider. */
-  auth?: () => Record<string, string> | Promise<Record<string, string>>;
-  /** Reconnect backoff tuning for auto-discovered WebSocket / SSE transports. */
-  reconnect?: boolean | ReconnectOpts;
-}
-
-export interface RelayPipeOptions {
-  name: string;
-  only?: ReadonlyArray<TargetRef>;
-}
-
-export interface RelayIframeOptions {
-  name?: string;
-  origin?: string;
-  only?: ReadonlyArray<TargetRef>;
-}
-
-export interface IpcClient {
-  /** Resolves when client initialization (host/iframe/discovery + transport connect) completes. */
-  readonly ready: Promise<void>;
-  /** Aggregate capability summary across active transports. */
-  readonly caps: {
-    readonly calls: boolean;
-    readonly streams: boolean;
-    readonly signals: boolean;
-    readonly transports: string[];
-  };
-  /** Aggregate connection state across active transports. */
-  readonly state: "connecting" | "open" | "reconnecting" | "closed";
-  /** Subscribe to `state` transitions. Returns unsubscribe function. */
-  onState(cb: (state: IpcClient["state"]) => void): () => void;
-  /** Synchronous structural capability check (accurate once `ipc.ready` resolves). */
-  has(target: TargetRef): boolean;
-  /** Returns a typed, cached proxy for the given service contract. */
-  use<Name extends string, Shape extends ServiceShape>(
-    service: ServiceDef<Name, Shape>,
-  ): ServiceProxy<Shape>;
-  /** Untyped low-level dispatch by operation name. */
-  call<Out = unknown>(op: string, input?: unknown, opts?: CallOpts): Promise<Out>;
-  stream<Item = unknown>(op: string, input?: unknown, opts?: CallOpts): AsyncIterable<Item>;
-  subscribe<Payload = unknown>(
-    op: string,
-    topic: unknown,
-    onItem: (payload: Payload) => void,
-    opts?: SignalOpts,
-  ): Unsubscribe;
-  /** Iframe relay APIs (see 05-desktop-iframes-and-hosts.md §2). */
-  relayPipe(childPipe: Pipe, opts: RelayPipeOptions): () => void;
-  relayIframe(iframe: HTMLIFrameElement, opts?: RelayIframeOptions): () => void;
-  enableIframeBridge(opts?: { allowedOrigins?: ReadonlyArray<string> }): () => void;
-  /** Permanently closes all owned transports and tears down active operations/subscriptions. */
-  close(): void;
-}
-
-export function createIpc(options?: IpcClientOptions): IpcClient;
-```
-
-### 5.2 Bootstrap Resolution Order
-
-When `createIpc(options)` is called:
-
-1. **If `options.transports` is provided:**
-   - Synchronously run transport plan validation (§4.2).
-   - Asynchronously invoke `connect?.()` on all unique transports in parallel (`Promise.all`).
-   - Bind transports and resolve `ipc.ready`. If any `connect()` rejects, close any opened transports, set `state = "closed"`, and reject `ipc.ready`.
-2. **Else (automatic bootstrap):**
-   - **Step 1 — Desktop host pipe:** If `!options.skipHost` and `typeof window !== "undefined"` and `window.__sweetipc__` is defined:
-     - `await window.__sweetipc__` to obtain a `Pipe`.
-     - Create `pipeTransport(pipe, { label: "host", clientId, auth: options.auth })`, connect, register as sole transport, and resolve `ipc.ready`.
-   - **Step 2 — Parent iframe relay:** Else if `!options.skipHost` and running in a child frame (`window.parent && window.parent !== window` with `MessageChannel` available):
-     - Attempt the iframe handshake defined in [`05-desktop-iframes-and-hosts.md`](./05-desktop-iframes-and-hosts.md) §2.1 (default timeout: `400ms`).
-     - If a parent responds `"__sweetipc_ready__"`, create `pipeTransport(parentPipe, { label: "iframe", clientId, auth: options.auth })`, connect, register as sole transport, and resolve `ipc.ready`.
-   - **Step 3 — Web auto-discovery:** Else if `options.url` is provided:
-     - Issue `GET <base>` with `Accept: application/json` and any `options.auth()` headers.
-     - On non-2xx response, reject `ipc.ready` with `DISCONNECTED` (`outcome: "not-sent"`).
-     - Parse JSON `{ v, services, http?, sse?, ws? }`. If `v !== 1`, reject `ipc.ready` with `VERSION` (`outcome: "rejected"`).
-     - Carrier selection priority:
-       1. If `ws` is truthy: resolve WebSocket URL relative to `options.url` (converting `http:` → `ws:`, `https:` → `wss:`), create `wsTransport(wsUrl, { clientId, auth, reconnect })`, await `connect()`, and bind as sole transport.
-       2. Else:
-          - If `http` is truthy: create `httpTransport({ baseUrl: base, clientId, auth, services })`.
-          - If `sse` is truthy: create `sseTransport({ baseUrl: base, clientId, auth, multiplex: Boolean(http), services, reconnect })` and await `connect()`.
-          - Bind the resulting transport list (1 or 2 disjoint transports). If empty, reject `ipc.ready` with `DISCONNECTED` (`outcome: "not-sent"`).
-   - **Step 4 — No transport available:** Set `state = "closed"` and reject `ipc.ready` with `IpcError("DISCONNECTED", ..., { outcome: "not-sent" })`.
-
-### 5.3 Capability Detection (`ipc.has`)
-
-1. `ipc.has(target)` MUST be **synchronous** (never returns a Promise) so UI event handlers can branch synchronously without losing browser user-activation state.
-2. For a `BoundMember` `m`: returns `resolveFor(m.op, m.kind) !== undefined`.
-3. For a `ServiceDef` `s`: returns `true` iff at least one member in `Object.values(s.$members)` satisfies `ipc.has(m) === true`.
-4. Before `ipc.ready` resolves, `ipc.has(...)` returns `false`. Once `ipc.ready` resolves, `ipc.has(...)` reflects the deployment's structural capabilities and MUST remain stable across transient `"reconnecting"` transitions (use `ipc.state` for live connectivity status).
-
-### 5.4 Aggregate `ipc.state` Rules
-
-Once transports are bound, `ipc.state` MUST be derived deterministically from the states of unique active transports:
-
-1. If ANY transport has `state === "reconnecting"` → `"reconnecting"`.
-2. Else if ANY transport has `state === "connecting"` → `"connecting"`.
-3. Else if ANY transport has `state === "open"` → `"open"`.
-4. Else → `"closed"`.
-
-`onState(cb)` MUST fire only when the aggregate `state` value changes.
-
-### 5.5 Dispatch Before `ipc.ready` Settles
-
-- `call(...)`: MUST await `ipc.ready` before resolving the transport and dispatching.
-- `stream(...)`: If a transport resolves synchronously, MAY dispatch immediately; otherwise MUST await `ipc.ready` upon iteration (`next()`) before resolving the transport or failing with `UNSUPPORTED`.
-- `subscribe(...)`: If `ipc.ready` has already settled, MUST resolve synchronously; if `ipc.ready` is still pending, MUST return an `Unsubscribe` handle whose `ready` remains pending until `ipc.ready` resolves AND the underlying transport confirms registration (see [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) §4). If unsubscribed or aborted before `ipc.ready` settles, MUST reject `sub.ready` with `CANCELLED` (`outcome: "not-sent"`) and resolve `sub.closed(undefined)` without subscribing.
-
-### 5.6 Low-Level Untyped Dispatch (`ipc.call`, `ipc.stream`, `ipc.subscribe`)
-
-`ipc.call(op, input?, opts?)`, `ipc.stream(op, input?, opts?)`, and `ipc.subscribe(op, topic, onItem, opts?)` MUST obey the exact same positional argument rules, `resolveFor` ownership routing, error outcomes, reconnection semantics, and `sub.ready` / `sub.closed` guarantees as `ipc.use(Service)` (without contract schema validation, as no `ServiceDef` schema is attached).
+1. **Common root `clientId` selection:**
+   - If zero configured transports specify `configuredClientId`, `createIpc` generates one fresh opaque UUID `rootClientId`.
+   - If one or more transports specify the same `configuredClientId`, `createIpc` adopts it as `rootClientId`.
+   - If two transports specify different `configuredClientId`s, `createIpc` throws `CONFIG_ERROR` (§2.2 #4).
+2. **Propagation to all transports:**
+   - `createIpc` MUST pass `rootClientId` to `transport.connect?.(rootClientId)` on startup.
+   - `createIpc` MUST pass `clientId: rootClientId` (and `frame` on relayed calls/streams/subs) in `DispatchOpts` / `SubscriptionDispatch` on **every** `call`, `stream`, and `subscribe` invocation — including stateless `httpTransport`, pure-GET `sseTransport`, and `customRoutes` (`onCall`, `onStream`, `onSignal`).
+   - Built-in transports MUST send that `clientId` on `hello.client`, `?client=<id>`, and `x-ipc-client` so `emitTo(ctx.client.id)` works seamlessly across HTTP, SSE, and WebSocket for the same client!
+3. **Separate authorities:** To talk to two distinct backends (e.g., local desktop shell + remote cloud API), create two separate `IpcClient` instances (using `skipHost: true` for the remote client).
+4. **Principal changes:** Credentials (`auth`) and `clientId` are distinct. Switching authenticated user/account requires closing the old client (`ipc.close()`) and creating a fresh `IpcClient` so no old subscriptions or state carry across principals.
 
 ---
 
-## 6. Built-In Transport Constructors
+## 4. Startup, Bootstrap, Capability Queries, State, Deadlines, and Disposal
 
-```ts
-export function pipeTransport(
-  pipeOrFactory: Pipe | (() => Pipe | Promise<Pipe>),
-  opts?: {
-    label?: string;
-    clientId?: string;
-    auth?: () => Record<string, string> | Promise<Record<string, string>>;
-    capabilities?: Partial<TransportCapabilities>;
-    /** Default: false (enabled only when a factory function is passed and opt is truthy). */
-    reconnect?: boolean | ReconnectOpts;
-  },
-): Transport;
+### 4.1 Bootstrap Selection Order
 
-export function wsTransport(
-  url: string,
-  opts?: {
-    clientId?: string;
-    auth?: () => Record<string, string> | Promise<Record<string, string>>;
-    capabilities?: Partial<TransportCapabilities>;
-    /** Default: true. */
-    reconnect?: boolean | ReconnectOpts;
-  },
-): Transport;
+1. **Explicit `options.transports` provided:** Bypass host detection, parent iframe detection, and `GET` discovery completely. Validate plan synchronously (§2.2), then initialize all unique transports in parallel via `transport.connect?.(rootClientId)`.
+   - Works with zero discovery endpoint (e.g., standalone HTTP JSON-only backend, standalone WebSocket, GET-only SSE, or `customRoutes` over legacy REST).
+2. **Automatic bootstrap (`options.transports` omitted):**
+   - **Step 1 — Desktop host pipe:** If `!options.skipHost` and `window.__sweetipc__` is defined, await `window.__sweetipc__` and connect via `pipeTransport(pipe, { label: "host", auth })`.
+   - **Step 2 — Parent iframe relay:** Else if `!options.skipHost` and running in a child frame (`window.parent && window.parent !== window` with `MessageChannel`), attempt the parent `MessageChannel` handshake (`05` §2.1, default timeout `400ms`). If accepted, connect via `pipeTransport(parentPipe, { label: "iframe", auth })`.
+   - **Step 3 — Web discovery (`options.url`):** Else if `options.url` is set, issue `GET <base>` with `Accept: application/json` and `options.auth?.()` headers (`03` §5.3 Route 1):
+     - Validate `v === 1` (else reject `ipc.ready` with `VERSION`/`rejected`).
+     - If `ws` is advertised: connect `wsTransport(resolveWsUrl(url, ws), { auth, reconnect })`.
+     - Else compose the advertised HTTP/SSE facilities:
+       - If `http === true || streams === true`: add `httpTransport({ baseUrl: base, calls: Boolean(http), streams: Boolean(streams), auth, services })`.
+       - If `sse` is advertised: add `sseTransport({ baseUrl: base, multiplex: Boolean(http), auth, services, reconnect })`.
+     - If zero usable facilities were advertised, reject `ipc.ready` with `DISCONNECTED`/`not-sent`.
+   - **Step 4 — No source available:** Set `state = "closed"` and reject `ipc.ready` with `DISCONNECTED`/`not-sent`.
+3. **No silent authority switching:** If the selected source (host pipe, accepted parent relay, or `url` discovery) fails to connect or is refused, `ipc.ready` MUST reject and MUST NOT silently fall back to a different backend authority.
+4. **Partial startup failure cleanup:** If initializing any transport in `options.transports` (or composed HTTP+SSE discovery) fails, the client MUST immediately close all transports that already succeeded, transition to `state = "closed"`, and reject `ipc.ready` with that failure.
 
-export function httpTransport(opts: {
-  baseUrl: string;
-  clientId?: string;
-  auth?: () => Record<string, string> | Promise<Record<string, string>>;
-  services?: ServiceManifest | null;
-  /** Default: true (enables NDJSON POST /stream/<op>). */
-  streams?: boolean;
-}): Transport;
+### 4.2 Operations Issued Before `ipc.ready` Resolves
 
-export function sseTransport(opts: {
-  baseUrl: string;
-  clientId?: string;
-  /** Default: true (1 shared SSE stream + POST /sub). Set false for pure-GET SSE-only servers. */
-  multiplex?: boolean;
-  auth?: () => Record<string, string> | Promise<Record<string, string>>;
-  services?: ServiceManifest | null;
-  /** Default: true. */
-  reconnect?: boolean | ReconnectOpts;
-}): Transport;
+- `call(...)`: MUST wait for `ipc.ready` before resolving and dispatching.
+- `stream(...)`: MUST wait for `ipc.ready` when iteration first starts (`next()`).
+- `subscribe(...)`: MUST return an `Unsubscribe` handle immediately whose `ready` remains pending until `ipc.ready` resolves AND the owning transport confirms registration (`03` §4).
+- `AbortSignal`, `timeoutMs`, and early `sub()` MUST remain active while waiting on `ipc.ready`: cancelling before `ipc.ready` finishes settles the caller promptly with `CANCELLED`/`TIMEOUT` (`outcome: "not-sent"`) and prevents any subsequent dispatch or registration.
+- If `ipc.ready` rejects, all queued calls, waiting streams, and pending subscriptions MUST fail with that rejection (`outcome: "not-sent"`).
 
-export function memoryTransport(
-  backend: Backend,
-  opts?: {
-    window?: string;
-    calls?: boolean;
-    streams?: boolean;
-    signals?: boolean;
-  },
-): Transport;
-```
+### 4.3 Synchronous Capability Queries (`ipc.has`, `ipc.caps`)
 
-**`memoryTransport` requirement:** MUST connect the client to a real `Backend` through an asynchronous in-memory `Pipe` pair (delivering frames asynchronously via microtasks, never synchronously re-entrant) and honor `calls`, `streams`, and `signals` capability overrides so tests can exercise degraded deployments (`{ signals: false }`, etc.) without opening sockets.
+1. `ipc.has(target)` MUST execute synchronously (preserving browser click user-activation).
+2. Before `ipc.ready` resolves AND after `ipc.close()`, `ipc.has(...)` MUST return `false`.
+3. After `ipc.ready` resolves:
+   - `ipc.has(member)` returns `resolveFor(member.op, member.kind) !== undefined`.
+   - `ipc.has(service)` returns `true` iff at least one member in `service.$members` has `ipc.has(member) === true`.
+4. **Transient reconnect vs permanent closure:**
+   - During a temporary `"reconnecting"` outage, `ipc.has(...)` MUST remain `true` for structurally supported members (transient reachability is reported via `ipc.state`, not `ipc.has`).
+   - If a transport permanently closes (e.g., permanent `hello` rejection or non-reconnecting drop) OR a reconnected session advertises a changed `services` manifest, `ipc.has(...)` MUST reflect the updated live availability immediately.
+5. `ipc.caps` summarizes aggregate `{ calls, signals, streams, transports }` across currently live transports. Feature code MUST check `ipc.has(Member)` for specific operations rather than inspecting `ipc.caps.transports` names.
+
+### 4.4 Aggregate State (`ipc.state`, `ipc.onState`) and Partial Outages
+
+1. Starts in `"connecting"`.
+2. After initialization, aggregate `ipc.state` across unique live transports is:
+   - `"reconnecting"` if ANY transport is `"reconnecting"` (reconnecting takes precedence so UI can show a connection banner).
+   - Else `"connecting"` if ANY transport is `"connecting"`.
+   - Else `"open"` if ANY transport is `"open"`.
+   - Else `"closed"` (if all transports have permanently closed, the client transitions to `"closed"`).
+3. **Partial outage isolation:** In a mixed client (e.g. HTTP + WS + SSE), while one transport is `"reconnecting"` or permanently `"closed"`, all remaining healthy transports MUST continue serving calls, streams, and signals for the members they own!
+4. **`onState(listener)`:** Fires synchronously in order, strictly once per state transition (never duplicate adjacent values), until its returned disposer is called. Observers MAY synchronously start new calls/subscriptions inside an `onState("open")` callback without causing re-entrancy errors or double-restoration of that newly created subscription.
+
+### 4.5 Deadlines (`timeoutMs`) and Cancellation (`AbortSignal`)
+
+1. `timeoutMs`, when provided, MUST be a positive finite number (`typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0`). Any invalid `timeoutMs` (`<= 0`, `NaN`, `Infinity`) MUST fail immediately with `IpcError("BAD_INPUT", ..., { outcome: "not-sent" })` without dispatching.
+2. Omitting `timeoutMs` imposes no library timeout.
+3. `timeoutMs` measures total elapsed time from `call` invocation or from the stream's first `next()` call, covering `ipc.ready` wait, async validation, and wire round-trip.
+4. Expiration before dispatch fails with `TIMEOUT` (`outcome: "not-sent"`); expiration after dispatch cancels remotely where possible and fails with `TIMEOUT` (`outcome: "unknown"`).
+5. All timers and `AbortSignal` event listeners MUST be cleaned up on settlement so zero handles leak.
+
+### 4.6 Disposal (`ipc.close()`)
+
+1. `ipc.close()` MUST be **synchronous, idempotent, and final** — including when called during startup (`connecting`) or reconnect backoff (`reconnecting`).
+2. Immediately prevents any new sends, transitions `state` to `"closed"`, cancels all reconnect timers, aborts in-flight calls/streams across **all** transports (including stateless `httpTransport` requests and pure-GET SSE requests!), unsubscribes/retires all active subscriptions (`sub.closed` resolves `undefined`; any unconfirmed `sub.ready` rejects with `CANCELLED`), and tears down all active iframe relays (`relayPipe`, `relayIframe`, `enableIframeBridge`).
+3. If `ipc.ready` is still pending when `ipc.close()` is called, `ipc.ready` MUST reject with `IpcError("CANCELLED", ..., { outcome: "not-sent" })`.
+4. Late async completions from prior in-flight work MUST NOT reopen the client, change `state`, or invoke callbacks.
+5. Every subsequent `call`, `stream`, or `subscribe` on a closed client MUST fail locally with `DISCONNECTED` (`outcome: "not-sent"`), and `ipc.has(...)` MUST return `false`.
+
+---
+
+## 5. Adapter Obligations (`customRoutes`, `memoryTransport`, `auth`)
+
+1. **Auth re-evaluation:** Transports accepting an `AuthProvider` (`auth()`) MUST re-invoke `auth()` on every HTTP request, every pure-GET SSE open, every control POST, and every WebSocket/Pipe connect or reconnect attempt. A transport-specific `auth` option overrides a client-level `auth` option.
+2. **`customRoutes` (`onCall`, `onStream`, `onSignal`):**
+   - `onCall` and `onStream` receive `(input, opts: DispatchOpts)` including `clientId`, `frame`, `signal`, and `timeoutMs`.
+   - `onSignal` receives `(topic, listener, opts: SubscriptionDispatch)` including `clientId`, `frame`, and `signal`, and MUST return an `Unsubscribe` (constructed via `makeUnsubscribe`) whose `ready` resolves ONLY upon genuine remote registration confirmation — never merely because a local JS callback was installed.
+3. **`memoryTransport` and `createMemoryPipePair`:**
+   - MUST deliver messages asynchronously (e.g., via microtask) and clone/serialize JSON payloads so callers cannot observe synchronous re-entrancy or shared object mutation.
+   - `memoryTransport(backend, opts?)` MUST honor `calls`, `signals`, `streams` capability overrides and optional `window` identity so degraded web deployments and multi-window scenarios can be tested with zero sockets.
