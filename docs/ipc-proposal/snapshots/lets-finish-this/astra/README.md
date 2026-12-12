@@ -10,6 +10,7 @@ This is a proposal. The API names below are illustrative.
 | --- | --- |
 | The API a feature author would use | [Contract, Bun handlers, React-independent UI and two-way workflows](authoring.md) |
 | The web port | [Existing XHR, SSE-only, WS-only and mixed routes with wire examples](adapters.md) |
+| A runnable check | [One browser feature, seven real transport combinations, Bun server](proof/README.md) |
 | The native port | [Bun + C++ FFI, windows, iframes, launch forwarding, close guards and other shells](desktop.md) |
 | Files larger than RAM | [Bounded reads, media and uploads](files.md) |
 | What changed from the previous proposals | [Decisions, review findings and where to stop](decisions.md) |
