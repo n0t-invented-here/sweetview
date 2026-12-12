@@ -388,13 +388,13 @@ export interface BackendOptions {
 
 export interface WebMountOptions {
   base?: string;
-  /** Default: true (enables POST <base>/call/<op>). */
+  /** Default: true (enables POST <base>/call/<operation>). */
   http?: boolean;
-  /** Default: false (independently enables POST <base>/stream/<op> NDJSON streams). */
+  /** Default: false (independently enables POST <base>/stream/<operation> NDJSON streams). */
   streams?: boolean;
   /** Default: true (enables SSE endpoints). */
   sse?: boolean;
-  /** Default: true (enables WebSocket upgrade endpoint <base>/ws). */
+  /** Default: true (enables WebSocket upgrade endpoint <base>/websocket). */
   webSocket?: boolean;
   only?: readonly TargetReference[];
   origins?: readonly string[];
@@ -543,9 +543,9 @@ export function httpTransport(
   options: TransportOptions & {
     baseUrl: string;
     services?: ServiceManifest | null;
-    /** Default: true (enables POST <base>/call/<op>). */
+    /** Default: true (enables POST <base>/call/<operation>). */
     calls?: boolean;
-    /** Default: false (plain HTTP JSON only). Set true to enable NDJSON POST <base>/stream/<op>. */
+    /** Default: false (plain HTTP JSON only). Set true to enable NDJSON POST <base>/stream/<operation>. */
     streams?: boolean;
   },
 ): Transport;

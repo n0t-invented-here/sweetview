@@ -27,7 +27,7 @@ This directory is completely self-contained. Two independent engineers can build
 To support multiple independent implementations without burdening simple deployments, this specification keeps four concerns strictly distinguishable:
 
 1. **Consumer-facing TypeScript API & observable guarantees** ([`api.d.ts`](./api.d.ts), [`01`](./01-data-model-and-contracts.md), [`02`](./02-client-api-and-routing.md), [`04`](./04-backend-api.md) §1–§6): everything an application frontend or TypeScript backend author relies on, independent of wire encoding or desktop hosts.
-2. **Wire interoperability between independent implementations** ([`03`](./03-wire-protocol-and-transports.md) §1–§4): the 11-frame JSON Pipe protocol, monotonic operation IDs, staged subscription confirmation, credit pacing, and canonical wire semantics enabling cross-language interoperability (e.g., TypeScript frontend talking to a Bun, Node, Rust, C++, or Go backend).
+2. **Wire interoperability between independent implementations** ([`03`](./03-wire-protocol-and-transports.md) §1–§4): the 11-frame self-describing JSON Pipe protocol, monotonic composite operation IDs, staged subscription confirmation, credit pacing, and canonical wire semantics enabling cross-language interoperability (e.g., TypeScript frontend talking to a Bun, Node, Rust, C++, or Go backend).
 3. **Transport-specific profiles** ([`03`](./03-wire-protocol-and-transports.md) §5–§6): independent profiles for HTTP JSON-only, HTTP NDJSON streaming, Pure-GET SSE, Multiplexed SSE, WebSocket, Ordered Duplex Pipe, and Range Resource URLs.
 4. **Optional desktop shell services & host integration conventions** ([`shell.d.ts`](./shell.d.ts), [`05`](./05-desktop-iframes-and-hosts.md)): multi-window & iframe integration, the optional `Shell` service contract, OS single-instance locking, and native WebView host integration.
 
@@ -63,11 +63,11 @@ HTTP JSON-only is a first-class deployment requiring no persistent connection, W
 | Deployment | `call` | `signal` | `stream` | Notes |
 |---|:---:|:---:|:---:|---|
 | **HTTP JSON only** | Yes | No | No | Plain `POST` JSON request/response; zero persistent connections or streaming decoders |
-| **HTTP JSON + NDJSON** | Yes | No | Yes | Independent `streams: true` opt-in adds `POST /stream/<op>` |
+| **HTTP JSON + NDJSON** | Yes | No | Yes | Independent `streams: true` opt-in adds `POST /stream/<operation>` |
 | **SSE only** | No | Yes | No | Pure `GET` SSE; zero `POST` endpoints required |
 | **HTTP JSON + SSE** | Yes | Yes | No | `POST` calls + 1-connection multiplexed SSE; `ipc.has(stream) === false` |
 | **HTTP JSON + NDJSON + SSE** | Yes | Yes | Yes | `POST` calls + NDJSON streams + 1-connection multiplexed SSE |
-| **WebSocket** | Yes | Yes | Yes | 11-frame JSON Pipe protocol over `GET /ws`; works with or without HTTP endpoints |
+| **WebSocket** | Yes | Yes | Yes | 11-frame JSON Pipe protocol over `GET /websocket`; works with or without HTTP endpoints |
 | **Desktop IPC** | Yes | Yes | Yes | 11-frame JSON Pipe protocol over native WebView bridge; multi-window × multi-iframe |
 | **Mixed / Legacy** | Per member | Per member | Per member | Explicit `via(...)` ownership and `customRoutes(...)` without requiring discovery |
 
@@ -103,7 +103,7 @@ SweetIPC defines **three** closed primitives:
 | [`tsconfig.json`](./tsconfig.json) | Standalone strict TypeScript configuration (`tsc -p tsconfig.json`). |
 | [`01-data-model-and-contracts.md`](./01-data-model-and-contracts.md) | Naming grammar, JSON & `void` value model, canonical topic equality, errors & outcomes, schema validation & async ordering, contracts, and `current()`. |
 | [`02-client-api-and-routing.md`](./02-client-api-and-routing.md) | Client lifecycle, strict positional signatures, explicit per-member ownership (`via`, `customRoutes`), conflict rejection, logical client ID propagation, discovery, `has`, `state`, deadlines, and `close()`. |
-| [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) | `Pipe` contract, 11-frame JSON wire protocol, public API ↔ wire field mapping, monotonic non-reusable operation IDs, operation state machines, stream EOF & credit pacing, staged `sub.ready` confirmation, reconnection, and all 6 HTTP/SSE/WebSocket/Range routes. |
-| [`04-backend-api.md`](./04-backend-api.md) | Backend registration, positional `emit`/`emitTo`, staged `startSub` algorithm, multi-connection logical presence, `context()` authentication, `fileUrl`/`revokeFileUrl`, and cross-language backend rules. |
+| [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) | `Pipe` contract, 11-frame self-describing JSON wire protocol, monotonic non-reusable composite operation IDs, operation state machines, stream EOF & credit pacing, staged `sub.ready` confirmation, reconnection, and all 6 HTTP/SSE/WebSocket/Range routes. |
+| [`04-backend-api.md`](./04-backend-api.md) | Backend registration, positional `emit`/`emitTo`, staged `startSubscription` algorithm, multi-connection logical presence, `context()` authentication, `fileUrl`/`revokeFileUrl`, and cross-language backend rules. |
 | [`05-desktop-iframes-and-hosts.md`](./05-desktop-iframes-and-hosts.md) | Multi-window & iframe identity (`I1`–`I7`), `MessageChannel` relay protocol, optional `Shell` profile (`D1`–`D10`), `acquireSingleInstance` protocol, and host adapter integration requirements. |
 | [`06-conformance-checklist.md`](./06-conformance-checklist.md) | Numbered conformance test matrix (`CONF-01`–`CONF-57`) partitioned by role and transport profile. |

@@ -11,7 +11,7 @@ Normative TypeScript declarations for all symbols in this document live in [`api
 2. **Member names:**
    - MUST be non-empty strings matching `^[A-Za-z][A-Za-z0-9_-]*$` (case-sensitive, MUST NOT contain `.`).
    - MUST NOT be any reserved property name: `"on"`, `"$service"`, `"$members"`, `"then"`, `"toJSON"`, `"constructor"`, `"prototype"`, `"__proto__"`.
-3. **Operation identifiers (`operation`; serialized on the wire as `op`):**
+3. **Operation identifiers (`operation`):**
    - MUST be formed as `${serviceName}.${memberName}` (always containing **exactly one** `.`).
 4. `defineService(name, shape)` MUST synchronously throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })` if `name` or any member key in `shape` violates rules 1–2.
 
@@ -23,10 +23,14 @@ Normative TypeScript declarations for all symbols in this document live in [`api
 2. **Boundary isolation:** No object identity, prototype chain, shared mutable reference, function, Symbol, BigInt, or native handle crosses the boundary — even over `memoryTransport` (implementations MUST serialize/clone across `memoryTransport` so mutating a caller's input or handler's returned object after dispatch cannot mutate the peer's copy).
 3. **Non-portable inputs:** Implementations MUST reject non-serializable inputs (e.g., `BigInt`, circular object graphs) before dispatch with `IpcError("BAD_INPUT", ..., { outcome: "not-sent" })`. If a backend handler returns a non-serializable result after execution, the failure MUST surface as `IpcError("INTERNAL", ..., { outcome: "unknown" })`.
 4. **Distinguishing `void` (`undefined`) from `null`:**
-   - **Pipe JSON frames:** `undefined` MUST be represented by **omitting** `i` or `v`; `null` MUST be represented by `"i": null` or `"v": null`. Receivers MUST decode an omitted `i`/`v` property as `undefined`.
-   - **HTTP `POST <base>/call/<op>` and `POST <base>/stream/<op>`:** `undefined` input MUST be sent as a 0-byte empty body; `null` input MUST be sent as the UTF-8 JSON body `null`. Servers MUST decode a 0-byte body as `undefined` without error.
-   - **HTTP `POST <base>/call/<op>` response:** `undefined` output MUST be returned as HTTP `204 No Content` with an empty body; `null` output MUST be returned as HTTP `200 OK` with JSON body `null`. Clients MUST decode `204` as `undefined`.
-   - **Pure-GET SSE `GET <base>/events/<op>`:** `undefined` topic MUST omit the `topic` query parameter; any defined topic (including `null`) MUST be sent as `topic=${encodeURIComponent(JSON.stringify(topic))}`.
+   - **Pipe JSON frames & control JSON bodies:**
+     - `undefined` call/stream input MUST be represented by **omitting** `input`; `null` input MUST be represented by `"input": null`.
+     - `undefined` signal topic (on `subscribe` frames and `POST <base>/subscribe` bodies) MUST be represented by **omitting** `topic`; `null` topic MUST be represented by `"topic": null`.
+     - `undefined` call output or stream/signal item value (on `ok`, `item`, and NDJSON `item` records) MUST be represented by **omitting** `value`; `null` value MUST be represented by `"value": null`.
+     - Receivers MUST decode an omitted `input`, `topic`, or `value` property as `undefined`.
+   - **HTTP `POST <base>/call/<operation>` and `POST <base>/stream/<operation>`:** `undefined` input MUST be sent as a 0-byte empty body; `null` input MUST be sent as the UTF-8 JSON body `null`. Servers MUST decode a 0-byte body as `undefined` without error.
+   - **HTTP `POST <base>/call/<operation>` response:** `undefined` output MUST be returned as HTTP `204 No Content` with an empty body; `null` output MUST be returned as HTTP `200 OK` with JSON body `null`. Clients MUST decode `204` as `undefined`.
+   - **Pure-GET SSE `GET <base>/events/<operation>`:** `undefined` topic MUST omit the `topic` query parameter; any defined topic (including `null`) MUST be sent as `topic=${encodeURIComponent(JSON.stringify(topic))}`.
 5. **64-bit integers and binary data:**
    - Integers outside `[-(2^53 - 1), 2^53 - 1]` MUST be encoded as decimal strings for cross-language safety.
    - Large binary payloads MUST be transferred out-of-band via resource URLs (`fileUrl`), never inline in JSON frames.
@@ -93,7 +97,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 | Code | HTTP Status | Default `outcome` | Normative Meaning |
 |---|:---:|---|---|
 | `CONFIG_ERROR` | — | `"not-sent"` | Invalid service definition, duplicate service, invalid transport/ownership plan, conflicting explicit `clientId`, duplicate sibling frame name, or second iterator on a single-use stream. |
-| `VERSION` | `400` | `"rejected"` | Incompatible peer protocol version (`v !== 1`). |
+| `VERSION` | `400` | `"rejected"` | Incompatible peer protocol version (`version !== 1`). |
 | `UNSUPPORTED` | `404` | `"not-sent"` (client) / `"rejected"` (server) | Operation, member kind, or facility (e.g. `fileUrl` with no provider/mount) is unavailable. |
 | `BAD_INPUT` | `400` | `"not-sent"` (client input/topic/deadline) / `"rejected"` (server) / `"unknown"` (client output/item/payload) | Schema validation failure, invalid `timeoutMs`, non-portable input, or malformed JSON body / `?topic=`. |
 | `UNAUTHENTICATED` | `401` | `"rejected"` | Missing or invalid credentials rejected by `context()`. |
@@ -103,7 +107,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 | `CANCELLED` | — | `"not-sent"` (pre-send) / `"unknown"` (in-flight) | Explicit cancellation via `AbortSignal`, early unsubscribe before `sub.ready`, `ipc.close()`, or declined close guard (`CANCELLED`/`rejected`). |
 | `TIMEOUT` | `408` / `504` | `"unknown"` | Operation deadline (`timeoutMs`) expired or upstream gateway timed out. |
 | `OFFLINE` | — | `"not-sent"` | `call` or `stream` attempted while its owning transport is `"reconnecting"` (never dispatched). |
-| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport closed, connection dropped mid-operation, stale SSE `x-ipc-conn`, or stream ended at EOF without explicit `end`. |
+| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport closed, connection dropped mid-operation, stale SSE `x-ipc-connection-id`, or stream ended at EOF without explicit `end`. |
 | `INTERNAL` | `500` | `"unknown"` | Unhandled backend exception, response serialization failure, malformed `200 OK` JSON, or synchronous exception thrown by a signal listener. |
 
 ---
@@ -124,13 +128,13 @@ Exact schema interfaces (`StandardSchemaV1`, `ParseSchema`, `Schema`): [`api.d.t
 | Boundary | Where It Runs | Failure `code` | Failure `outcome` | Required Behavior |
 |---|---|---|---:|---|
 | `call` input | Typed client (before dispatch) | `BAD_INPUT` | `"not-sent"` | Rejects call Promise; zero wire I/O. |
-| `call` input | Backend (before handler, incl. by-name) | `BAD_INPUT` | `"rejected"` | Returns `err` / `400`; handler MUST NOT run. |
+| `call` input | Backend (before handler, incl. by-name) | `BAD_INPUT` | `"rejected"` | Returns `error` frame / `400`; handler MUST NOT run. |
 | `call` output | Typed client (before resolving) | `BAD_INPUT` | `"unknown"` | Rejects call Promise; invalid value never reaches caller. |
 | `stream` input | Typed client (on first iteration, before dispatch) | `BAD_INPUT` | `"not-sent"` | Rejects `next()`; zero wire I/O. |
-| `stream` input | Backend (before generator, incl. by-name) | `BAD_INPUT` | `"rejected"` | Returns `err` / `400`; generator MUST NOT start. |
+| `stream` input | Backend (before generator, incl. by-name) | `BAD_INPUT` | `"rejected"` | Returns `error` frame / `400`; generator MUST NOT start. |
 | `stream` item | Typed client (per item, FIFO-ordered) | `BAD_INPUT` | `"unknown"` | Cancels upstream stream and rejects `next()`; invalid item never reaches caller. |
 | `signal` topic | Typed client (before dispatch) | `BAD_INPUT` | `"not-sent"` | Rejects `sub.ready` and resolves `sub.closed` with `BAD_INPUT`; zero wire I/O. |
-| `signal` topic | Backend (before `onSubscribe`, incl. by-name) | `BAD_INPUT` | `"rejected"` | Sends `err` (NEVER `ok`); `onSubscribe` MUST NOT run. |
+| `signal` topic | Backend (before `onSubscribe`, incl. by-name) | `BAD_INPUT` | `"rejected"` | Sends `error` frame (NEVER `ok`); `onSubscribe` MUST NOT run. |
 | `signal` payload | Typed client (per event, FIFO-ordered) | `BAD_INPUT` | `"unknown"` | Terminates that subscription (cancels upstream, resolves `sub.closed` with `BAD_INPUT`/`unknown`, calls `onError` once); invalid payload never reaches listener. |
 
 ---
@@ -140,7 +144,7 @@ Exact schema interfaces (`StandardSchemaV1`, `ParseSchema`, `Schema`): [`api.d.t
 Exact TypeScript declarations (`defineService`, `call`, `signal`, `stream`, `ServiceDefinition`, `ServiceReference`, `BoundMember`, `TargetReference`): [`api.d.ts`](./api.d.ts) §3.
 
 1. **Decentralized & side-effect free:** Importing or calling `defineService`, `call`, `signal`, and `stream` MUST NOT open connections, mutate global registries, or import host/server runtimes.
-2. **Member identity:** For every key `k` in `shape`, `Service[k]` and `Service.$members[k]` MUST reference the same `BoundMember` with `$member: true`, `service: name`, `member: k`, `operation: `${name}.${k}`` (serialized on the wire as `op`), and `kind: spec.kind`.
+2. **Member identity:** For every key `k` in `shape`, `Service[k]` and `Service.$members[k]` MUST reference the same `BoundMember` with `$member: true`, `service: name`, `member: k`, `operation: `${name}.${k}``, and `kind: spec.kind`.
 3. **Shapes:**
    - `call` / `stream`: one input object with named properties (or `void` for no input), one output / item type.
    - `signal()` or `signal<void>()`: zero-topic occurrence signal carrying no payload.

@@ -98,7 +98,7 @@ One `IpcClient` instance represents **one logical caller** (one page or one rela
 2. **Propagation to all transports:**
    - `createIpc` MUST pass `rootClientId` to `transport.connect?.(rootClientId)` on startup.
    - `createIpc` MUST pass `clientId: rootClientId` (plus `frame` and `frameDocumentId` on relayed calls/streams/subscriptions) in `DispatchOptions` / `SubscriptionDispatchOptions` on **every** `call`, `stream`, and `subscribe` invocation — including stateless `httpTransport`, pure-GET `sseTransport`, and `customRoutes` (`onCall`, `onStream`, `onSignal`).
-   - Built-in transports MUST send `clientId` on wire `hello.client`, `?client=<id>`, and `x-ipc-client` (plus wire `f`/`fd` on Pipe frames or `x-ipc-frame`/`x-ipc-frame-doc` on HTTP/SSE when relaying an iframe) so `emitTo(context.client.id)` works seamlessly across HTTP, SSE, and WebSocket for both top-level pages and specific iframe documents.
+   - Built-in transports MUST send `clientId` on `hello.clientId`, `?clientId=<id>`, and `x-ipc-client-id` (plus `frame`/`frameDocumentId` on Pipe frames or `x-ipc-frame`/`x-ipc-frame-document-id` on HTTP/SSE when relaying an iframe) so `emitTo(context.client.id)` works seamlessly across HTTP, SSE, and WebSocket for both top-level pages and specific iframe documents.
 3. **Separate authorities:** To talk to two distinct backends (e.g., local desktop shell + remote cloud API), create two separate `IpcClient` instances (using `skipHost: true` for the remote client).
 4. **Principal changes:** Credentials (`authentication`) and `clientId` are distinct. Switching authenticated user/account requires closing the old client (`ipc.close()`) and creating a fresh `IpcClient` so no old subscriptions or state carry across principals.
 
@@ -114,8 +114,8 @@ One `IpcClient` instance represents **one logical caller** (one page or one rela
    - **Step 1 — Desktop host pipe:** If `!options.skipHost` and `window.__sweetipc__` is defined, await `window.__sweetipc__` and connect via `pipeTransport(pipe, { label: "host", authentication })`.
    - **Step 2 — Parent iframe relay:** Else if `!options.skipHost` and running in a child frame (`window.parent && window.parent !== window` with `MessageChannel`), attempt the parent `MessageChannel` handshake (`05` §2.1, default timeout `400ms`). If accepted, connect via `pipeTransport(parentPipe, { label: "iframe", authentication })`.
    - **Step 3 — Web discovery (`options.url`):** Else if `options.url` is set, issue `GET <base>` with `Accept: application/json` and `options.authentication?.()` headers (`03` §5.3 Route 1):
-     - Validate `v === 1` (else reject `ipc.ready` with `VERSION`/`rejected`).
-     - If discovery field `ws` is advertised: connect `webSocketTransport(resolveWebSocketUrl(url, ws), { authentication, reconnect })`.
+     - Validate `version === 1` (else reject `ipc.ready` with `VERSION`/`rejected`).
+     - If discovery field `webSocket` is advertised: connect `webSocketTransport(resolveWebSocketUrl(url, webSocket), { authentication, reconnect })`.
      - Else compose the advertised HTTP/SSE facilities:
        - If `http === true || streams === true`: add `httpTransport({ baseUrl: base, calls: Boolean(http), streams: Boolean(streams), authentication, services })`.
        - If `sse` is advertised: add `sseTransport({ baseUrl: base, multiplex: Boolean(http), authentication, services, reconnect })`.

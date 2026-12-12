@@ -266,7 +266,7 @@ const reconnectOptions: ReconnectOptions = { initialMs: 250, maxMs: 5000 };
 const httpJsonOnly = httpTransport({ baseUrl: "/ipc", authentication: authenticationProvider });
 const httpJsonWithId = httpTransport({ baseUrl: "/ipc", clientId: "logical-1" });
 const httpWithStreams = httpTransport({ baseUrl: "/ipc", streams: true });
-const webSocket = webSocketTransport("wss://example.invalid/ipc/ws", {
+const webSocket = webSocketTransport("wss://example.invalid/ipc/websocket", {
   authentication: authenticationProvider,
   reconnect: reconnectOptions,
 });

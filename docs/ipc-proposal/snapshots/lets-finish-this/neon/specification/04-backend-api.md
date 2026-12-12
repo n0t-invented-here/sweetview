@@ -10,13 +10,13 @@ Normative TypeScript declarations for all backend symbols live in [`api.d.ts`](.
 2. **Duplicate service rejection:** If two `ImplementedService` entries share the same `$service` name, `createBackend` MUST synchronously throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })`.
 3. **Full implementation (`implement`):**
    - Every `call` and `stream` member MUST have a handler function; if any is missing, `createBackend` MUST synchronously throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })`.
-   - `signal` members are optional: omitting a signal registers it as an ordinary push signal (supporting `emit`/`emitTo` and confirming `sub.ready` with `{ t: "ok" }`) and advertises it in `backend.manifest`.
+   - `signal` members are optional: omitting a signal registers it as an ordinary push signal (supporting `emit`/`emitTo` and confirming `sub.ready` with `{ type: "ok" }`) and advertises it in `backend.manifest`.
 4. **Partial implementation (`implement.partial`):**
    - Advertises ONLY supplied handler functions and signals explicitly marked `true`.
    - Omitted members are absent from `backend.manifest` and fail with `UNSUPPORTED` (`outcome: "rejected"`) if invoked by name.
 5. **Mount-level restrictions (`web({ only })`):**
    - Filters the advertised manifest in `GET <base>`, SSE `hello`, and WebSocket `hello` to ONLY the members in `only`.
-   - MUST enforce `only` on every inbound `call`, `stream`, and `sub` (including by-name calls and upgraded WebSockets via `mount.attach(pipe, request)`), refusing excluded operations with `UNSUPPORTED`/`rejected`.
+   - MUST enforce `only` on every inbound `call`, `stream`, and `subscribe` (including by-name calls and upgraded WebSockets via `mount.attach(pipe, request)`), refusing excluded operations with `UNSUPPORTED`/`rejected`.
 
 ---
 
@@ -43,10 +43,10 @@ Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separa
 One logical client (`clientId`, or `${rootId}:${frame}:${frameDocumentId}` for a specific document occupying a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
 
 1. **Logical vs physical separation:**
-   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream — identified on the wire by its unique `conn` token — and each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
-   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** and are keyed by the full composite identity `(attachmentId, frame ?? "", frameDocumentId ?? "", operationId)` (wire `(attachmentId, f ?? "", fd ?? "", id)`), NOT solely by `clientId` or `operationId`.
+   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream — identified on the wire by its unique `connectionId` token — and each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
+   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** and are keyed by the full composite identity `(attachmentId, frame ?? "", frameDocumentId ?? "", id)`, NOT solely by `clientId` or `id`.
    - Closing or replacing attachment `A1` MUST tear down ONLY the operations and subscriptions owned by `A1`, leaving attachment `A2` (e.g., an SSE subscription for the same logical `clientId` when a WebSocket closes) completely intact.
-   - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-conn` from a closed/superseded attachment MUST be rejected/ignored (`410 Gone` for stale SSE control POSTs) and MUST NEVER interfere with its replacement.
+   - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-connection-id` from a closed/superseded attachment MUST be rejected/ignored (`410 Gone` for stale SSE control POSTs) and MUST NEVER interfere with its replacement.
 2. **Presence (`backend.clients()`, `onConnect`, `onDisconnect`):**
    - A logical client (`ClientInfo`) is considered connected while it has **at least one** live physical attachment (`attachmentCount >= 1`).
    - `onConnect(client)` MUST fire when a logical client transitions `0 → 1` live attachments (including for relayed frame clients once they first attach/send work on a live attachment).
@@ -57,19 +57,19 @@ One logical client (`clientId`, or `${rootId}:${frame}:${frameDocumentId}` for a
 
 ---
 
-## 4. Normative Staged Subscription Registration Algorithm (`startSub`)
+## 4. Normative Staged Subscription Registration Algorithm (`startSubscription`)
 
-To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend MUST execute registration in the following exact sequence (where `subscriptionKey` is the full composite key `(attachmentId, frame ?? "", frameDocumentId ?? "", operationId)`):
+To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend MUST execute registration in the following exact sequence (where `subscriptionKey` is the full composite key `(attachmentId, frame ?? "", frameDocumentId ?? "", id)`):
 
 ```text
-startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allowed?, request?):
+startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allowed?, request?):
   1. If allowed is defined and operation not in allowed:
-       callbacks.sendErr(IpcError("UNSUPPORTED", outcome: "rejected"))
+       callbacks.sendError(IpcError("UNSUPPORTED", outcome: "rejected"))
        return
 
   2. Look up signal handler entry for operation:
        if not found:
-         callbacks.sendErr(IpcError("UNSUPPORTED", outcome: "rejected"))
+         callbacks.sendError(IpcError("UNSUPPORTED", outcome: "rejected"))
          return
 
   3. Create SubscriptionEntry `entry`:
@@ -80,7 +80,7 @@ startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allo
        disposer = null
      If attachment.subscriptions already has subscriptionKey, tear down that previous entry first.
      Insert `entry` into attachment.subscriptions[subscriptionKey] IMMEDIATELY so an early `cancel`,
-     `frame_close`, reload, or disconnect during async validation or onSubscribe
+     `closeFrame`, reload, or disconnect during async validation or onSubscribe
      marks `entry.state = "closed"`, aborts `controller`, and discards `entry.staged`.
      MUST NOT insert `entry` into global broadcast set `activeSubscriptions` yet!
 
@@ -88,7 +88,7 @@ startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allo
        on validation error:
          if entry.state !== "closed":
            markClosed(entry, discardStaged = true)
-           callbacks.sendErr(IpcError("BAD_INPUT", outcome: "rejected"))
+           callbacks.sendError(IpcError("BAD_INPUT", outcome: "rejected"))
          return
        if entry.state === "closed" or attachment.closed:
          return                      // cancelled/disconnected during async validation!
@@ -114,7 +114,7 @@ startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allo
          fail(error):
            if entry.state === "closed": return
            markClosed(entry, discardStaged = true)
-           callbacks.sendErr(reviveError(error, "rejected")) // NEVER sends ok or staged items!
+           callbacks.sendError(reviveError(error, "rejected")) // NEVER sends ok or staged items!
        }
 
        try:
@@ -124,7 +124,7 @@ startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allo
            sink,
          )
        catch error:
-         sink.fail(error)              // discards staged items; sends ONLY err!
+         sink.fail(error)              // discards staged items; sends ONLY error frame!
          return
 
        if typeof disposer === "function":
@@ -168,8 +168,8 @@ startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allo
 ## 5. Authentication Context Hook (`context()`) and Hosting
 
 1. **Admission before work:** `options.context({ authentication, request, client })` MUST run BEFORE admitting operations:
-   - **Pipe / WebSocket:** Once per `hello` handshake (with `{ ...upgradeAuthentication, ...(hello.auth ?? {}) }`). Failure replies `{ t: "hello", v: 1, error }` and refuses the session.
-   - **Multiplexed SSE:** On `GET /events` before opening the stream. On multi-user servers, `POST /sub`, `POST /cancel`, and `POST /frame-close` SHOULD additionally authenticate the request and verify the principal matches the SSE channel's owner.
+   - **Pipe / WebSocket:** Once per `hello` handshake (with `{ ...upgradeAuthentication, ...(hello.authentication ?? {}) }`). Failure replies `{ type: "hello", version: 1, error }` and refuses the session.
+   - **Multiplexed SSE:** On `GET /events` before opening the stream. On multi-user servers, `POST /subscribe`, `POST /cancel`, and `POST /frame-close` SHOULD additionally authenticate the request and verify the principal matches the SSE channel's owner.
    - **Pure-GET SSE / HTTP Call / HTTP Stream:** Per request before invoking the handler.
 2. **Reserved context keys:** `client`, `signal`, `request`, and `fileUrl` on `HandlerContext` MUST NEVER be overwritten by application properties returned from `context()`.
 3. **Portable `WebMount` hosting:**
@@ -200,5 +200,5 @@ A backend written in Rust, C++, Go, or another language does NOT need the TypeSc
 1. Implements the normative wire/HTTP formats in [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) for its claimed profile(s) (e.g., HTTP JSON-only requires ONLY Routes 1–2 or Route 2 alone; Pipe/WebSocket requires the 11-frame Pipe protocol).
 2. Advertises its actual `ServiceManifest` and enabled facilities accurately in `hello` and `GET <base>`.
 3. Implements `void` vs `null` distinction (`01` §2), `WireError` codes and outcomes (`01` §4), and canonical topic equality (`01` §3).
-4. Enforces the staged `startSub` ordering in §4 (never emitting `item` before `ok`, discarding staged items on failure/cancel, emitting `ok` → staged items → `end` on clean one-shot signals).
-5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `conn` verification on control POSTs), composite monotonic non-reusable operation ID scoping `(attachmentId, f ?? "", fd ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(f, fd)` `frame_close` isolation (`05` §2).
+4. Enforces the staged `startSubscription` ordering in §4 (never emitting `item` before `ok`, discarding staged items on failure/cancel, emitting `ok` → staged items → `end` on clean one-shot signals).
+5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `connectionId` verification via `x-ipc-connection-id` on control POSTs), composite monotonic non-reusable operation ID scoping `(attachmentId, frame ?? "", frameDocumentId ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(frame, frameDocumentId)` `closeFrame` isolation (`05` §2).
