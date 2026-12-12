@@ -4,6 +4,14 @@
     "lib": ["ES2022", "DOM"],
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "baseUrl": ".",
+    "paths": {
+      "@mrowr/ipc": ["./api.d.ts"],
+      "@mrowr/ipc.web": ["./web.d.ts"],
+      "@mrowr/ipc.browser": ["./browser.d.ts"],
+      "@mrowr/ipc.resources": ["./resources.d.ts"],
+      "@mrowr/ipc.desktop": ["./desktop.d.ts"]
+    },
     "types": [],
     "strict": true,
     "exactOptionalPropertyTypes": true,
@@ -11,5 +19,12 @@
     "skipLibCheck": false,
     "noEmit": true
   },
-  "files": ["api.d.ts", "shell.d.ts", "contract-checks.ts"]
+  "files": [
+    "api.d.ts",
+    "resources.d.ts",
+    "web.d.ts",
+    "browser.d.ts",
+    "desktop.d.ts",
+    "contract-checks.ts"
+  ]
 }

@@ -1,4 +1,4 @@
-# 01 — Data Model, Errors, Schemas, and Service Contracts
+# 01 — Data Model, Errors, Schemas, and Service Contracts (`@mrowr/ipc`)
 
 Normative TypeScript declarations for all symbols in this document live in [`api.d.ts`](./api.d.ts) (§1–§3 and `current` in §5). This document defines their observable runtime semantics and portability rules.
 
@@ -28,12 +28,12 @@ Normative TypeScript declarations for all symbols in this document live in [`api
      - `undefined` signal topic (on `subscribe` frames and `POST <base>/subscribe` bodies) MUST be represented by **omitting** `topic`; `null` topic MUST be represented by `"topic": null`.
      - `undefined` call output or stream/signal item value (on `ok`, `item`, and NDJSON `item` records) MUST be represented by **omitting** `value`; `null` value MUST be represented by `"value": null`.
      - Receivers MUST decode an omitted `input`, `topic`, or `value` property as `undefined`.
-   - **HTTP `POST <base>/call/<operation>` and `POST <base>/stream/<operation>`:** `undefined` input MUST be sent as a 0-byte empty body; `null` input MUST be sent as the UTF-8 JSON body `null`. Servers MUST decode a 0-byte body as `undefined` without error.
+   - **HTTP `POST <base>/call/<operation>` and `POST <base>/stream/<operation>` (`05-web.md`):** `undefined` input MUST be sent as a 0-byte empty body; `null` input MUST be sent as the UTF-8 JSON body `null`. Servers MUST decode a 0-byte body as `undefined` without error.
    - **HTTP `POST <base>/call/<operation>` response:** `undefined` output MUST be returned as HTTP `204 No Content` with an empty body; `null` output MUST be returned as HTTP `200 OK` with JSON body `null`. Clients MUST decode `204` as `undefined`.
    - **Pure-GET SSE `GET <base>/events/<operation>`:** `undefined` topic MUST omit the `topic` query parameter; any defined topic (including `null`) MUST be sent as `topic=${encodeURIComponent(JSON.stringify(topic))}`.
 5. **64-bit integers and binary data:**
    - Integers outside `[-(2^53 - 1), 2^53 - 1]` MUST be encoded as decimal strings for cross-language safety.
-   - Large binary payloads MUST be transferred out-of-band via resource URLs (`fileUrl`), never inline in JSON frames.
+   - Large binary payloads MUST be transferred out-of-band via resource URLs (`@mrowr/ipc.resources`, [`07-resources.md`](./07-resources.md)), never inline in JSON frames.
 
 ---
 
@@ -89,16 +89,16 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
      - Preserve `code`, `message`, and optional `data` verbatim.
      - If `outcome` is `"rejected"` or `"unknown"`, preserve it verbatim.
      - If `outcome` is **missing, invalid (any value other than `"rejected"` or `"unknown"`), or `"not-sent"`** (since an already-dispatched remote request can never be `"not-sent"`), the client MUST normalize `outcome` to **`"unknown"`**.
-   - Over HTTP, structured IPC error revival ALWAYS takes precedence over HTTP status-based proxy error mapping ([`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) §5.4): for example, HTTP `409` with `{"error":{"code":"CONFLICT","message":"Stale revision"}}` MUST revive as `IpcError("CONFLICT", "Stale revision", { outcome: "unknown" })`, NEVER falling through to a generic HTTP `4xx` mapping.
+   - Over HTTP, structured IPC error revival ALWAYS takes precedence over HTTP status-based proxy error mapping ([`05-web.md`](./05-web.md) §5.2): for example, HTTP `409` with `{"error":{"code":"CONFLICT","message":"Stale revision"}}` MUST revive as `IpcError("CONFLICT", "Stale revision", { outcome: "unknown" })`, NEVER falling through to a generic HTTP `4xx` mapping.
 6. **Unhandled backend exceptions:** Any non-`IpcError` exception thrown by a backend handler MUST be converted to `IpcError("INTERNAL", message, { outcome: "unknown" })`. Never infer retry safety solely from a code or HTTP status — always inspect `outcome`.
 
 ### 4.3 Standard Error Codes
 
 | Code | HTTP Status | Default `outcome` | Normative Meaning |
 |---|:---:|---|---|
-| `CONFIG_ERROR` | — | `"not-sent"` | Invalid service definition, duplicate service, invalid transport/ownership plan, conflicting explicit `clientId`, duplicate sibling frame name, or second iterator on a single-use stream. |
+| `CONFIG_ERROR` | — | `"not-sent"` | Invalid service definition, duplicate service, invalid transport/ownership plan (explicit or discovered), conflicting explicit `clientId`, duplicate sibling frame name, invalid `createResources` options, or second iterator on a single-use stream. |
 | `VERSION` | `400` | `"rejected"` | Incompatible peer protocol version (`version !== 1`). |
-| `UNSUPPORTED` | `404` | `"not-sent"` (client) / `"rejected"` (server) | Operation, member kind, or facility (e.g. `fileUrl` with no provider/mount) is unavailable. |
+| `UNSUPPORTED` | `404` | `"not-sent"` (client) / `"rejected"` (server) | Operation, member kind, or facility is unavailable. |
 | `BAD_INPUT` | `400` | `"not-sent"` (client input/topic/deadline) / `"rejected"` (server) / `"unknown"` (client output/item/payload) | Schema validation failure, invalid `timeoutMs`, non-portable input, or malformed JSON body / `?topic=`. |
 | `UNAUTHENTICATED` | `401` | `"rejected"` | Missing or invalid credentials rejected by `context()`. |
 | `FORBIDDEN` | `403` | `"rejected"` | Origin blocked, iframe `only` allowlist blocked, or application authorization denied. |
@@ -107,7 +107,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 | `CANCELLED` | — | `"not-sent"` (pre-send) / `"unknown"` (in-flight) | Explicit cancellation via `AbortSignal`, early unsubscribe before `sub.ready`, `ipc.close()`, or declined close guard (`CANCELLED`/`rejected`). |
 | `TIMEOUT` | `408` / `504` | `"unknown"` | Operation deadline (`timeoutMs`) expired or upstream gateway timed out. |
 | `OFFLINE` | — | `"not-sent"` | `call` or `stream` attempted while its owning transport is `"reconnecting"` (never dispatched). |
-| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport closed, connection dropped mid-operation, stale SSE `x-ipc-connection-id`, or stream ended at EOF without explicit `end`. |
+| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport/resources closed, connection dropped mid-operation, stale SSE `x-ipc-connection-id`, empty discovery result, or stream ended at EOF without explicit `end`. |
 | `INTERNAL` | `500` | `"unknown"` | Unhandled backend exception, response serialization failure, malformed `200 OK` JSON, or synchronous exception thrown by a signal listener. |
 
 ---
@@ -143,7 +143,7 @@ Exact schema interfaces (`StandardSchemaV1`, `ParseSchema`, `Schema`): [`api.d.t
 
 Exact TypeScript declarations (`defineService`, `call`, `signal`, `stream`, `ServiceDefinition`, `ServiceReference`, `BoundMember`, `TargetReference`): [`api.d.ts`](./api.d.ts) §3.
 
-1. **Decentralized & side-effect free:** Importing or calling `defineService`, `call`, `signal`, and `stream` MUST NOT open connections, mutate global registries, or import host/server runtimes.
+1. **Decentralized & side-effect free:** Importing or calling `defineService`, `call`, `signal`, and `stream` from `@mrowr/ipc` MUST NOT open connections, mutate global registries, or import host/web/browser/server runtimes.
 2. **Member identity:** For every key `k` in `shape`, `Service[k]` and `Service.$members[k]` MUST reference the same `BoundMember` with `$member: true`, `service: name`, `member: k`, `operation: `${name}.${k}``, and `kind: spec.kind`.
 3. **Shapes:**
    - `call` / `stream`: one input object with named properties (or `void` for no input), one output / item type.

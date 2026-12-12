@@ -1,6 +1,10 @@
-// SweetIPC 1.0 — Authoritative TypeScript API Declarations
-// Normative behavior is defined in the accompanying Markdown specification files.
-// This file declares consumer-facing and adapter-facing signatures only (zero host/runtime globals).
+// SweetIPC 1.0 — @mrowr/ipc (Core Package) Authoritative TypeScript Declarations
+// Normative behavior is defined in 01-data-model-and-contracts.md, 02-client-api-and-routing.md,
+// 03-backend-api.md, and 04-pipe-protocol.md.
+//
+// Core portability invariant:
+// This declaration file depends ONLY on ES2022 and portable AbortSignal.
+// It has ZERO DOM, HTMLIFrameElement, MessageChannel, Fetch Request/Response, Bun, or Node dependencies.
 
 // ============================================================================
 // 1. Errors
@@ -145,7 +149,7 @@ export function defineService<Name extends string, Shape extends ServiceShape>(
 ): ServiceDefinition<Name, Shape>;
 
 // ============================================================================
-// 4. Client API
+// 4. Client API & Deferred Transport Discovery
 // ============================================================================
 
 export type ConnectionState = "connecting" | "open" | "reconnecting" | "closed";
@@ -215,31 +219,25 @@ export interface ReconnectOptions {
 
 export type AuthenticationProvider = () => MaybePromise<Record<string, string>>;
 
+export interface DiscoveryOptions {
+  readonly signal: AbortSignal;
+  readonly authentication?: AuthenticationProvider;
+  readonly reconnect?: boolean | ReconnectOptions;
+}
+
+export type TransportDiscovery = (
+  options: DiscoveryOptions,
+) => Promise<readonly TransportEntry[]>;
+
 export interface IpcClientOptions {
-  url?: string;
-  transports?: TransportEntry | readonly TransportEntry[];
-  skipHost?: boolean;
-  parentOrigin?: string;
-  authentication?: AuthenticationProvider;
-  reconnect?: boolean | ReconnectOptions;
+  readonly transports: TransportEntry | readonly TransportEntry[] | TransportDiscovery;
+  readonly authentication?: AuthenticationProvider;
+  readonly reconnect?: boolean | ReconnectOptions;
 }
 
 export interface RelayPipeOptions {
-  name: string;
-  only?: readonly TargetReference[];
-}
-
-export interface RelayIframeOptions {
-  name?: string;
-  origin?: string;
-  only?: readonly TargetReference[];
-}
-
-/** Structural subset of HTMLIFrameElement so api.d.ts compiles with or without DOM lib. */
-export interface FrameElement {
-  readonly contentWindow: object | null;
   readonly name: string;
-  readonly dataset?: Readonly<Record<string, string | undefined>>;
+  readonly only?: readonly TargetReference[];
 }
 
 export interface IpcClient {
@@ -268,15 +266,13 @@ export interface IpcClient {
     options?: SignalOptions,
   ): Unsubscribe;
   relayPipe(child: Pipe, options: RelayPipeOptions): () => void;
-  relayIframe(iframe: FrameElement, options?: RelayIframeOptions): () => void;
-  enableIframeBridge(options?: { allowedOrigins?: readonly string[] }): () => void;
   close(): void;
 }
 
-export function createIpc(options?: IpcClientOptions): IpcClient;
+export function createIpc(options: IpcClientOptions): IpcClient;
 
 // ============================================================================
-// 5. Backend API
+// 5. Backend API & Transport Host Dispatcher SPI
 // ============================================================================
 
 export interface ClientInfo {
@@ -286,16 +282,9 @@ export interface ClientInfo {
   readonly frame?: string;
 }
 
-export interface FileOptions {
-  type?: string;
-  name?: string;
-}
-
 export interface HandlerContext extends Record<string, unknown> {
   readonly client: ClientInfo;
   readonly signal: AbortSignal;
-  readonly request?: Request;
-  fileUrl(filePath: string, options?: FileOptions): string;
 }
 
 export type TargetFilter =
@@ -376,43 +365,74 @@ export namespace implement {
 
 export interface BackendOptions {
   context?: (info: {
-    authentication: Record<string, string>;
-    request?: Request;
-    client: ClientInfo;
+    readonly authentication: Record<string, string>;
+    readonly client: ClientInfo;
   }) => MaybePromise<Record<string, unknown>>;
   onConnect?: (client: ClientInfo) => void;
   onDisconnect?: (client: ClientInfo) => void;
-  fileUrlProvider?: (filePath: string, options?: FileOptions) => string;
-  revokeFileUrl?: (url: string) => void;
 }
 
-export interface WebMountOptions {
-  base?: string;
-  /** Default: true (enables POST <base>/call/<operation>). */
-  http?: boolean;
-  /** Default: false (independently enables POST <base>/stream/<operation> NDJSON streams). */
-  streams?: boolean;
-  /** Default: true (enables SSE endpoints). */
-  sse?: boolean;
-  /** Default: true (enables WebSocket upgrade endpoint <base>/websocket). */
-  webSocket?: boolean;
-  only?: readonly TargetReference[];
-  origins?: readonly string[];
-  ssePingMs?: number;
+export interface AttachPipeOptions {
+  readonly transport: string;
+  readonly window?: string;
+  readonly only?: readonly TargetReference[];
+  readonly authentication?: Record<string, string>;
+  readonly context?: Record<string, unknown>;
 }
 
-export interface WebMount {
-  readonly base: string;
-  match(request: Request): boolean;
-  fetch(request: Request): Promise<Response>;
-  /** Attach an upgraded WebSocket (or duplex stream) as a Pipe using its original upgrade Request. */
-  attach(pipe: Pipe, request: Request): () => void;
+export interface BackendCallRequest {
+  readonly operation: string;
+  readonly input?: unknown;
+  readonly client: ClientInfo;
+  readonly signal: AbortSignal;
+  readonly authentication?: Record<string, string>;
+  readonly context?: Record<string, unknown>;
+  readonly only?: readonly TargetReference[];
+}
+
+export interface BackendSubscriptionCallbacks {
+  sendOk(): void;
+  sendItem(value: unknown): void;
+  sendEnd(): void;
+  sendError(error: WireError): void;
+}
+
+export interface BackendSubscriptionRequest {
+  readonly key: string;
+  readonly operation: string;
+  readonly topic?: unknown;
+  readonly client: ClientInfo;
+  readonly authentication?: Record<string, string>;
+  readonly context?: Record<string, unknown>;
+  readonly only?: readonly TargetReference[];
+  readonly callbacks: BackendSubscriptionCallbacks;
+}
+
+export interface BackendAttachmentOptions {
+  readonly client: ClientInfo;
+  readonly authentication?: Record<string, string>;
+  readonly context?: Record<string, unknown>;
+  readonly only?: readonly TargetReference[];
+}
+
+export interface BackendAttachment {
+  subscribe(request: BackendSubscriptionRequest): Promise<void>;
+  cancel(key: string): void;
+  closeFrame(frame: string, frameDocumentId?: string): void;
+  close(): void;
+}
+
+export interface BackendDispatcher {
+  call(request: BackendCallRequest): Promise<unknown>;
+  stream(request: BackendCallRequest): Promise<AsyncIterable<unknown>>;
+  openAttachment(options: BackendAttachmentOptions): Promise<BackendAttachment>;
 }
 
 type SignalMember = BoundMember<SignalSpec<unknown, unknown>>;
 
 export interface Backend {
   readonly manifest: ServiceManifest;
+  readonly dispatcher: BackendDispatcher;
   clients(): readonly ClientInfo[];
   emit<Member extends SignalMember>(member: Member, ...args: EmitArgs<NoInfer<Member>>): void;
   emitTo<Member extends SignalMember>(
@@ -420,10 +440,7 @@ export interface Backend {
     member: Member,
     ...args: EmitArgs<NoInfer<Member>>
   ): void;
-  attach(pipe: Pipe, info: { transport: string; window?: string }): () => void;
-  web(options?: WebMountOptions): WebMount;
-  fileUrl(filePath: string, options?: FileOptions): string;
-  revokeFileUrl(url: string): void;
+  attach(pipe: Pipe, options: AttachPipeOptions): () => void;
 }
 
 export function createBackend(
@@ -432,7 +449,7 @@ export function createBackend(
 ): Backend;
 
 // ============================================================================
-// 6. Transport SPI, Explicit Ownership Routing, and Built-In Transports
+// 6. Client Transport SPI, Explicit Ownership Routing, Pipe & Memory Transports
 // ============================================================================
 
 export interface Pipe {
@@ -444,7 +461,7 @@ export interface Pipe {
 
 export interface SubscriptionDispatchOptions {
   readonly clientId: string;
-  /** Stable human-readable frame name assigned by a parent iframe relay. */
+  /** Stable human-readable frame name assigned by a parent relay. */
   readonly frame?: string;
   /** Unique per-document identity assigned by the parent relay for this frame attachment. */
   readonly frameDocumentId?: string;
@@ -452,6 +469,11 @@ export interface SubscriptionDispatchOptions {
 }
 
 export interface DispatchOptions extends CallOptions, SubscriptionDispatchOptions {}
+
+export interface TransportConnectOptions {
+  readonly authentication?: AuthenticationProvider;
+  readonly reconnect?: boolean | ReconnectOptions;
+}
 
 export interface Transport {
   readonly label: string;
@@ -461,8 +483,8 @@ export interface Transport {
   readonly state: ConnectionState;
   /** Optional explicit client ID configured on this transport (checked for conflicts by createIpc). */
   readonly configuredClientId?: string;
-  /** Receives the logical client ID selected by createIpc so split transports share identity. */
-  connect?(clientId: string): Promise<void>;
+  /** Receives the logical client ID and client-level defaults selected by createIpc. */
+  connect?(clientId: string, options?: TransportConnectOptions): Promise<void>;
   onStateChange?(listener: () => void): () => void;
   call?(operation: string, input: unknown, options: DispatchOptions): Promise<unknown>;
   stream?(operation: string, input: unknown, options: DispatchOptions): AsyncIterable<unknown>;
@@ -535,29 +557,6 @@ export interface DuplexTransportOptions extends TransportOptions {
 export function pipeTransport(
   pipeOrFactory: Pipe | (() => MaybePromise<Pipe>),
   options?: DuplexTransportOptions & { label?: string },
-): Transport;
-
-export function webSocketTransport(url: string, options?: DuplexTransportOptions): Transport;
-
-export function httpTransport(
-  options: TransportOptions & {
-    baseUrl: string;
-    services?: ServiceManifest | null;
-    /** Default: true (enables POST <base>/call/<operation>). */
-    calls?: boolean;
-    /** Default: false (plain HTTP JSON only). Set true to enable NDJSON POST <base>/stream/<operation>. */
-    streams?: boolean;
-  },
-): Transport;
-
-export function sseTransport(
-  options: TransportOptions & {
-    baseUrl: string;
-    services?: ServiceManifest | null;
-    /** Default: true (1 shared SSE stream + POST control). Set false for pure-GET SSE. */
-    multiplex?: boolean;
-    reconnect?: boolean | ReconnectOptions;
-  },
 ): Transport;
 
 export function createMemoryPipePair(): [Pipe, Pipe];

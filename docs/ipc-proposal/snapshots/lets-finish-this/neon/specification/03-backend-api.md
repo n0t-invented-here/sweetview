@@ -1,6 +1,8 @@
-# 04 — Backend API and Server Semantics
+# 03 — Backend API, Server Semantics, and Transport Host Dispatcher SPI (`@mrowr/ipc`)
 
-Normative TypeScript declarations for all backend symbols live in [`api.d.ts`](./api.d.ts) (§5). This document defines server-side registration, positional emits, staged subscription registration, logical presence across independent connections, authentication context, resource URLs, and cross-language backend conformance.
+Normative TypeScript declarations for all core backend symbols live in [`api.d.ts`](./api.d.ts) (§5). This document defines server-side registration, positional emits, logical presence across independent connections, staged subscription registration, authentication context, the minimal `BackendDispatcher` SPI for external transport hosts (`@mrowr/ipc.web`, etc.), and cross-language backend conformance.
+
+`@mrowr/ipc` backends have zero HTTP, Fetch `Request`/`Response`, resource URL, browser, or desktop shell dependencies. Web hosting composes via `createWebHost(backend, options)` in `@mrowr/ipc.web` ([`05-web.md`](./05-web.md)), resource URLs compose via `createResources(options)` in `@mrowr/ipc.resources` ([`07-resources.md`](./07-resources.md)), and desktop `Shell` composes via `createDesktopHost(options).shellService` in `@mrowr/ipc.desktop` ([`08-desktop.md`](./08-desktop.md)).
 
 ---
 
@@ -14,9 +16,8 @@ Normative TypeScript declarations for all backend symbols live in [`api.d.ts`](.
 4. **Partial implementation (`implement.partial`):**
    - Advertises ONLY supplied handler functions and signals explicitly marked `true`.
    - Omitted members are absent from `backend.manifest` and fail with `UNSUPPORTED` (`outcome: "rejected"`) if invoked by name.
-5. **Mount-level restrictions (`web({ only })`):**
-   - Filters the advertised manifest in `GET <base>`, SSE `hello`, and WebSocket `hello` to ONLY the members in `only`.
-   - MUST enforce `only` on every inbound `call`, `stream`, and `subscribe` (including by-name calls and upgraded WebSockets via `mount.attach(pipe, request)`), refusing excluded operations with `UNSUPPORTED`/`rejected`.
+5. **Attachment/host allowlist restrictions (`only`):**
+   - Both `backend.attach(pipe, { transport, only? })` and `backend.dispatcher` requests (`only?`) filter the advertised `ServiceManifest` to ONLY the members in `only` and MUST refuse excluded operations (typed or by-name) with `UNSUPPORTED`/`rejected`.
 
 ---
 
@@ -30,7 +31,7 @@ Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separa
    - `2` args → `(topic = args[0], payload = args[1])` (topic-keyed signal — including keyed `void`-payload signals, which MUST pass `(topic, undefined)` as enforced by `EmitArgs` in [`api.d.ts`](./api.d.ts)).
 2. **Delivery matching:** An emission to `(operation, topic, payload, target?)` delivers `payload` to every currently **active** (already confirmed — NEVER `"registering"` or `"closed"`) subscription `entry` across ALL live physical attachments where:
    - `entry.operation === operation`, AND
-   - `entry.topicKey === canonicalKey(topic)` (`01` §3), AND
+   - `entry.topicKey === canonicalKey(topic)` (`01-data-model-and-contracts.md` §3), AND
    - If `target` is a `string`: `entry.client.id === target` (exact logical client match across split transports).
    - If `target` is a function: `target(entry.client, entry.extraContext) === true`.
 3. **Iteration snapshot safety:** Implementations MUST iterate over a snapshot of active subscribers so that a subscriber closing or unsubscribing during emission cannot corrupt delivery to remaining subscribers.
@@ -43,26 +44,26 @@ Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separa
 One logical client (`clientId`, or `${rootId}:${frame}:${frameDocumentId}` for a specific document occupying a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
 
 1. **Logical vs physical separation:**
-   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream — identified on the wire by its unique `connectionId` token — and each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
+   - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream, and each Pure-GET SSE stream via `backend.dispatcher.openAttachment(...)`) MUST be assigned a distinct internal `attachmentId`.
    - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** and are keyed by the full composite identity `(attachmentId, frame ?? "", frameDocumentId ?? "", id)`, NOT solely by `clientId` or `id`.
    - Closing or replacing attachment `A1` MUST tear down ONLY the operations and subscriptions owned by `A1`, leaving attachment `A2` (e.g., an SSE subscription for the same logical `clientId` when a WebSocket closes) completely intact.
-   - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-connection-id` from a closed/superseded attachment MUST be rejected/ignored (`410 Gone` for stale SSE control POSTs) and MUST NEVER interfere with its replacement.
+   - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-connection-id` from a closed/superseded attachment MUST be rejected/ignored and MUST NEVER interfere with its replacement.
 2. **Presence (`backend.clients()`, `onConnect`, `onDisconnect`):**
    - A logical client (`ClientInfo`) is considered connected while it has **at least one** live physical attachment (`attachmentCount >= 1`).
    - `onConnect(client)` MUST fire when a logical client transitions `0 → 1` live attachments (including for relayed frame clients once they first attach/send work on a live attachment).
    - `onDisconnect(client)` MUST fire when a logical client transitions `1 → 0` live attachments.
    - `backend.clients()` MUST return a snapshot with **one** entry per currently connected logical client (deduplicated across simultaneous connections; `transport` MAY name any currently live attachment's transport for that caller).
-   - Stateless HTTP calls and streams alone MUST NOT create lasting presence in `backend.clients()` or fire `onConnect`/`onDisconnect`.
-3. **Window counts:** Window counts come from the desktop host's window list (`Shell.windows`), NEVER by counting `backend.clients()`.
+   - Stateless `backend.dispatcher.call(...)` and `backend.dispatcher.stream(...)` invocations (such as HTTP JSON calls and HTTP NDJSON streams) MUST NOT create lasting presence in `backend.clients()` or fire `onConnect`/`onDisconnect`.
+3. **Window counts:** Window counts come from the desktop host's window list (`Shell.windows`, [`08-desktop.md`](./08-desktop.md)), NEVER by counting `backend.clients()`.
 
 ---
 
 ## 4. Normative Staged Subscription Registration Algorithm (`startSubscription`)
 
-To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend MUST execute registration in the following exact sequence (where `subscriptionKey` is the full composite key `(attachmentId, frame ?? "", frameDocumentId ?? "", id)`):
+To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend (both Pipe attachments and `BackendDispatcher` attachments) MUST execute registration in the following exact sequence (where `subscriptionKey` is the full composite key `(attachmentId, frame ?? "", frameDocumentId ?? "", id)`):
 
 ```text
-startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allowed?, request?):
+startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allowed?, extraContext?):
   1. If allowed is defined and operation not in allowed:
        callbacks.sendError(IpcError("UNSUPPORTED", outcome: "rejected"))
        return
@@ -120,11 +121,11 @@ startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callba
        try:
          disposer = await handler.onSubscribe(
            validTopic,
-           makeContext(peer, entry.controller.signal, request),
+           makeContext(peer, entry.controller.signal, extraContext),
            sink,
          )
        catch error:
-         sink.fail(error)              // discards staged items; sends ONLY error frame!
+         sink.fail(error)              // discards staged items; sends ONLY error!
          return
 
        if typeof disposer === "function":
@@ -165,31 +166,27 @@ startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callba
 
 ---
 
-## 5. Authentication Context Hook (`context()`) and Hosting
+## 5. Authentication Context Hook (`context()`) and Merging With Transport Hosts
 
-1. **Admission before work:** `options.context({ authentication, request, client })` MUST run BEFORE admitting operations:
-   - **Pipe / WebSocket:** Once per `hello` handshake (with `{ ...upgradeAuthentication, ...(hello.authentication ?? {}) }`). Failure replies `{ type: "hello", version: 1, error }` and refuses the session.
-   - **Multiplexed SSE:** On `GET /events` before opening the stream. On multi-user servers, `POST /subscribe`, `POST /cancel`, and `POST /frame-close` SHOULD additionally authenticate the request and verify the principal matches the SSE channel's owner.
-   - **Pure-GET SSE / HTTP Call / HTTP Stream:** Per request before invoking the handler.
-2. **Reserved context keys:** `client`, `signal`, `request`, and `fileUrl` on `HandlerContext` MUST NEVER be overwritten by application properties returned from `context()`.
-3. **Portable `WebMount` hosting:**
-   - `backend.web(options?)` returns a runtime-agnostic `WebMount` (`{ base, match, fetch, attach }` in `api.d.ts` §5) using standard Fetch `Request`/`Response` and `Pipe` — requiring zero Bun, Node, or framework globals in the portable core.
-   - A Bun host adapter (e.g., `bunWeb(mount)` or a `Bun.serve` helper) wraps `mount.fetch` + `mount.attach(webSocketPipe, upgradeRequest)` cleanly, disabling idle timeouts on SSE/NDJSON streams and wiring Bun's `drain` event to resume **all** paused streams on that WebSocket.
-   - A plain HTTP JSON-only server (`backend.web({ http: true, streams: false, sse: false, webSocket: false })`) uses only `mount.match(request)` and `mount.fetch(request)` with zero WebSocket or streaming setup.
+1. **Admission before work:** `BackendOptions.context({ authentication, client })` MUST run BEFORE admitting operations:
+   - **Pipe (`backend.attach`):** Once per `hello` handshake (passing `{ ...(options.authentication ?? {}), ...(hello.authentication ?? {}) }`). Failure replies `{ type: "hello", version: 1, error }` and refuses the session.
+   - **Dispatcher attachment (`backend.dispatcher.openAttachment`):** Once before returning the `BackendAttachment` (used by Multiplexed SSE `GET /events` and Pure-GET SSE `GET /events/<operation>`).
+   - **Stateless dispatcher operations (`backend.dispatcher.call`, `backend.dispatcher.stream`):** Per invocation before validating/invoking the handler.
+2. **Merging host-supplied context (`@mrowr/ipc.web` or other transport hosts):**
+   - Transport hosts MAY perform environment-specific admission first (for example, `WebHostOptions.context({ request, authentication, client })` in `@mrowr/ipc.web`) and supply resulting application fields via `options.context` on `backend.attach(...)` or `backend.dispatcher.*`.
+   - Core builds `HandlerContext` as `{ ...backendContext, ...hostContext, client, signal }`.
+   - **Reserved context keys:** `client` and `signal` on `HandlerContext` MUST NEVER be overwritten by properties returned from either `BackendOptions.context()` or a transport host's `context`.
 
 ---
 
-## 6. Resource URLs (`fileUrl` and `revokeFileUrl`)
+## 6. Minimal Backend Transport Host SPI (`backend.dispatcher` & `backend.attach`)
 
-1. **Availability:**
-   - If `BackendOptions.fileUrlProvider` is configured, `backend.fileUrl(...)` and `context.fileUrl(...)` MUST delegate to it.
-   - Else if a file-serving `WebMount` is active on the backend, `fileUrl(...)` mints `${base}/file/${token}/${encodeURIComponent(name)}` where `token` has at least 128 bits of cryptographically secure randomness.
-   - If NEITHER a `fileUrlProvider` NOR a file-serving mount is configured, `fileUrl(...)` MUST throw `IpcError("UNSUPPORTED", ..., { outcome: "rejected" })` rather than returning a broken URL.
-2. **Revocation:**
-   - `backend.revokeFileUrl(url)` MUST be idempotent.
-   - If `BackendOptions.revokeFileUrl` is configured, delegates to it; otherwise removes the minted token so subsequent origin reads return `404 Not Found`.
-   - Revocation prevents future origin reads; it cannot retract bytes already delivered or cached by a client.
-3. **Security boundary:** Servers MUST NEVER resolve arbitrary filesystem paths from client URLs — only tokens minted by `fileUrl(...)`.
+Because transport hosts such as `@mrowr/ipc.web` (and future packages such as `@mrowr/ipc.grpc` or `@mrowr/ipc.http2`) live in separate packages from `@mrowr/ipc`, `Backend` exposes a minimal, environment-agnostic dispatch boundary (`api.d.ts` §5) without introducing a plugin framework or emulating fake sockets:
+
+1. **`backend.attach(pipe, options)`:** Attaches any duplex `Pipe` (native WebView bridge, Unix domain socket, Windows named pipe, WebSocket upgrade from `web.attach(pipe, request)`, or in-memory test pair) using the 11-frame Pipe protocol (`04-pipe-protocol.md`), honoring optional `window`, `only`, `authentication`, and host-derived `context`.
+2. **`backend.dispatcher.call(request)`:** Executes a single stateless `call` through the exact same allowlist (`only`), `context()`, input schema validation, handler execution, boundary isolation, and `IpcError` normalization used by Pipe — without creating a persistent attachment or presence entry.
+3. **`backend.dispatcher.stream(request)`:** Runs allowlist, `context()`, and input schema validation BEFORE resolving `AsyncIterable<unknown>` so transport hosts (such as HTTP NDJSON `POST /stream/<operation>`) can return structured error responses before committing streaming headers, and propagates `request.signal` cancellation into the generator's `finally` block.
+4. **`backend.dispatcher.openAttachment(options)`:** Creates a live physical attachment (`attachmentId`) participating in logical presence (`backend.clients()`, `onConnect`, `onDisconnect`) and exposing `subscribe(...)` (running §4's staged `startSubscription`), `cancel(key)`, `closeFrame(frame, frameDocumentId?)`, and idempotent `close()`.
 
 ---
 
@@ -197,8 +194,8 @@ startSubscription(attachment, peer, subscriptionKey, operation, rawTopic, callba
 
 A backend written in Rust, C++, Go, or another language does NOT need the TypeScript authoring DSL (`defineService`, `implement`). It is fully conformant to SweetIPC 1.0 for its claimed transport profile(s) iff it:
 
-1. Implements the normative wire/HTTP formats in [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) for its claimed profile(s) (e.g., HTTP JSON-only requires ONLY Routes 1–2 or Route 2 alone; Pipe/WebSocket requires the 11-frame Pipe protocol).
+1. Implements the normative wire/HTTP formats in [`04-pipe-protocol.md`](./04-pipe-protocol.md) and/or [`05-web.md`](./05-web.md) for its claimed profile(s) (e.g., HTTP JSON-only requires ONLY Routes 1–2 or Route 2 alone; Pipe/WebSocket requires the 11-frame Pipe protocol).
 2. Advertises its actual `ServiceManifest` and enabled facilities accurately in `hello` and `GET <base>`.
-3. Implements `void` vs `null` distinction (`01` §2), `WireError` codes and outcomes (`01` §4), and canonical topic equality (`01` §3).
+3. Implements `void` vs `null` distinction (`01-data-model-and-contracts.md` §2), `WireError` codes and outcomes (`01` §4), and canonical topic equality (`01` §3).
 4. Enforces the staged `startSubscription` ordering in §4 (never emitting `item` before `ok`, discarding staged items on failure/cancel, emitting `ok` → staged items → `end` on clean one-shot signals).
-5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `connectionId` verification via `x-ipc-connection-id` on control POSTs), composite monotonic non-reusable operation ID scoping `(attachmentId, frame ?? "", frameDocumentId ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(frame, frameDocumentId)` `closeFrame` isolation (`05` §2).
+5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `connectionId` verification via `x-ipc-connection-id` on control POSTs), composite monotonic non-reusable operation ID scoping `(attachmentId, frame ?? "", frameDocumentId ?? "", id)` (`04-pipe-protocol.md` §2.3), stream `credit` flow control (`04` §3.2), reload second-`hello` teardown (`04` §2.3), and `(frame, frameDocumentId)` `closeFrame` isolation (`02` §5).
