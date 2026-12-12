@@ -5,10 +5,10 @@ This is the complete day-to-day manual for authoring contracts, frontends, and b
 ## The Five Rules
 
 1. **One file knows how the backend is reached (`src/ipc.ts`).** Feature code never imports `fetch`, `EventSource`, `WebSocket`, Electron preloads, Tauri `invoke`, or Sweetview globals.
-2. **Three shapes, nothing else:** `call` (`Promise`), `signal` (Qt-style `on.*` listener returning `Unsubscribe`), and `stream` (ordered `AsyncIterable` to that caller only).
-3. **One named object for inputs** (`{ id, title }`), or `void` for zero inputs — never positional multi-arg tuples. Keeps JSON bodies, Rust Serde structs, and C++ structs 1:1.
+2. **Three shapes, nothing else:** `call` (`Promise`), `signal` (Qt-style `on.*` listener returning a callable `Unsubscribe` with `.ready` and `.closed`), and `stream` (ordered `AsyncIterable` to that caller only).
+3. **Payload and IPC options are always separated by argument position (`service.method(input, options?)`)**, with one named object for inputs (`{ id, title }`) or `void` for zero inputs (`service.refresh()` / `service.refresh(undefined, opts)`). Payload contents can never affect how arguments are interpreted, and one-object inputs keep JSON bodies, Rust Serde structs, and C++ structs 1:1.
 4. **Gate optional capabilities synchronously with `ipc.has(...)`**, never by inspecting transport names.
-5. **Never expect automatic write retries.** Check `IpcError.outcome`: `"not-sent"` is safe to retry, `"rejected"` had no side effect, `"unknown"` means the write may have committed — reconcile state first.
+5. **Signals auto-restore on reconnect; calls and streams never auto-replay or restart.** Check `IpcError.outcome`: `"not-sent"` is safe to retry, `"rejected"` had no side effect, `"unknown"` means the write may have committed — reconcile state first.
 
 ---
 
@@ -100,12 +100,33 @@ mountApp();
 
 *(A desktop-only app omits `url` so `ipc.ready` fails cleanly if opened in a plain browser.)*
 
-### Explicit transport composition & wrapping existing legacy REST APIs
+### Explicit per-member transport ownership & wrapping legacy REST APIs
 
-When you want zero-RTT startup, mixed carriers (e.g. HTTP calls + WS signals), or you are porting an existing web app **without rewriting its server**:
+When you want zero-RTT startup, incremental migration across mixed carriers (even splitting individual members of the **same** service across HTTP, WebSocket, and SSE), or wrapping an existing REST API without rewriting your server, assign members explicitly with `via(...)` and/or `customRoutes(...)`:
 
 ```ts
-import { createIpc, customRoutes, onCall, sseTransport, wsTransport } from "@n1h/sweetipc";
+import { createIpc, httpTransport, sseTransport, via, wsTransport } from "@n1h/sweetipc";
+import { Notes } from "@app/contracts/notes";
+
+const http = httpTransport({ baseUrl: "/ipc" });
+const ws   = wsTransport("/ipc/ws");
+const sse  = sseTransport({ baseUrl: "/ipc" });
+
+export const ipc = createIpc({
+  transports: [
+    via(http).only(Notes.get),
+    via(ws).only(Notes.rename, Notes.export),
+    via(sse).only(Notes.changed, Notes.notice),
+    // Optional wildcard fallback for any unassigned operations:
+    // via(ws).fallback(),
+  ],
+});
+```
+
+`via(transport)` supports `.only(...members)`, `.calls(...services)`, `.signals(...services)`, `.streams(...services)`, `.all(...services)`, and `.fallback()`. Wrapping legacy REST routes works with the exact same ownership model:
+
+```ts
+import { createIpc, customRoutes, onCall, sseTransport } from "@n1h/sweetipc";
 import { Notes } from "@app/contracts/notes";
 
 // Fully type-checked against Notes.get and Notes.rename — zero `as` casts!
@@ -122,14 +143,18 @@ const legacyRest = customRoutes("legacy-rest", [
 
 export const ipc = createIpc({
   transports: [
-    legacyRest,                                              // existing REST owns Notes.get & Notes.rename
-    sseTransport({ baseUrl: "/ipc", multiplex: false }),     // SSE owns live signals
-    // wsTransport("/ipc/ws"),                               // or WS owns everything else
+    legacyRest,                                              // explicit owner of Notes.get & Notes.rename
+    sseTransport({ baseUrl: "/ipc", multiplex: false }),     // fallback owner of signals
   ],
 });
 ```
 
-**Composition rule:** Transports are checked in order; the first transport that supports the operation kind and claims the op owns it. A runtime failure never silently replays a mutation on another transport.
+**Transport ownership rules (checked synchronously during `createIpc`):**
+- **One explicit owner per member:** two explicit bindings (including `customRoutes`) claiming the same member throw `IpcError("CONFIG_ERROR")` synchronously at initialization.
+- **Capability validation at init:** assigning a member to a transport that cannot carry its kind (e.g. `via(http).only(Notes.changed)`) throws `CONFIG_ERROR` synchronously.
+- **Unambiguous wildcard fallbacks:** passing a bare `Transport` or `via(t).fallback()` registers a fallback for unassigned operations of its supported kinds; two fallbacks claiming the same operation kind throw `CONFIG_ERROR`.
+- **Order-independent:** reordering entries in `transports: [...]` cannot change which transport executes an operation; explicit owners always take precedence over a fallback.
+- **Zero silent migration:** once assigned to a transport, a runtime failure or server refusal never silently falls through or migrates to another transport.
 
 ### Two backends (local desktop shell + remote cloud API)
 
@@ -150,7 +175,19 @@ Bind per feature with `ipc.use(Service)` (synchronous, cached, no React Context 
 const notes = ipc.use(Notes);
 ```
 
-### Calls, Errors, and `outcome`
+### Calls, Positional Signatures, Errors, and `outcome`
+
+Every `call` and `stream` distinguishes application payloads from IPC options **strictly by argument position** (`service.method(input, options?)`). Payload contents can never influence how arguments are interpreted:
+
+```ts
+// Application data with IPC-like keys works unambiguously in arg 0:
+await settings.save({ timeoutMs: 5000 });                          // timeoutMs belongs to the app
+await settings.save({ timeoutMs: 5000 }, { timeoutMs: 10_000 });   // arg 0 = app payload, arg 1 = IPC timeout
+
+// Zero-input methods keep the same positional rule:
+await settings.refresh();
+await settings.refresh(undefined, { signal, timeoutMs: 5000 });
+```
 
 ```ts
 try {
@@ -167,28 +204,46 @@ try {
 
 | `err.outcome` | Meaning | Safe to auto-retry? |
 |---|---|---|
-| `"not-sent"` | Failed before dispatch (`UNSUPPORTED`, client `BAD_INPUT`, pre-aborted `CANCELLED`, offline) | Yes |
+| `"not-sent"` | Failed before dispatch (`UNSUPPORTED`, client `BAD_INPUT`, pre-aborted `CANCELLED`, `OFFLINE` while reconnecting) | Yes |
 | `"rejected"` | Backend explicitly refused (`CONFLICT`, `FORBIDDEN`, `NOT_FOUND`, server `BAD_INPUT`) | No side effect occurred |
 | `"unknown"` | Dispatched, then `DISCONNECTED`, `TIMEOUT`, mid-flight `CANCELLED`, or unhandled `INTERNAL` | **No — reconcile state first** |
 
-### Signals (Qt-style callbacks with `.closed`)
+### Signals: `sub.ready`, `sub.closed`, and Automatic Recovery
 
-`notes.on.<signal>` returns an `Unsubscribe` function that is **both** directly callable (`off()`) — ideal for `useEffect(() => notes.on.notice(show), [])` — **and** exposes `.closed: Promise<IpcError | undefined>`:
+`notes.on.<signal>` returns an `Unsubscribe` handle that is directly callable (`sub()`) — ideal for `useEffect(() => notes.on.notice(show), [])` — and exposes two independent promises:
+- **`sub.ready: Promise<void>`** — resolves only when the **backend has confirmed registration** of this particular subscription (distinct from `ipc.ready`, which means the IPC client itself is initialized).
+- **`sub.closed: Promise<IpcError | undefined>`** — permanent termination notification (`undefined` on normal end, unsubscribe, or `ipc.close()`, or the fatal `IpcError`).
 
 ```ts
-// Zero-topic signal
-const offNotice = notes.on.notice((n) => toast(n.text));
-
-// Parameterized topic signal (with AbortSignal + error hook)
-const offNote = notes.on.changed({ noteId: id }, accept, {
+// Race-free subscribe-then-snapshot pattern (works even for plain event signals with no initial snapshot):
+const sub = notes.on.changed({ noteId: id }, accept, {
   signal: scope.signal,
   onError: (err) => showStaleBanner(err.message),
 });
+await sub.ready;
+const snapshot = await notes.get({ id });
+accept(snapshot);
 
-// Clean up
-offNotice();
-offNote();
+// Later:
+sub();
 ```
+
+**`sub.ready` guarantees:**
+- Works for ordinary event signals even when they have no `onSubscribe` hook, no initial snapshot, and might never emit an event.
+- Sending the subscription request is insufficient; `sub.ready` resolves only on explicit backend registration confirmation (`{ t: "ok" }`).
+- Registration failure (`FORBIDDEN`, `NOT_FOUND`, `BAD_INPUT`, `UNSUPPORTED`, or a thrown `onSubscribe` error) rejects `sub.ready` **and** resolves `sub.closed` with that failure.
+- Unsubscribing (or aborting `opts.signal`) before registration completes rejects `sub.ready` with `CANCELLED` and resolves `sub.closed` normally (`undefined`).
+- Ignoring `sub.ready` never produces an unhandled promise rejection.
+- A transient disconnect before initial registration completes leaves `sub.ready` pending while automatic recovery proceeds.
+- Once resolved, `sub.ready` stays resolved; each subsequent automatic resubscription independently confirms registration with the backend.
+
+### Reconnection & Recovery Semantics
+
+| Primitive | Behavior after an unexpected disconnection |
+|---|---|
+| `call` | In-flight request fails with `DISCONNECTED` (`outcome: "unknown"`). Calls attempted while reconnecting fail fast with `OFFLINE` (`outcome: "not-sent"`). **Never automatically replayed.** |
+| `signal` | Remains logically active until unsubscribed, aborted, permanently rejected, ended by server, or explicitly closed. Automatically restored with fresh wire IDs when connectivity returns (and independently re-confirmed). Stateful signals recover current state via snapshot-first `onSubscribe` / `current()`; transient signals do not replay events missed while offline. |
+| `stream` | Terminates the active `for await` loop with `DISCONNECTED` (`outcome: "unknown"`). **Never automatically restarted.** |
 
 ### Streams (`for await`)
 
@@ -237,13 +292,13 @@ const off = ipc.subscribe("notes.notice", undefined, (p) => console.log(p));
 
 ## 4. Backend Authoring (Bun, Node, or Any Runtime)
 
-Implement each service independently with `implement(Service, ({ emit }) => ({ ... }))`:
+Implement each service independently with `implement(Service, ({ emit, emitTo }) => ({ ... }))`:
 
 ```ts
 import { createBackend, implement, current, IpcError } from "@n1h/sweetipc";
 import { Notes, type Note } from "../shared/notes";
 
-const notes = implement(Notes, ({ emit }) => ({
+const notes = implement(Notes, ({ emit, emitTo }) => ({
   get({ id }) {
     const note = store.get(id);
     if (!note) throw new IpcError("NOT_FOUND", `No note ${id}`);
@@ -253,12 +308,14 @@ const notes = implement(Notes, ({ emit }) => ({
   async rename({ id, title, ifRev }, ctx) {
     const saved = await store.renameIfRev(id, title, ifRev);
     dirtyBus.mark(id); // triggers `changed` subscribers via current()
-    emit.notice({ text: `Renamed "${saved.title}"` }, { to: (c) => c.id !== ctx.client.id });
+    emitTo((c) => c.id !== ctx.client.id).notice({ text: `Renamed "${saved.title}"` });
     return saved;
   },
 
-  // Optional signal handler: race-free initial snapshot + coalesced async re-reads
+  // Optional signal handler: throwing here fails registration (rejects `sub.ready` and resolves `sub.closed`);
+  // returning cleanly confirms `sub.ready` and streams initial snapshot + coalesced async re-reads via current().
   changed({ noteId }, ctx, out) {
+    if (!store.has(noteId)) throw new IpcError("NOT_FOUND", `No note ${noteId}`);
     return current<Note>({
       listen: (dirty) => dirtyBus.on(noteId, dirty),
       read: () => store.getAsync(noteId),
@@ -278,25 +335,28 @@ const notes = implement(Notes, ({ emit }) => ({
 }));
 ```
 
-- **Simple signals need no subscribe handler:** omit `notice` from the returned handler object and just call `emit.notice({ text })` anywhere. Only subscribed clients receive it.
+- **Simple signals need no subscribe handler:** omit `notice` from the returned handler object and just call `emit.notice({ text })` anywhere. Only subscribed clients receive it, and the backend still sends registration confirmation (`{ t: "ok" }`) so `await sub.ready` works immediately even if no event is ever emitted.
 - **Partial service implementations:** use `implement.partial(Shell, ...)` so hosts advertise only the members they support (`launched: true` advertises a signal without a subscribe hook).
 - **`ctx` fields:** `ctx.client` (`{ id, transport, window?, frame? }`), `ctx.signal`, `ctx.request` (when HTTP), `ctx.fileUrl(path, opts?)`, plus anything returned by `context()`.
 
-### Targeting emits (`{ to }`)
+### Targeting emits (`emit` vs `emitTo`)
+
+Broadcast and targeted emits are strictly separated so signal payloads (even objects shaped like `{ to: string }`) can never collide with routing targets:
 
 ```ts
-emit.notice({ text: "hi" });                                                      // every subscriber
-emit.notice({ text: "hi" }, { to: ctx.client.id });                               // exact caller (works on WS, native, iframe, AND HTTP+SSE!)
-emit.notice({ text: "hi" }, { to: (c) => c.window === ctx.client.window });       // calling window + its iframes
-emit.notice({ text: "hi" }, { to: (c) => c.window === "win-1" && !c.frame });     // win-1 main frame only
-emit.notice({ text: "hi" }, { to: (c) => c.window === "win-1" && c.frame === "inspector" }); // one specific iframe!
-emit.notice({ text: "hi" }, { to: (c) => c.id !== ctx.client.id });               // everyone except caller
+emit.notice({ text: "hi" });                                                         // every subscriber
+emitTo(ctx.client.id).notice({ text: "hi" });                                        // exact caller (WS, native, iframe, AND HTTP+SSE!)
+emitTo((c) => c.window === ctx.client.window).notice({ text: "hi" });                // calling window + its iframes
+emitTo((c) => c.window === "win-1" && !c.frame).notice({ text: "hi" });              // win-1 main frame only
+emitTo((c) => c.window === "win-1" && c.frame === "inspector").notice({ text: "hi" }); // one specific iframe!
+emitTo((c) => c.id !== ctx.client.id).notice({ text: "hi" });                        // everyone except caller
 ```
 
 From outside a handler (tray menu click, file watcher, single-instance handoff):
 ```ts
 backend.emit(Notes.notice, { text: "Saved from tray" });
 backend.emit(Notes.changed, { noteId: "n1" }, updatedNote);
+backend.emitTo((c) => c.window === "win-1", Notes.notice, { text: "Window 1 only" });
 ```
 
 ### Auth hook (one function, zero session framework)

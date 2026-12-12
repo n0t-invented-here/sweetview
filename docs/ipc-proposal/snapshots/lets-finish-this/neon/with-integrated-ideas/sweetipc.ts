@@ -523,20 +523,21 @@ export type TargetFilter =
   | string
   | ((client: ClientInfo, ctx: Record<string, unknown>) => boolean);
 
-export interface EmitOpts {
-  to?: TargetFilter;
-}
-
 export type ServiceEmitter<Shape extends ServiceShape> = {
   [K in keyof Shape as Shape[K] extends SignalSpec<any, any> ? K : never]:
     Shape[K] extends SignalSpec<infer Topic, infer Payload>
       ? [Topic] extends [void]
         ? [Payload] extends [void]
-          ? (payload?: void, opts?: EmitOpts) => void
-          : (payload: Payload, opts?: EmitOpts) => void
-        : (topic: Topic, payload: Payload, opts?: EmitOpts) => void
+          ? () => void
+          : (payload: Payload) => void
+        : (topic: Topic, payload: Payload) => void
       : never;
 };
+
+export interface EmitTools<Shape extends ServiceShape> {
+  readonly emit: ServiceEmitter<Shape>;
+  emitTo(target: TargetFilter): ServiceEmitter<Shape>;
+}
 
 export interface HandlerContext extends Record<string, unknown> {
   readonly client: ClientInfo;
@@ -575,19 +576,19 @@ export type PartialServiceHandlers<Shape extends ServiceShape> = {
 export interface ImplementedService<Name extends string = string, Shape extends ServiceShape = ServiceShape> {
   readonly service: ServiceDef<Name, Shape>;
   readonly partial: boolean;
-  readonly setup: (helpers: { emit: ServiceEmitter<Shape> }) => Record<string, unknown>;
+  readonly setup: (helpers: EmitTools<Shape>) => Record<string, unknown>;
 }
 
 export function implement<Name extends string, Shape extends ServiceShape>(
   service: ServiceDef<Name, Shape>,
-  factory: (helpers: { emit: ServiceEmitter<Shape> }) => ServiceHandlers<Shape>,
+  factory: (helpers: EmitTools<Shape>) => ServiceHandlers<Shape>,
 ): ImplementedService<Name, Shape> {
   return { service, partial: false, setup: factory as ImplementedService<Name, Shape>["setup"] };
 }
 
 implement.partial = function implementPartial<Name extends string, Shape extends ServiceShape>(
   service: ServiceDef<Name, Shape>,
-  factory: (helpers: { emit: ServiceEmitter<Shape> }) => PartialServiceHandlers<Shape>,
+  factory: (helpers: EmitTools<Shape>) => PartialServiceHandlers<Shape>,
 ): ImplementedService<Name, Shape> {
   return { service, partial: true, setup: factory as ImplementedService<Name, Shape>["setup"] };
 };
@@ -647,16 +648,27 @@ export interface BunServerLike {
 export interface Backend {
   readonly manifest: ServiceManifest;
   clients(): ClientInfo[];
+  emit<S extends SignalSpec<void, void>>(member: BoundMember<S>): void;
   emit<S extends SignalSpec<void, any>>(
     member: BoundMember<S>,
     payload: S extends SignalSpec<void, infer P> ? P : never,
-    opts?: EmitOpts,
   ): void;
   emit<S extends SignalSpec<any, any>>(
     member: BoundMember<S>,
     topic: S extends SignalSpec<infer T, any> ? T : never,
     payload: S extends SignalSpec<any, infer P> ? P : never,
-    opts?: EmitOpts,
+  ): void;
+  emitTo<S extends SignalSpec<void, void>>(target: TargetFilter, member: BoundMember<S>): void;
+  emitTo<S extends SignalSpec<void, any>>(
+    target: TargetFilter,
+    member: BoundMember<S>,
+    payload: S extends SignalSpec<void, infer P> ? P : never,
+  ): void;
+  emitTo<S extends SignalSpec<any, any>>(
+    target: TargetFilter,
+    member: BoundMember<S>,
+    topic: S extends SignalSpec<infer T, any> ? T : never,
+    payload: S extends SignalSpec<any, infer P> ? P : never,
   ): void;
   attach(pipe: Pipe, info: { transport: string; window?: string }): () => void;
   web(opts?: WebMountOptions): {
@@ -717,14 +729,14 @@ export function createBackend(
     if (token) registeredFiles.delete(token);
   }
 
-  function emitRaw(op: string, topic: unknown, payload: unknown, opts?: EmitOpts): void {
+  function emitRaw(op: string, topic: unknown, payload: unknown, to?: TargetFilter): void {
     const tKey = canonicalKey(topic);
     for (const sub of [...allSubs]) {
       if (sub.closed || sub.op !== op || sub.topicKey !== tKey) continue;
-      if (opts?.to !== undefined) {
-        if (typeof opts.to === "string") {
-          if (sub.client.id !== opts.to) continue;
-        } else if (!opts.to(sub.client, sub.extraCtx)) {
+      if (to !== undefined) {
+        if (typeof to === "string") {
+          if (sub.client.id !== to) continue;
+        } else if (!to(sub.client, sub.extraCtx)) {
           continue;
         }
       }
@@ -732,23 +744,31 @@ export function createBackend(
     }
   }
 
+  function dispatchEmit(op: string, args: unknown[], to?: TargetFilter): void {
+    // Purely positional: 0 args -> (void, void); 1 arg -> (void, payload); 2 args -> (topic, payload).
+    if (args.length === 0) emitRaw(op, undefined, undefined, to);
+    else if (args.length === 1) emitRaw(op, undefined, args[0], to);
+    else emitRaw(op, args[0], args[1], to);
+  }
+
   // Register every implemented service
   for (const impl of services) {
     const svcName = impl.service.$service;
     if (manifest[svcName]) throw new Error(`createBackend: duplicate service "${svcName}"`);
-    const emitter: Record<string, (...args: any[]) => void> = {};
-    for (const [mName, spec] of Object.entries(impl.service.$members)) {
-      if (spec.kind === "signal") {
-        emitter[mName] = (...args: any[]) => {
-          // If topic schema exists or 2+ args where arg1 is not EmitOpts (or 3 args), treat as (topic, payload, opts?)
-          const hasTopic = spec.topic !== undefined || args.length === 3 || (args.length === 2 && !isEmitOpts(args[1]));
-          if (hasTopic) emitRaw(spec.op, args[0], args[1], args[2]);
-          else emitRaw(spec.op, undefined, args[0], args[1]);
-        };
+    const makeEmitter = (to?: TargetFilter): Record<string, (...args: any[]) => void> => {
+      const out: Record<string, (...args: any[]) => void> = {};
+      for (const [mName, spec] of Object.entries(impl.service.$members)) {
+        if (spec.kind === "signal") {
+          out[mName] = (...args: unknown[]) => dispatchEmit(spec.op, args, to);
+        }
       }
-    }
+      return out;
+    };
 
-    const handlers = impl.setup({ emit: emitter as any });
+    const handlers = impl.setup({
+      emit: makeEmitter() as any,
+      emitTo: (target: TargetFilter) => makeEmitter(target) as any,
+    });
     manifest[svcName] = {};
 
     for (const [mName, spec] of Object.entries(impl.service.$members)) {
@@ -830,25 +850,33 @@ export function createBackend(
     subKey: string,
     op: string,
     rawTopic: unknown,
-    callbacks: { sendItem: (v: unknown) => void; sendEnd: () => void; sendErr: (e: IpcError) => void },
+    callbacks: {
+      sendOk: () => void;
+      sendItem: (v: unknown) => void;
+      sendEnd: () => void;
+      sendErr: (e: IpcError) => void;
+    },
     allowed?: ReadonlySet<string>,
     request?: Request,
-  ): Promise<void> {
+  ): Promise<IpcError | null> {
     if (allowed && !allowed.has(op)) {
-      callbacks.sendErr(new IpcError("UNSUPPORTED", `Signal "${op}" is not mounted`, { outcome: "rejected" }));
-      return;
+      const err = new IpcError("UNSUPPORTED", `Signal "${op}" is not mounted`, { outcome: "rejected" });
+      callbacks.sendErr(err);
+      return err;
     }
     const entry = signalHandlers.get(op);
     if (!entry) {
-      callbacks.sendErr(new IpcError("UNSUPPORTED", `Unknown signal "${op}"`, { outcome: "rejected" }));
-      return;
+      const err = new IpcError("UNSUPPORTED", `Unknown signal "${op}"`, { outcome: "rejected" });
+      callbacks.sendErr(err);
+      return err;
     }
     let validTopic: unknown;
     try {
       validTopic = await validateSchema(entry.spec.topic, rawTopic, `${op} topic`, "rejected");
     } catch (err) {
-      callbacks.sendErr(reviveError(err, "rejected"));
-      return;
+      const e = reviveError(err, "rejected");
+      callbacks.sendErr(e);
+      return e;
     }
 
     const ac = new AbortController();
@@ -864,6 +892,14 @@ export function createBackend(
       closed: false,
     };
 
+    let acked = false;
+    let regError: IpcError | null = null;
+    const sendOkOnce = () => {
+      if (acked) return;
+      acked = true;
+      callbacks.sendOk();
+    };
+
     const closeSub = (notify?: { kind: "end" } | { kind: "err"; err: IpcError }) => {
       if (sub.closed) return;
       sub.closed = true;
@@ -877,11 +913,19 @@ export function createBackend(
           d();
         } catch {}
       }
-      if (notify?.kind === "end") sub.sendEnd();
-      else if (notify?.kind === "err") sub.sendErr(notify.err);
+      if (notify?.kind === "end") {
+        // If onSubscribe ended cleanly during setup, confirm registration before ending.
+        sendOkOnce();
+        sub.sendEnd();
+      } else if (notify?.kind === "err") {
+        if (!acked) regError = notify.err;
+        sub.sendErr(notify.err);
+      }
     };
 
-    allSubs.add(sub);
+    // Track in peer.subs immediately so an early `cancel` aborts an async onSubscribe,
+    // but only join `allSubs` after onSubscribe succeeds (prevents leaking broadcasts
+    // before auth/validation inside onSubscribe finishes).
     peer.subs.set(subKey, sub);
 
     if (entry.onSubscribe) {
@@ -900,8 +944,15 @@ export function createBackend(
         }
       } catch (err) {
         closeSub({ kind: "err", err: reviveError(err, "rejected") });
+        return regError;
       }
     }
+
+    if (!sub.closed) {
+      allSubs.add(sub);
+      sendOkOnce();
+    }
+    return regError;
   }
 
   function stopSub(peer: ActivePeer, subKey: string): void {
@@ -1115,6 +1166,7 @@ export function createBackend(
           frame.op,
           frame.i,
           {
+            sendOk: () => sendFrame({ t: "ok", id: frame.id, f: frame.f }),
             sendItem: (v) => sendFrame({ t: "item", id: frame.id, v, f: frame.f }),
             sendEnd: () => sendFrame({ t: "end", id: frame.id, f: frame.f }),
             sendErr: (e) => sendFrame({ t: "err", id: frame.id, e: e.toJSON(), f: frame.f }),
@@ -1407,7 +1459,17 @@ export function createBackend(
       if (rest.startsWith("events/") && enableSse && req.method === "GET") {
         server?.timeout?.(req, 0);
         const op = decodeURIComponent(rest.slice(7));
-        const rawTopic = url.searchParams.has("topic") ? JSON.parse(url.searchParams.get("topic")!) : undefined;
+        let rawTopic: unknown;
+        if (url.searchParams.has("topic")) {
+          try {
+            rawTopic = JSON.parse(url.searchParams.get("topic")!);
+          } catch {
+            return Response.json(
+              { error: new IpcError("BAD_INPUT", `Invalid JSON in topic query parameter for "${op}"`).toJSON() },
+              { status: 400, headers: cors },
+            );
+          }
+        }
         const cid = url.searchParams.get("client") || crypto.randomUUID();
         const client: ClientInfo = { id: `${cid}:sse:${crypto.randomUUID().slice(0, 8)}`, transport: "http" };
         let extraCtx: Record<string, unknown>;
@@ -1444,6 +1506,11 @@ export function createBackend(
                 controller.close();
               } catch {}
             };
+            if (req.signal.aborted) {
+              finish();
+              return;
+            }
+            req.signal.addEventListener("abort", finish, { once: true });
             write({ t: "hello", v: 1, client, services: exposedManifest });
             await startSub(
               peer,
@@ -1451,6 +1518,7 @@ export function createBackend(
               op,
               rawTopic,
               {
+                sendOk: () => write({ t: "ok", id: 1 }),
                 sendItem: (v) => write({ t: "item", id: 1, v }),
                 sendEnd: () => {
                   write({ t: "end", id: 1 });
@@ -1475,7 +1543,6 @@ export function createBackend(
                 }
               }, ssePingMs);
             }
-            req.signal.addEventListener("abort", finish, { once: true });
           },
           cancel() {
             closed = true;
@@ -1520,12 +1587,13 @@ export function createBackend(
         if (rest === "sub") {
           const id = Number(body.id);
           const op = String(body.op ?? "");
-          await startSub(
+          const regErr = await startSub(
             peer,
             String(id),
             op,
             body.i,
             {
+              sendOk: () => ch.write({ t: "ok", id, f: frameName }),
               sendItem: (v) => ch.write({ t: "item", id, v, f: frameName }),
               sendEnd: () => ch.write({ t: "end", id, f: frameName }),
               sendErr: (e) => ch.write({ t: "err", id, e: e.toJSON(), f: frameName }),
@@ -1533,6 +1601,9 @@ export function createBackend(
             allowed,
             req,
           );
+          if (regErr) {
+            return Response.json({ error: regErr.toJSON() }, { status: httpStatusFor(regErr.code), headers: cors });
+          }
           return new Response(null, { status: 204, headers: cors });
         }
 
@@ -1694,24 +1765,14 @@ export function createBackend(
   return {
     manifest,
     clients: () => [...peers.values()].map((p) => p.client),
-    emit: (member: BoundMember<any>, ...args: any[]) => {
-      const hasTopic = member.topic !== undefined || args.length === 3 || (args.length === 2 && !isEmitOpts(args[1]));
-      if (hasTopic) emitRaw(member.op, args[0], args[1], args[2]);
-      else emitRaw(member.op, undefined, args[0], args[1]);
-    },
+    emit: (member: BoundMember<any>, ...args: unknown[]) => dispatchEmit(member.op, args, undefined),
+    emitTo: (target: TargetFilter, member: BoundMember<any>, ...args: unknown[]) =>
+      dispatchEmit(member.op, args, target),
     attach,
     web,
     fileUrl: registerFile,
     revokeFileUrl,
   };
-}
-
-function isEmitOpts(x: unknown): x is EmitOpts {
-  if (!x || typeof x !== "object") return false;
-  const keys = Object.keys(x);
-  if (keys.length !== 1 || keys[0] !== "to") return false;
-  const to = (x as { to?: unknown }).to;
-  return to === undefined || typeof to === "string" || typeof to === "function";
 }
 
 // ============================================================================
@@ -1729,6 +1790,7 @@ export interface SignalOpts {
 }
 
 export type Unsubscribe = (() => void) & {
+  readonly ready: Promise<void>;
   readonly closed: Promise<IpcError | undefined>;
 };
 
@@ -1762,11 +1824,19 @@ export interface Transport {
   close?(): void;
 }
 
-function makeUnsubscribe(
+export function makeUnsubscribe(
   teardown: () => void,
+  readyPromise: Promise<void>,
   closedPromise: Promise<IpcError | undefined>,
 ): Unsubscribe {
-  const fn = (() => teardown()) as (() => void) & { closed: Promise<IpcError | undefined> };
+  // Suppress unhandled rejection warnings when a caller ignores `sub.ready`,
+  // while keeping `sub.ready` rejected for callers that DO await or catch it.
+  readyPromise.catch(() => {});
+  const fn = (() => teardown()) as (() => void) & {
+    ready: Promise<void>;
+    closed: Promise<IpcError | undefined>;
+  };
+  fn.ready = readyPromise;
   fn.closed = closedPromise;
   return fn;
 }
@@ -1798,6 +1868,30 @@ function withTimeout(signal: AbortSignal | undefined, timeoutMs: number | undefi
   };
 }
 
+export interface ReconnectOpts {
+  initialMs?: number;
+  maxMs?: number;
+}
+
+function normalizeReconnect(opt: boolean | ReconnectOpts | undefined, defaultEnabled: boolean): ReconnectOpts | null {
+  if (opt === false) return null;
+  if (opt === true) return { initialMs: 250, maxMs: 5_000 };
+  if (opt && typeof opt === "object") {
+    return { initialMs: opt.initialMs ?? 250, maxMs: opt.maxMs ?? 5_000 };
+  }
+  return defaultEnabled ? { initialMs: 250, maxMs: 5_000 } : null;
+}
+
+function backoffDelay(attempt: number, cfg: ReconnectOpts): number {
+  const base = Math.min(cfg.maxMs ?? 5_000, (cfg.initialMs ?? 250) * Math.pow(2, Math.min(attempt, 10)));
+  const jitter = base * (0.8 + Math.random() * 0.4);
+  return Math.max(10, Math.round(jitter));
+}
+
+function isPermanentHelloError(err: IpcError): boolean {
+  return err.code === "UNAUTHENTICATED" || err.code === "FORBIDDEN" || err.code === "VERSION";
+}
+
 // --- 8A. Pipe Transport (WS, Sweetview, Electron, Tauri, wry, Qt, iframe, memory) ---
 
 export function pipeTransport(
@@ -1807,13 +1901,21 @@ export function pipeTransport(
     clientId?: string;
     auth?: () => Record<string, string> | Promise<Record<string, string>>;
     capabilities?: Partial<TransportCapabilities>;
+    reconnect?: boolean | ReconnectOpts;
   } = {},
 ): Transport {
+  const isFactory = typeof pipeOrFactory === "function";
+  const reconnectCfg = isFactory ? normalizeReconnect(opts.reconnect, false) : null;
+
   let pipe: Pipe | null = null;
   let state: Transport["state"] = "connecting";
+  let explicitlyClosed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
   let services: ServiceManifest | null = {};
   let clientInfo: ClientInfo | undefined;
   let nextId = 1;
+  let nextSubHandle = 1;
   const clientId = opts.clientId ?? crypto.randomUUID();
   const stateListeners = new Set<() => void>();
   let caps: TransportCapabilities = {
@@ -1824,114 +1926,221 @@ export function pipeTransport(
 
   type PendingCall = { kind: "call"; resolve: (v: unknown) => void; reject: (e: IpcError) => void };
   type PendingStream = { kind: "stream"; queue: AsyncStreamQueue<unknown> };
-  type PendingSub = { kind: "sub"; onItem: (v: unknown) => void; finish: (e?: IpcError) => void };
-  const pending = new Map<string, PendingCall | PendingStream | PendingSub>();
+  interface ActiveSub {
+    readonly handleId: number;
+    readonly op: string;
+    readonly topic: unknown;
+    readonly frame?: string;
+    readonly onItem: (v: unknown) => void;
+    readonly markReady: () => void;
+    readonly finish: (e?: IpcError, cancelled?: boolean) => void;
+    wireId: number | null;
+    confirmed: boolean;
+  }
+
+  // Calls & streams fail on disconnect and are NEVER replayed or restarted.
+  const pendingOps = new Map<string, PendingCall | PendingStream>();
+  // Signal subscriptions stay logically active across unexpected reconnects until
+  // unsubscribed, aborted, permanently rejected, ended by server, or explicitly closed.
+  const activeSubs = new Map<number, ActiveSub>();
+  const wireSubs = new Map<string, ActiveSub>();
 
   const setState = (s: Transport["state"]) => {
+    if (state === s) return;
     state = s;
     for (const fn of stateListeners) fn();
   };
 
   const opKey = (id: number, frame?: string) => (frame ? `${frame}:${id}` : String(id));
 
-  const failAllPending = (err: IpcError) => {
-    for (const entry of pending.values()) {
+  const failPendingOps = (err: IpcError) => {
+    for (const entry of pendingOps.values()) {
       if (entry.kind === "call") entry.reject(err);
-      else if (entry.kind === "stream") entry.queue.fail(err);
-      else entry.finish(err);
+      else entry.queue.fail(err);
     }
-    pending.clear();
+    pendingOps.clear();
+  };
+
+  const closeAllSubs = (err?: IpcError, cancelled = false) => {
+    wireSubs.clear();
+    for (const sub of [...activeSubs.values()]) sub.finish(err, cancelled);
+    activeSubs.clear();
   };
 
   const send = (frame: WireFrame) => {
     pipe?.send(JSON.stringify(frame));
   };
 
+  const attachWireSub = (sub: ActiveSub) => {
+    const id = nextId++;
+    const key = opKey(id, sub.frame);
+    sub.wireId = id;
+    sub.confirmed = false;
+    wireSubs.set(key, sub);
+    send({ t: "sub", id, op: sub.op, i: sub.topic, f: sub.frame });
+  };
+
+  const restoreAllSubs = () => {
+    wireSubs.clear();
+    for (const sub of [...activeSubs.values()]) {
+      attachWireSub(sub);
+    }
+  };
+
+  const openOnce = async (): Promise<void> => {
+    const nextPipe = typeof pipeOrFactory === "function" ? await pipeOrFactory() : pipeOrFactory;
+    if (explicitlyClosed) {
+      nextPipe.close?.("Client closed");
+      throw new IpcError("DISCONNECTED", "Client closed", { outcome: "not-sent" });
+    }
+    pipe = nextPipe;
+    const auth = opts.auth ? await opts.auth() : undefined;
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const myPipe = nextPipe;
+
+      myPipe.onMessage((raw) => {
+        if (pipe !== myPipe) return;
+        let frame: WireFrame;
+        try {
+          frame = JSON.parse(raw) as WireFrame;
+        } catch {
+          return;
+        }
+        if (frame.t === "hello") {
+          const hello = frame as ServerHelloFrame;
+          if (!settled) {
+            settled = true;
+            if (hello.error) {
+              const err = reviveError(hello.error, "rejected");
+              pipe = null;
+              myPipe.close?.(err.message);
+              reject(err);
+            } else {
+              services = hello.services === undefined ? {} : hello.services;
+              if (hello.caps) {
+                caps = {
+                  calls: caps.calls && hello.caps.calls,
+                  streams: caps.streams && hello.caps.streams,
+                  signals: caps.signals && hello.caps.signals,
+                };
+              }
+              clientInfo = hello.client;
+              reconnectAttempt = 0;
+              setState("open");
+              restoreAllSubs();
+              resolve();
+            }
+          }
+          return;
+        }
+        if (frame.t === "frame_close") return;
+        const key = opKey((frame as { id: number }).id, (frame as { f?: string }).f);
+
+        const opEntry = pendingOps.get(key);
+        if (opEntry) {
+          if (frame.t === "ok" && opEntry.kind === "call") {
+            pendingOps.delete(key);
+            opEntry.resolve(frame.v);
+          } else if (frame.t === "err") {
+            pendingOps.delete(key);
+            const err = reviveError(frame.e, "rejected");
+            if (opEntry.kind === "call") opEntry.reject(err);
+            else opEntry.queue.fail(err);
+          } else if (frame.t === "item" && opEntry.kind === "stream") {
+            opEntry.queue.push(frame.v);
+          } else if (frame.t === "end" && opEntry.kind === "stream") {
+            pendingOps.delete(key);
+            opEntry.queue.end();
+          }
+          return;
+        }
+
+        const sub = wireSubs.get(key);
+        if (!sub) return;
+        if (frame.t === "ok") {
+          sub.confirmed = true;
+          sub.markReady();
+        } else if (frame.t === "item") {
+          try {
+            sub.onItem(frame.v);
+          } catch (err) {
+            wireSubs.delete(key);
+            sub.wireId = null;
+            send({ t: "cancel", id: frame.id, f: frame.f });
+            sub.finish(reviveError(err, "unknown"));
+          }
+        } else if (frame.t === "end") {
+          wireSubs.delete(key);
+          sub.wireId = null;
+          sub.finish(undefined);
+        } else if (frame.t === "err") {
+          wireSubs.delete(key);
+          sub.wireId = null;
+          sub.finish(reviveError(frame.e, "rejected"));
+        }
+      });
+
+      myPipe.onClose?.((reason) => {
+        if (pipe !== myPipe) return;
+        pipe = null;
+        const err = new IpcError("DISCONNECTED", reason || "Pipe closed", { outcome: "unknown" });
+        failPendingOps(err);
+        wireSubs.clear();
+        for (const sub of activeSubs.values()) {
+          sub.wireId = null;
+          sub.confirmed = false;
+        }
+
+        if (!settled) {
+          settled = true;
+          reject(err);
+          return;
+        }
+
+        if (!explicitlyClosed && reconnectCfg) {
+          setState("reconnecting");
+          scheduleReconnect();
+        } else {
+          setState("closed");
+          closeAllSubs(explicitlyClosed ? undefined : err, explicitlyClosed);
+        }
+      });
+
+      send({ t: "hello", v: 1, client: clientId, auth });
+    });
+  };
+
+  const scheduleReconnect = () => {
+    if (explicitlyClosed || !reconnectCfg || reconnectTimer) return;
+    const delay = backoffDelay(reconnectAttempt++, reconnectCfg);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (explicitlyClosed) return;
+      void openOnce().catch((err) => {
+        if (explicitlyClosed) return;
+        const ipcErr = reviveError(err, "unknown");
+        if (isPermanentHelloError(ipcErr)) {
+          setState("closed");
+          closeAllSubs(ipcErr);
+          return;
+        }
+        setState("reconnecting");
+        scheduleReconnect();
+      });
+    }, delay);
+  };
+
   let connectPromise: Promise<void> | null = null;
 
   const connect = (): Promise<void> => {
     if (connectPromise) return connectPromise;
-    connectPromise = (async () => {
-      pipe = typeof pipeOrFactory === "function" ? await pipeOrFactory() : pipeOrFactory;
-      const auth = opts.auth ? await opts.auth() : undefined;
-
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        pipe!.onMessage((raw) => {
-          let frame: WireFrame;
-          try {
-            frame = JSON.parse(raw) as WireFrame;
-          } catch {
-            return;
-          }
-          if (frame.t === "hello") {
-            const hello = frame as ServerHelloFrame;
-            if (!settled) {
-              settled = true;
-              if (hello.error) {
-                setState("closed");
-                reject(reviveError(hello.error, "rejected"));
-              } else {
-                services = hello.services === undefined ? {} : hello.services;
-                if (hello.caps) {
-                  caps = {
-                    calls: caps.calls && hello.caps.calls,
-                    streams: caps.streams && hello.caps.streams,
-                    signals: caps.signals && hello.caps.signals,
-                  };
-                }
-                clientInfo = hello.client;
-                setState("open");
-                resolve();
-              }
-            }
-            return;
-          }
-          if (frame.t === "frame_close") return;
-          const key = opKey((frame as { id: number }).id, (frame as { f?: string }).f);
-          const entry = pending.get(key);
-          if (!entry) return;
-
-          if (frame.t === "ok" && entry.kind === "call") {
-            pending.delete(key);
-            entry.resolve(frame.v);
-          } else if (frame.t === "err") {
-            pending.delete(key);
-            const err = reviveError(frame.e, "rejected");
-            if (entry.kind === "call") entry.reject(err);
-            else if (entry.kind === "stream") entry.queue.fail(err);
-            else entry.finish(err);
-          } else if (frame.t === "item") {
-            if (entry.kind === "stream") entry.queue.push(frame.v);
-            else if (entry.kind === "sub") {
-              try {
-                entry.onItem(frame.v);
-              } catch (err) {
-                pending.delete(key);
-                send({ t: "cancel", id: frame.id, f: frame.f });
-                entry.finish(reviveError(err, "unknown"));
-              }
-            }
-          } else if (frame.t === "end") {
-            pending.delete(key);
-            if (entry.kind === "stream") entry.queue.end();
-            else if (entry.kind === "sub") entry.finish(undefined);
-          }
-        });
-
-        pipe!.onClose?.((reason) => {
-          const err = new IpcError("DISCONNECTED", reason || "Pipe closed", { outcome: "unknown" });
-          setState("closed");
-          if (!settled) {
-            settled = true;
-            reject(err);
-          }
-          failAllPending(err);
-        });
-
-        send({ t: "hello", v: 1, client: clientId, auth });
-      });
-    })();
+    connectPromise = openOnce().catch((err) => {
+      explicitlyClosed = true;
+      setState("closed");
+      throw err;
+    });
     return connectPromise;
   };
 
@@ -1958,6 +2167,9 @@ export function pipeTransport(
       if (dispatchOpts.signal?.aborted) {
         return Promise.reject(new IpcError("CANCELLED", "Aborted before send", { outcome: "not-sent" }));
       }
+      if (state === "reconnecting") {
+        return Promise.reject(new IpcError("OFFLINE", "Transport is reconnecting", { outcome: "not-sent" }));
+      }
       if (state !== "open") {
         return Promise.reject(new IpcError("DISCONNECTED", "Pipe is not open", { outcome: "not-sent" }));
       }
@@ -1967,7 +2179,7 @@ export function pipeTransport(
 
       return new Promise((resolve, reject) => {
         const onAbort = () => {
-          if (!pending.delete(key)) return;
+          if (!pendingOps.delete(key)) return;
           cleanup();
           send({ t: "cancel", id, f: dispatchOpts.frame });
           reject(
@@ -1977,7 +2189,7 @@ export function pipeTransport(
           );
         };
         signal.addEventListener("abort", onAbort, { once: true });
-        pending.set(key, {
+        pendingOps.set(key, {
           kind: "call",
           resolve: (v) => {
             cleanup();
@@ -1998,16 +2210,21 @@ export function pipeTransport(
       const queue = new AsyncStreamQueue<unknown>(
         () => {
           cleanup();
-          if (pending.delete(key)) send({ t: "cancel", id, f: dispatchOpts.frame });
+          if (pendingOps.delete(key)) send({ t: "cancel", id, f: dispatchOpts.frame });
         },
         (n) => {
-          if (pending.has(key)) send({ t: "credit", id, n, f: dispatchOpts.frame });
+          if (pendingOps.has(key)) send({ t: "credit", id, n, f: dispatchOpts.frame });
         },
       );
 
       if (dispatchOpts.signal?.aborted) {
         cleanup();
         queue.fail(new IpcError("CANCELLED", "Aborted before start", { outcome: "not-sent" }));
+        return queue;
+      }
+      if (state === "reconnecting") {
+        cleanup();
+        queue.fail(new IpcError("OFFLINE", "Transport is reconnecting", { outcome: "not-sent" }));
         return queue;
       }
       if (state !== "open") {
@@ -2019,7 +2236,7 @@ export function pipeTransport(
       signal.addEventListener(
         "abort",
         () => {
-          if (pending.delete(key)) send({ t: "cancel", id, f: dispatchOpts.frame });
+          if (pendingOps.delete(key)) send({ t: "cancel", id, f: dispatchOpts.frame });
           queue.fail(
             new IpcError(timedOut() ? "TIMEOUT" : "CANCELLED", timedOut() ? "Stream timed out" : "Stream cancelled", {
               outcome: "unknown",
@@ -2029,60 +2246,116 @@ export function pipeTransport(
         { once: true },
       );
 
-      pending.set(key, { kind: "stream", queue });
+      pendingOps.set(key, { kind: "stream", queue });
       send({ t: "stream", id, op, i: input, f: dispatchOpts.frame });
       return queue;
     },
     subscribe(op, topic, onItem, subOpts) {
+      let resolveReady!: () => void;
+      let rejectReady!: (err: IpcError) => void;
+      const ready = new Promise<void>((res, rej) => {
+        resolveReady = res;
+        rejectReady = rej;
+      });
       let resolveClosed!: (err: IpcError | undefined) => void;
       const closed = new Promise<IpcError | undefined>((r) => (resolveClosed = r));
+
       if (subOpts.signal?.aborted) {
+        rejectReady(new IpcError("CANCELLED", "Aborted before subscribe", { outcome: "not-sent" }));
         resolveClosed(undefined);
-        return makeUnsubscribe(() => {}, closed);
+        return makeUnsubscribe(() => {}, ready, closed);
       }
-      if (state !== "open") {
-        resolveClosed(new IpcError("DISCONNECTED", "Pipe is not open", { outcome: "not-sent" }));
-        return makeUnsubscribe(() => {}, closed);
+      if (state === "closed") {
+        const err = new IpcError("DISCONNECTED", "Pipe is closed", { outcome: "not-sent" });
+        rejectReady(err);
+        resolveClosed(err);
+        return makeUnsubscribe(() => {}, ready, closed);
       }
 
-      const id = nextId++;
-      const key = opKey(id, subOpts.frame);
+      const handleId = nextSubHandle++;
       let done = false;
-      const finish = (err?: IpcError) => {
-        if (done) return;
-        done = true;
-        pending.delete(key);
-        subOpts.signal?.removeEventListener("abort", unsub);
-        resolveClosed(err);
+      let readySettled = false;
+      const sub: ActiveSub = {
+        handleId,
+        op,
+        topic,
+        frame: subOpts.frame,
+        onItem,
+        wireId: null,
+        confirmed: false,
+        markReady: () => {
+          if (done || readySettled) return;
+          readySettled = true;
+          resolveReady();
+        },
+        finish: (err?: IpcError, cancelled = false) => {
+          if (done) return;
+          done = true;
+          const hadWire = sub.wireId !== null;
+          activeSubs.delete(handleId);
+          if (sub.wireId !== null) {
+            wireSubs.delete(opKey(sub.wireId, sub.frame));
+            sub.wireId = null;
+          }
+          sub.confirmed = false;
+          subOpts.signal?.removeEventListener("abort", unsub);
+          if (!readySettled) {
+            readySettled = true;
+            rejectReady(
+              err ??
+                (cancelled
+                  ? new IpcError("CANCELLED", "Unsubscribed before registration completed", {
+                      outcome: hadWire ? "unknown" : "not-sent",
+                    })
+                  : new IpcError("DISCONNECTED", "Subscription ended before registration was confirmed", {
+                      outcome: "unknown",
+                    })),
+            );
+          }
+          resolveClosed(err);
+        },
       };
+
       const unsub = () => {
         if (done) return;
-        send({ t: "cancel", id, f: subOpts.frame });
-        finish(undefined);
+        const wid = sub.wireId;
+        sub.finish(undefined, true);
+        if (wid !== null && state === "open") {
+          send({ t: "cancel", id: wid, f: sub.frame });
+        }
       };
 
-      pending.set(key, { kind: "sub", onItem, finish });
+      activeSubs.set(handleId, sub);
       subOpts.signal?.addEventListener("abort", unsub, { once: true });
-      send({ t: "sub", id, op, i: topic, f: subOpts.frame });
-      return makeUnsubscribe(unsub, closed);
+      if (state === "open") attachWireSub(sub);
+      return makeUnsubscribe(unsub, ready, closed);
     },
     closeFrame(frame) {
-      if (state !== "open") return;
-      for (const [k, entry] of [...pending.entries()]) {
+      for (const [k, entry] of [...pendingOps.entries()]) {
         if (k.startsWith(`${frame}:`)) {
-          pending.delete(k);
+          pendingOps.delete(k);
           const err = new IpcError("CANCELLED", "Frame closed", { outcome: "unknown" });
           if (entry.kind === "call") entry.reject(err);
-          else if (entry.kind === "stream") entry.queue.fail(err);
-          else entry.finish(undefined);
+          else entry.queue.fail(err);
         }
       }
-      send({ t: "frame_close", f: frame });
+      for (const sub of [...activeSubs.values()]) {
+        if (sub.frame === frame) sub.finish(undefined, true);
+      }
+      if (state === "open") send({ t: "frame_close", f: frame });
     },
     close() {
-      pipe?.close?.("Client closed");
+      explicitlyClosed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      const p = pipe;
+      pipe = null;
+      p?.close?.("Client closed");
       setState("closed");
-      failAllPending(new IpcError("DISCONNECTED", "Client closed", { outcome: "unknown" }));
+      failPendingOps(new IpcError("DISCONNECTED", "Client closed", { outcome: "unknown" }));
+      closeAllSubs(undefined, true);
     },
   };
 }
@@ -2095,6 +2368,7 @@ export function wsTransport(
     clientId?: string;
     auth?: () => Record<string, string> | Promise<Record<string, string>>;
     capabilities?: Partial<TransportCapabilities>;
+    reconnect?: boolean | ReconnectOpts;
   } = {},
 ): Transport {
   const clientId = opts.clientId ?? crypto.randomUUID();
@@ -2138,7 +2412,7 @@ export function wsTransport(
           for (const fn of [...closeCbs]) fn("WebSocket closed");
         });
       }),
-    { label: "ws", clientId, auth: opts.auth, capabilities: opts.capabilities },
+    { label: "ws", clientId, auth: opts.auth, capabilities: opts.capabilities, reconnect: opts.reconnect ?? true },
   );
 }
 
@@ -2313,6 +2587,13 @@ async function consumeSse(
 ): Promise<void> {
   if (!res.body) return;
   const reader = res.body.getReader();
+  const onAbort = () => void reader.cancel().catch(() => {});
+  if (signal.aborted) {
+    onAbort();
+    reader.releaseLock();
+    return;
+  }
+  signal.addEventListener("abort", onAbort, { once: true });
   const dec = new TextDecoder();
   let buf = "";
   let dataLines: string[] = [];
@@ -2340,6 +2621,7 @@ async function consumeSse(
       }
     }
   } finally {
+    signal.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
 }
@@ -2351,19 +2633,42 @@ export function sseTransport(opts: {
   multiplex?: boolean;
   auth?: () => Record<string, string> | Promise<Record<string, string>>;
   services?: ServiceManifest | null;
+  reconnect?: boolean | ReconnectOpts;
 }): Transport {
   const base = opts.baseUrl.replace(/\/$/, "");
   const clientId = opts.clientId ?? crypto.randomUUID();
   const multiplex = opts.multiplex ?? true;
+  const reconnectCfg = normalizeReconnect(opts.reconnect, true);
   let services: ServiceManifest | null = opts.services ?? null;
   let clientInfo: ClientInfo | undefined = { id: clientId, transport: "http" };
   let state: Transport["state"] = multiplex ? "connecting" : "open";
+  let explicitlyClosed = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
   const stateListeners = new Set<() => void>();
   let nextSubId = 1;
+  let nextHandleId = 1;
   let rootAc: AbortController | null = null;
-  const activeSubs = new Map<string, { onItem: (v: unknown) => void; finish: (e?: IpcError) => void }>();
+
+  interface SseActiveSub {
+    readonly handleId: number;
+    readonly op: string;
+    readonly topic: unknown;
+    readonly frame?: string;
+    readonly onItem: (v: unknown) => void;
+    readonly markReady: () => void;
+    readonly finish: (e?: IpcError, cancelled?: boolean) => void;
+    readonly isDone: () => boolean;
+    wireId: number | null;
+    confirmed: boolean;
+  }
+
+  const activeSubs = new Map<number, SseActiveSub>();
+  const wireSubs = new Map<string, SseActiveSub>();
+  const pureGetStops = new Set<() => void>();
 
   const setState = (s: Transport["state"]) => {
+    if (state === s) return;
     state = s;
     for (const fn of stateListeners) fn();
   };
@@ -2378,16 +2683,157 @@ export function sseTransport(opts: {
       "x-ipc-client": clientId,
     };
     if (frame) headers["x-ipc-frame"] = frame;
-    const res = await fetch(`${base}/${path}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
+    let res: Response;
+    try {
+      res = await fetch(`${base}/${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      throw new IpcError("DISCONNECTED", err instanceof Error ? err.message : String(err), { outcome: "unknown" });
+    }
     if (!res.ok) {
       const json = await res.json().catch(() => null);
       const rawErr = json && typeof json === "object" && "error" in json ? (json as { error: unknown }).error : json;
-      throw reviveError(rawErr, "unknown");
+      throw reviveError(rawErr, res.status === 410 ? "unknown" : "rejected");
     }
+  };
+
+  const sendSubToServer = (sub: SseActiveSub) => {
+    const id = nextSubId++;
+    const key = subKey(id, sub.frame);
+    sub.wireId = id;
+    sub.confirmed = false;
+    wireSubs.set(key, sub);
+    void postCtrl("sub", { id, op: sub.op, i: sub.topic }, sub.frame).then(
+      () => {
+        // If caller unsubscribed while POST /ipc/sub was in flight, cancel on server so nothing leaks.
+        if (sub.isDone() && state === "open") {
+          void postCtrl("cancel", { id }, sub.frame).catch(() => {});
+        }
+      },
+      (err) => {
+        if (sub.isDone()) return;
+        const ipcErr = reviveError(err, "unknown");
+        // Transient 410 / network drop while SSE is reconnecting -> stay logically active for restore!
+        if (ipcErr.code === "DISCONNECTED" && reconnectCfg && !explicitlyClosed) return;
+        sub.finish(ipcErr);
+      },
+    );
+  };
+
+  const restoreMultiplexSubs = () => {
+    wireSubs.clear();
+    for (const sub of [...activeSubs.values()]) {
+      sendSubToServer(sub);
+    }
+  };
+
+  const openMultiplexOnce = (): Promise<void> =>
+    new Promise<void>(async (resolve, reject) => {
+      if (explicitlyClosed) {
+        reject(new IpcError("DISCONNECTED", "SSE client closed", { outcome: "not-sent" }));
+        return;
+      }
+      const ac = new AbortController();
+      rootAc = ac;
+      let settled = false;
+      try {
+        const auth = opts.auth ? await opts.auth() : {};
+        const res = await fetch(`${base}/events?client=${encodeURIComponent(clientId)}`, {
+          headers: { ...auth, accept: "text/event-stream" },
+          signal: ac.signal,
+        });
+        if (!res.ok) {
+          const json = await res.json().catch(() => null);
+          const err = reviveError(json?.error ?? json, "rejected");
+          settled = true;
+          reject(err);
+          return;
+        }
+        void consumeSse(res, ac.signal, (frame) => {
+          if (rootAc !== ac) return;
+          if (frame.t === "hello") {
+            const hello = frame as ServerHelloFrame;
+            if (hello.services !== undefined) services = hello.services;
+            if (hello.client) clientInfo = hello.client;
+            if (!settled) {
+              settled = true;
+              reconnectAttempt = 0;
+              setState("open");
+              restoreMultiplexSubs();
+              resolve();
+            }
+            return;
+          }
+          if (frame.t === "ok" || frame.t === "item" || frame.t === "end" || frame.t === "err") {
+            const key = subKey(frame.id, frame.f);
+            const sub = wireSubs.get(key);
+            if (!sub) return;
+            if (frame.t === "ok") {
+              sub.confirmed = true;
+              sub.markReady();
+            } else if (frame.t === "item") {
+              sub.onItem(frame.v);
+            } else if (frame.t === "end") {
+              sub.finish(undefined);
+            } else {
+              sub.finish(reviveError(frame.e, "rejected"));
+            }
+          }
+        })
+          .catch(() => {})
+          .finally(() => {
+            if (rootAc !== ac) return;
+            rootAc = null;
+            wireSubs.clear();
+            for (const sub of activeSubs.values()) {
+              sub.wireId = null;
+              sub.confirmed = false;
+            }
+            const err = new IpcError("DISCONNECTED", "SSE stream closed", { outcome: "unknown" });
+            if (!settled) {
+              settled = true;
+              reject(err);
+              return;
+            }
+            if (!explicitlyClosed && reconnectCfg) {
+              setState("reconnecting");
+              scheduleMultiplexReconnect();
+            } else {
+              setState("closed");
+              for (const sub of [...activeSubs.values()]) sub.finish(explicitlyClosed ? undefined : err, explicitlyClosed);
+              activeSubs.clear();
+            }
+          });
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          reject(new IpcError("DISCONNECTED", err instanceof Error ? err.message : String(err), { outcome: "not-sent" }));
+        }
+      }
+    });
+
+  const scheduleMultiplexReconnect = () => {
+    if (explicitlyClosed || !reconnectCfg || reconnectTimer) return;
+    const delay = backoffDelay(reconnectAttempt++, reconnectCfg);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (explicitlyClosed) return;
+      void openMultiplexOnce().catch((err) => {
+        if (explicitlyClosed) return;
+        const ipcErr = reviveError(err, "unknown");
+        if (isPermanentHelloError(ipcErr)) {
+          setState("closed");
+          for (const sub of [...activeSubs.values()]) sub.finish(ipcErr);
+          activeSubs.clear();
+          return;
+        }
+        setState("reconnecting");
+        scheduleMultiplexReconnect();
+      });
+    }, delay);
   };
 
   let connectPromise: Promise<void> | null = null;
@@ -2398,63 +2844,12 @@ export function sseTransport(opts: {
       return Promise.resolve();
     }
     if (connectPromise) return connectPromise;
-    connectPromise = new Promise<void>(async (resolve, reject) => {
-      rootAc = new AbortController();
-      let settled = false;
-      try {
-        const auth = opts.auth ? await opts.auth() : {};
-        const res = await fetch(`${base}/events?client=${encodeURIComponent(clientId)}`, {
-          headers: { ...auth, accept: "text/event-stream" },
-          signal: rootAc.signal,
-        });
-        if (!res.ok) {
-          const json = await res.json().catch(() => null);
-          const err = reviveError(json?.error ?? json, "rejected");
-          setState("closed");
-          settled = true;
-          reject(err);
-          return;
-        }
-        void consumeSse(res, rootAc.signal, (frame) => {
-          if (frame.t === "hello") {
-            const hello = frame as ServerHelloFrame;
-            if (hello.services !== undefined) services = hello.services;
-            if (hello.client) clientInfo = hello.client;
-            if (!settled) {
-              settled = true;
-              setState("open");
-              resolve();
-            }
-            return;
-          }
-          if (frame.t === "item" || frame.t === "end" || frame.t === "err") {
-            const key = subKey(frame.id, frame.f);
-            const sub = activeSubs.get(key);
-            if (!sub) return;
-            if (frame.t === "item") sub.onItem(frame.v);
-            else if (frame.t === "end") sub.finish(undefined);
-            else sub.finish(reviveError(frame.e, "rejected"));
-          }
-        })
-          .catch(() => {})
-          .finally(() => {
-            const err = new IpcError("DISCONNECTED", "SSE stream closed", { outcome: "unknown" });
-            setState("closed");
-            if (!settled) {
-              settled = true;
-              reject(err);
-            }
-            for (const sub of [...activeSubs.values()]) sub.finish(err);
-            activeSubs.clear();
-          });
-      } catch (err) {
-        const e = new IpcError("DISCONNECTED", err instanceof Error ? err.message : String(err), { outcome: "not-sent" });
-        setState("closed");
-        if (!settled) {
-          settled = true;
-          reject(e);
-        }
-      }
+    connectPromise = openMultiplexOnce().catch((err) => {
+      explicitlyClosed = true;
+      rootAc?.abort();
+      rootAc = null;
+      setState("closed");
+      throw err;
     });
     return connectPromise;
   };
@@ -2477,106 +2872,230 @@ export function sseTransport(opts: {
       return () => stateListeners.delete(cb);
     },
     subscribe(op, topic, onItem, subOpts) {
+      let resolveReady!: () => void;
+      let rejectReady!: (e: IpcError) => void;
+      const ready = new Promise<void>((res, rej) => {
+        resolveReady = res;
+        rejectReady = rej;
+      });
       let resolveClosed!: (e: IpcError | undefined) => void;
       const closed = new Promise<IpcError | undefined>((r) => (resolveClosed = r));
+
       if (subOpts.signal?.aborted) {
+        rejectReady(new IpcError("CANCELLED", "Aborted before subscribe", { outcome: "not-sent" }));
         resolveClosed(undefined);
-        return makeUnsubscribe(() => {}, closed);
+        return makeUnsubscribe(() => {}, ready, closed);
+      }
+      if (explicitlyClosed || state === "closed") {
+        const err = new IpcError("DISCONNECTED", "SSE channel is closed", { outcome: "not-sent" });
+        rejectReady(err);
+        resolveClosed(err);
+        return makeUnsubscribe(() => {}, ready, closed);
       }
 
       if (!multiplex) {
-        // Pure-GET SSE-only subscription (zero POST endpoints required)
-        const ac = new AbortController();
+        // Pure-GET SSE-only subscription (zero POST endpoints required, auto-recovers on unexpected drop)
+        let currentAc: AbortController | null = null;
+        let backoffTimer: ReturnType<typeof setTimeout> | null = null;
+        let wakeBackoff: (() => void) | null = null;
         let done = false;
-        const finish = (err?: IpcError) => {
+        let readySettled = false;
+        let everSent = false;
+        let confirmed = false;
+        let attempt = 0;
+
+        const markReady = () => {
+          if (done || readySettled) return;
+          readySettled = true;
+          resolveReady();
+        };
+
+        const finish = (err?: IpcError, cancelled = false) => {
           if (done) return;
           done = true;
+          confirmed = false;
+          if (backoffTimer) {
+            clearTimeout(backoffTimer);
+            backoffTimer = null;
+          }
+          if (wakeBackoff) {
+            const w = wakeBackoff;
+            wakeBackoff = null;
+            w();
+          }
+          pureGetStops.delete(unsub);
+          currentAc?.abort();
           subOpts.signal?.removeEventListener("abort", unsub);
+          if (!readySettled) {
+            readySettled = true;
+            rejectReady(
+              err ??
+                (cancelled
+                  ? new IpcError("CANCELLED", "Unsubscribed before registration completed", {
+                      outcome: everSent ? "unknown" : "not-sent",
+                    })
+                  : new IpcError("DISCONNECTED", "SSE stream ended before registration was confirmed", {
+                      outcome: "unknown",
+                    })),
+            );
+          }
           resolveClosed(err);
         };
-        const unsub = () => {
-          if (done) return;
-          ac.abort();
-          finish(undefined);
-        };
+        const unsub = () => finish(undefined, true);
+        pureGetStops.add(unsub);
         subOpts.signal?.addEventListener("abort", unsub, { once: true });
 
         void (async () => {
-          try {
-            const auth = opts.auth ? await opts.auth() : {};
-            const qs = new URLSearchParams({ client: clientId });
-            if (topic !== undefined) qs.set("topic", JSON.stringify(topic));
-            const res = await fetch(`${base}/events/${encodeURIComponent(op)}?${qs.toString()}`, {
-              headers: { ...auth, accept: "text/event-stream" },
-              signal: ac.signal,
-            });
-            if (!res.ok) {
-              const json = await res.json().catch(() => null);
-              finish(reviveError(json?.error ?? json, "rejected"));
-              return;
+          while (!done && !explicitlyClosed) {
+            currentAc = new AbortController();
+            confirmed = false;
+            try {
+              const auth = opts.auth ? await opts.auth() : {};
+              if (done || explicitlyClosed) return;
+              const qs = new URLSearchParams({ client: clientId });
+              if (topic !== undefined) qs.set("topic", JSON.stringify(topic));
+              everSent = true;
+              const res = await fetch(`${base}/events/${encodeURIComponent(op)}?${qs.toString()}`, {
+                headers: { ...auth, accept: "text/event-stream" },
+                signal: currentAc.signal,
+              });
+              if (!res.ok) {
+                const json = await res.json().catch(() => null);
+                const err = reviveError(json?.error ?? json, "rejected");
+                if (res.status >= 400 && res.status < 500) {
+                  finish(err);
+                  return;
+                }
+                throw err;
+              }
+              await consumeSse(res, currentAc.signal, (frame) => {
+                if (frame.t === "ok") {
+                  confirmed = true;
+                  attempt = 0;
+                  markReady();
+                } else if (frame.t === "item") {
+                  onItem(frame.v);
+                } else if (frame.t === "end") {
+                  finish(undefined);
+                } else if (frame.t === "err") {
+                  finish(reviveError(frame.e, "rejected"));
+                }
+              });
+              if (done || explicitlyClosed) return;
+              if (!reconnectCfg) {
+                finish(
+                  new IpcError(
+                    "DISCONNECTED",
+                    confirmed ? "SSE stream ended" : "SSE stream ended before registration was confirmed",
+                    { outcome: "unknown" },
+                  ),
+                );
+                return;
+              }
+            } catch (err) {
+              if (done || explicitlyClosed) return;
+              if (!reconnectCfg) {
+                finish(new IpcError("DISCONNECTED", err instanceof Error ? err.message : String(err), { outcome: "unknown" }));
+                return;
+              }
             }
-            await consumeSse(res, ac.signal, (frame) => {
-              if (frame.t === "item") onItem(frame.v);
-              else if (frame.t === "end") finish(undefined);
-              else if (frame.t === "err") finish(reviveError(frame.e, "rejected"));
-            });
-            if (!done) finish(new IpcError("DISCONNECTED", "SSE stream ended", { outcome: "unknown" }));
-          } catch (err) {
-            if (!done) {
-              finish(new IpcError("DISCONNECTED", err instanceof Error ? err.message : String(err), { outcome: "unknown" }));
+            if (!done && !explicitlyClosed && reconnectCfg) {
+              await new Promise<void>((r) => {
+                wakeBackoff = r;
+                backoffTimer = setTimeout(() => {
+                  backoffTimer = null;
+                  wakeBackoff = null;
+                  r();
+                }, backoffDelay(attempt++, reconnectCfg));
+              });
             }
           }
         })();
 
-        return makeUnsubscribe(unsub, closed);
+        return makeUnsubscribe(unsub, ready, closed);
       }
 
-      // Multiplexed 1-connection SSE
-      if (state !== "open") {
-        resolveClosed(new IpcError("DISCONNECTED", "SSE channel is not open", { outcome: "not-sent" }));
-        return makeUnsubscribe(() => {}, closed);
-      }
-      const id = nextSubId++;
-      const key = subKey(id, subOpts.frame);
+      // Multiplexed 1-connection SSE (stays logically active across reconnects)
+      const handleId = nextHandleId++;
       let done = false;
-      const finish = (err?: IpcError) => {
-        if (done) return;
-        done = true;
-        activeSubs.delete(key);
-        subOpts.signal?.removeEventListener("abort", unsub);
-        resolveClosed(err);
+      let readySettled = false;
+      const sub: SseActiveSub = {
+        handleId,
+        op,
+        topic,
+        frame: subOpts.frame,
+        onItem,
+        wireId: null,
+        confirmed: false,
+        isDone: () => done,
+        markReady: () => {
+          if (done || readySettled) return;
+          readySettled = true;
+          resolveReady();
+        },
+        finish: (err?: IpcError, cancelled = false) => {
+          if (done) return;
+          done = true;
+          const hadWire = sub.wireId !== null;
+          activeSubs.delete(handleId);
+          if (sub.wireId !== null) {
+            wireSubs.delete(subKey(sub.wireId, sub.frame));
+            sub.wireId = null;
+          }
+          sub.confirmed = false;
+          subOpts.signal?.removeEventListener("abort", unsub);
+          if (!readySettled) {
+            readySettled = true;
+            rejectReady(
+              err ??
+                (cancelled
+                  ? new IpcError("CANCELLED", "Unsubscribed before registration completed", {
+                      outcome: hadWire ? "unknown" : "not-sent",
+                    })
+                  : new IpcError("DISCONNECTED", "Subscription ended before registration was confirmed", {
+                      outcome: "unknown",
+                    })),
+            );
+          }
+          resolveClosed(err);
+        },
       };
       const unsub = () => {
         if (done) return;
-        finish(undefined);
-        void postCtrl("cancel", { id }, subOpts.frame).catch(() => {});
+        const wid = sub.wireId;
+        sub.finish(undefined, true);
+        if (wid !== null && state === "open") {
+          void postCtrl("cancel", { id: wid }, sub.frame).catch(() => {});
+        }
       };
 
-      activeSubs.set(key, { onItem, finish });
+      activeSubs.set(handleId, sub);
       subOpts.signal?.addEventListener("abort", unsub, { once: true });
-      void postCtrl("sub", { id, op, i: topic }, subOpts.frame).catch((err) => {
-        finish(reviveError(err, "unknown"));
-      });
-      return makeUnsubscribe(unsub, closed);
+      if (state === "open") sendSubToServer(sub);
+      return makeUnsubscribe(unsub, ready, closed);
     },
     closeFrame(frame) {
-      for (const [k, sub] of [...activeSubs.entries()]) {
-        if (k.startsWith(`${frame}:`)) {
-          activeSubs.delete(k);
-          sub.finish(undefined);
-        }
+      for (const sub of [...activeSubs.values()]) {
+        if (sub.frame === frame) sub.finish(undefined, true);
       }
       if (multiplex && state === "open") {
         void postCtrl("frame-close", { f: frame }, frame).catch(() => {});
       }
     },
     close() {
-      rootAc?.abort();
-      setState("closed");
-      for (const sub of [...activeSubs.values()]) {
-        sub.finish(new IpcError("DISCONNECTED", "SSE client closed", { outcome: "unknown" }));
+      explicitlyClosed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
+      rootAc?.abort();
+      rootAc = null;
+      for (const stop of [...pureGetStops]) stop();
+      pureGetStops.clear();
+      setState("closed");
+      for (const sub of [...activeSubs.values()]) sub.finish(undefined, true);
       activeSubs.clear();
+      wireSubs.clear();
     },
   };
 }
@@ -2608,10 +3127,78 @@ export function onSignal<Topic, Payload>(
   return { kind: "signal", op: member.op, subscribe: fn as CustomBinding["subscribe"] };
 }
 
-export function customRoutes(label: string, bindings: ReadonlyArray<CustomBinding>): Transport {
+export interface RouteBinding {
+  readonly $routeBinding: true;
+  readonly transport: Transport;
+  readonly mode: "explicit" | "fallback";
+  readonly members?: ReadonlyArray<BoundMember<any>>;
+}
+
+export type TransportEntry = Transport | RouteBinding;
+
+function isRouteBinding(x: TransportEntry): x is RouteBinding {
+  return "$routeBinding" in x && x.$routeBinding === true;
+}
+
+/**
+ * Explicit per-member transport ownership builder (order-independent; conflicts fail at init).
+ *
+ *   createIpc({
+ *     transports: [
+ *       via(http).only(Notes.get),
+ *       via(ws).only(Notes.rename, Notes.export),
+ *       via(sse).only(Notes.changed, Notes.notice),
+ *     ],
+ *   })
+ */
+export function via(transport: Transport) {
+  return {
+    only(...members: ReadonlyArray<BoundMember<any>>): RouteBinding {
+      return { $routeBinding: true, transport, mode: "explicit", members };
+    },
+    calls(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding {
+      return {
+        $routeBinding: true,
+        transport,
+        mode: "explicit",
+        members: services.flatMap((s) => Object.values(s.$members).filter((m) => m.kind === "call")),
+      };
+    },
+    signals(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding {
+      return {
+        $routeBinding: true,
+        transport,
+        mode: "explicit",
+        members: services.flatMap((s) => Object.values(s.$members).filter((m) => m.kind === "signal")),
+      };
+    },
+    streams(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding {
+      return {
+        $routeBinding: true,
+        transport,
+        mode: "explicit",
+        members: services.flatMap((s) => Object.values(s.$members).filter((m) => m.kind === "stream")),
+      };
+    },
+    all(...services: ReadonlyArray<ServiceDef<any, any>>): RouteBinding {
+      return {
+        $routeBinding: true,
+        transport,
+        mode: "explicit",
+        members: services.flatMap((s) => Object.values(s.$members)),
+      };
+    },
+    fallback(): RouteBinding {
+      return { $routeBinding: true, transport, mode: "fallback" };
+    },
+  };
+}
+
+export function customRoutes(label: string, bindings: ReadonlyArray<CustomBinding>): RouteBinding {
   const services: ServiceManifest = {};
   const calls = new Map<string, NonNullable<CustomBinding["call"]>>();
   const signals = new Map<string, NonNullable<CustomBinding["subscribe"]>>();
+  const members: BoundMember<any>[] = [];
 
   for (const b of bindings) {
     const [svc, mem] = b.op.split(".");
@@ -2621,11 +3208,12 @@ export function customRoutes(label: string, bindings: ReadonlyArray<CustomBindin
     }
     services[svc] ??= {};
     services[svc]![mem] = b.kind;
+    members.push({ $member: true, kind: b.kind, service: svc, member: mem, op: b.op } as BoundMember<any>);
     if (b.kind === "call" && b.call) calls.set(b.op, b.call);
     else if (b.kind === "signal" && b.subscribe) signals.set(b.op, b.subscribe);
   }
 
-  return {
+  const transport: Transport = {
     label,
     capabilities: { calls: calls.size > 0, streams: false, signals: signals.size > 0 },
     services,
@@ -2638,14 +3226,14 @@ export function customRoutes(label: string, bindings: ReadonlyArray<CustomBindin
     subscribe(op, topic, onItem, opts) {
       const fn = signals.get(op);
       if (!fn) {
-        return makeUnsubscribe(
-          () => {},
-          Promise.resolve(new IpcError("UNSUPPORTED", `No custom signal for "${op}"`, { outcome: "not-sent" })),
-        );
+        const err = new IpcError("UNSUPPORTED", `No custom signal for "${op}"`, { outcome: "not-sent" });
+        return makeUnsubscribe(() => {}, Promise.reject(err), Promise.resolve(err));
       }
       return fn(topic, onItem, opts);
     },
   };
+
+  return { $routeBinding: true, transport, mode: "explicit", members };
 }
 
 // --- 8F. In-Memory Transport (real backend, zero sockets, toggleable capabilities) ---
@@ -2675,7 +3263,11 @@ export function memoryTransport(
 
 async function discoverWebTransports(
   url: string,
-  opts: { clientId: string; auth?: () => Record<string, string> | Promise<Record<string, string>> },
+  opts: {
+    clientId: string;
+    auth?: () => Record<string, string> | Promise<Record<string, string>>;
+    reconnect?: boolean | ReconnectOpts;
+  },
 ): Promise<Transport[]> {
   const base = url.replace(/\/$/, "");
   const auth = opts.auth ? await opts.auth() : {};
@@ -2695,7 +3287,7 @@ async function discoverWebTransports(
   // Prefer WebSocket when mounted (1 connection, no HTTP/1.1 6-connection cap)
   if (info.ws) {
     const wsUrl = resolveWsUrl(base, info.ws);
-    const t = wsTransport(wsUrl, { clientId: opts.clientId, auth: opts.auth });
+    const t = wsTransport(wsUrl, { clientId: opts.clientId, auth: opts.auth, reconnect: opts.reconnect });
     await t.connect?.();
     return [t];
   }
@@ -2712,6 +3304,7 @@ async function discoverWebTransports(
       auth: opts.auth,
       multiplex,
       services: info.services,
+      reconnect: opts.reconnect,
     });
     await t.connect?.();
     list.push(t);
@@ -2742,11 +3335,11 @@ export type ServiceProxy<Shape extends ServiceShape> = {
   [K in keyof Shape as Shape[K] extends SignalSpec<any, any> ? never : K]:
     Shape[K] extends CallSpec<infer In, infer Out>
       ? [In] extends [void]
-        ? (opts?: CallOpts) => Promise<Out>
+        ? (input?: void, opts?: CallOpts) => Promise<Out>
         : (input: In, opts?: CallOpts) => Promise<Out>
       : Shape[K] extends StreamSpec<infer In, infer Item>
         ? [In] extends [void]
-          ? (opts?: CallOpts) => AsyncIterable<Item>
+          ? (input?: void, opts?: CallOpts) => AsyncIterable<Item>
           : (input: In, opts?: CallOpts) => AsyncIterable<Item>
         : never;
 } & {
@@ -2763,14 +3356,16 @@ export type ServiceProxy<Shape extends ServiceShape> = {
 export interface IpcClientOptions {
   /** Auto-discovery base URL (e.g. "/ipc" or "http://127.0.0.1:3000/ipc"). */
   url?: string;
-  /** Explicit transport(s) — skips shell detection & GET discovery when provided. */
-  transports?: Transport | ReadonlyArray<Transport>;
+  /** Explicit transport(s) and/or via(...) per-member route bindings — skips shell detection & GET discovery. */
+  transports?: TransportEntry | ReadonlyArray<TransportEntry>;
   /** Skip checking window.__sweetipc__ / parent iframe bridge (e.g. for a second cloud client). */
   skipHost?: boolean;
   /** Optional parent origin when inside a cross-origin iframe. Defaults to location.origin. */
   parentOrigin?: string;
   /** Auth headers / hello auth provider. */
   auth?: () => Record<string, string> | Promise<Record<string, string>>;
+  /** Reconnect backoff tuning for auto-discovered WebSocket / SSE transports. */
+  reconnect?: boolean | ReconnectOpts;
 }
 
 export interface RelayPipeOptions {
@@ -2872,23 +3467,90 @@ function tryConnectParentIframe(parentOrigin?: string, timeoutMs = 400): Promise
   });
 }
 
+function capKeyFor(kind: MemberKind): keyof TransportCapabilities {
+  return kind === "call" ? "calls" : kind === "stream" ? "streams" : "signals";
+}
+
 export function createIpc(options: IpcClientOptions = {}): IpcClient {
   const clientId = crypto.randomUUID();
   let transports: Transport[] = [];
+  const explicitOwners = new Map<string, { kind: MemberKind; transport: Transport }>();
+  const fallbackByKind: Partial<Record<MemberKind, Transport>> = {};
   let state: IpcClient["state"] = "connecting";
   const stateListeners = new Set<(s: IpcClient["state"]) => void>();
   const proxyCache = new WeakMap<object, unknown>();
+
+  const registerPlan = (entries: ReadonlyArray<TransportEntry>): Transport[] => {
+    const unique: Transport[] = [];
+    const seen = new Set<Transport>();
+    const addUnique = (t: Transport) => {
+      if (!seen.has(t)) {
+        seen.add(t);
+        unique.push(t);
+      }
+    };
+
+    for (const entry of entries) {
+      if (isRouteBinding(entry) && entry.mode === "explicit") {
+        addUnique(entry.transport);
+        for (const m of entry.members ?? []) {
+          const capKey = capKeyFor(m.kind);
+          if (!entry.transport.capabilities[capKey]) {
+            throw new IpcError(
+              "CONFIG_ERROR",
+              `Transport "${entry.transport.label}" does not support "${m.kind}" required by "${m.op}"`,
+              { outcome: "not-sent" },
+            );
+          }
+          const existing = explicitOwners.get(m.op);
+          if (existing) {
+            throw new IpcError(
+              "CONFIG_ERROR",
+              `Conflicting explicit transport assignment for "${m.op}": both "${existing.transport.label}" and "${entry.transport.label}" claim it`,
+              { outcome: "not-sent" },
+            );
+          }
+          explicitOwners.set(m.op, { kind: m.kind, transport: entry.transport });
+        }
+      } else {
+        const t = isRouteBinding(entry) ? entry.transport : entry;
+        addUnique(t);
+        const kinds: MemberKind[] = [];
+        if (t.capabilities.calls) kinds.push("call");
+        if (t.capabilities.streams) kinds.push("stream");
+        if (t.capabilities.signals) kinds.push("signal");
+        for (const k of kinds) {
+          const prev = fallbackByKind[k];
+          if (prev && prev !== t) {
+            throw new IpcError(
+              "CONFIG_ERROR",
+              `Conflicting fallback transports for unassigned "${k}" operations: both "${prev.label}" and "${t.label}" handle "${k}". Assign members explicitly with via(...) or narrow capabilities.`,
+              { outcome: "not-sent" },
+            );
+          }
+          fallbackByKind[k] = t;
+        }
+      }
+    }
+
+    return unique;
+  };
+
+  // Validate explicit ownership & fallback conflicts SYNCHRONOUSLY during createIpc(...)!
+  const configuredTransports: Transport[] | null = options.transports
+    ? registerPlan(Array.isArray(options.transports) ? options.transports : [options.transports])
+    : null;
 
   const notifyState = () => {
     const next: IpcClient["state"] =
       transports.length === 0
         ? state
-        : transports.some((t) => t.state === "open")
-          ? "open"
-          : transports.some((t) => t.state === "reconnecting")
-            ? "reconnecting"
-            : transports.some((t) => t.state === "connecting")
-              ? "connecting"
+        : transports.some((t) => t.state === "reconnecting")
+          ? "reconnecting"
+          : transports.some((t) => t.state === "connecting")
+            ? "connecting"
+            : transports.some((t) => t.state === "open")
+              ? "open"
               : "closed";
     if (next !== state) {
       state = next;
@@ -2903,26 +3565,49 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
   };
 
   const resolveFor = (op: string, kind: MemberKind): Transport | undefined => {
-    const capKey = kind === "call" ? "calls" : kind === "stream" ? "streams" : "signals";
-    for (const t of transports) {
-      if (!t.capabilities[capKey]) continue;
-      if (t.services !== null && !manifestHas(t.services, op, kind)) continue;
-      return t;
+    const capKey = capKeyFor(kind);
+    // 1. Explicit owner ALWAYS wins (order-independent) and NEVER falls through to a wildcard fallback!
+    const owned = explicitOwners.get(op);
+    if (owned) {
+      if (owned.kind !== kind) return undefined;
+      if (!owned.transport.capabilities[capKey]) return undefined;
+      if (owned.transport.services !== null && !manifestHas(owned.transport.services, op, kind)) return undefined;
+      return owned.transport;
     }
-    return undefined;
+    // 2. Wildcard fallback handles unassigned operations of its supported kinds.
+    const fb = fallbackByKind[kind];
+    if (!fb) return undefined;
+    if (!fb.capabilities[capKey]) return undefined;
+    if (fb.services !== null && !manifestHas(fb.services, op, kind)) return undefined;
+    return fb;
   };
 
   const combinedManifest = (): ServiceManifest | null => {
-    if (transports.some((t) => t.services === null)) return null;
+    // If any fallback transport is wildcard (services === null), keep wildcard manifest
+    const fallbacks = Object.values(fallbackByKind).filter((t): t is Transport => Boolean(t));
+    if (fallbacks.some((t) => t.services === null)) return null;
+
     const out: ServiceManifest = {};
-    for (const t of transports) {
-      if (!t.services) continue;
-      for (const [svc, members] of Object.entries(t.services)) {
-        for (const [m, k] of Object.entries(members)) {
-          const capKey = k === "call" ? "calls" : k === "stream" ? "streams" : "signals";
-          if (!t.capabilities[capKey]) continue;
+    // Add explicitly assigned ops that are actually served by their owning transport
+    for (const [op, { kind, transport }] of explicitOwners.entries()) {
+      if (transport.services !== null && !manifestHas(transport.services, op, kind)) continue;
+      const dot = op.indexOf(".");
+      if (dot > 0) {
+        const svc = op.slice(0, dot);
+        const mem = op.slice(dot + 1);
+        out[svc] ??= {};
+        out[svc]![mem] = kind;
+      }
+    }
+    // Add unassigned ops advertised by fallback transports
+    for (const [k, fb] of Object.entries(fallbackByKind) as Array<[MemberKind, Transport | undefined]>) {
+      if (!fb?.services) continue;
+      for (const [svc, members] of Object.entries(fb.services)) {
+        for (const [m, mk] of Object.entries(members)) {
+          const op = `${svc}.${m}`;
+          if (mk !== k || explicitOwners.has(op)) continue;
           out[svc] ??= {};
-          out[svc]![m] ??= k;
+          out[svc]![m] = mk;
         }
       }
     }
@@ -2930,11 +3615,9 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
   };
 
   const ready: Promise<void> = (async () => {
-    if (options.transports) {
-      const list = Array.isArray(options.transports) ? [...options.transports] : [options.transports];
-      // Reject duplicate static owners on customRoutes-style manifests only when overlapping same op+kind
-      await Promise.all(list.map((t) => t.connect?.() ?? Promise.resolve()));
-      bindTransports(list);
+    if (configuredTransports) {
+      await Promise.all(configuredTransports.map((t) => t.connect?.() ?? Promise.resolve()));
+      bindTransports(configuredTransports);
       return;
     }
 
@@ -2943,7 +3626,8 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
       const injected = await window.__sweetipc__;
       const t = pipeTransport(injected, { label: "host", clientId, auth: options.auth });
       await t.connect?.();
-      bindTransports([t]);
+      const list = registerPlan([t]);
+      bindTransports(list);
       return;
     }
 
@@ -2953,14 +3637,20 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
       if (parentPipe) {
         const t = pipeTransport(parentPipe, { label: "iframe", clientId, auth: options.auth });
         await t.connect?.();
-        bindTransports([t]);
+        const list = registerPlan([t]);
+        bindTransports(list);
         return;
       }
     }
 
     // 3. Browser web auto-discovery via GET {url}
     if (options.url) {
-      const list = await discoverWebTransports(options.url, { clientId, auth: options.auth });
+      const discovered = await discoverWebTransports(options.url, {
+        clientId,
+        auth: options.auth,
+        reconnect: options.reconnect,
+      });
+      const list = registerPlan(discovered);
       bindTransports(list);
       return;
     }
@@ -2970,6 +3660,16 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
       outcome: "not-sent",
     });
   })();
+
+  let ipcReadySettled = false;
+  void ready.then(
+    () => {
+      ipcReadySettled = true;
+    },
+    () => {
+      ipcReadySettled = true;
+    },
+  );
 
   const hasMember = (m: BoundMember<any>): boolean => resolveFor(m.op, m.kind) !== undefined;
 
@@ -3014,20 +3714,76 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
     onItem: (payload: Payload) => void,
     opts: SignalOpts & { frame?: string } = {},
   ): Unsubscribe => {
-    const t = resolveFor(op, "signal");
-    if (t?.subscribe) {
-      const sub = t.subscribe(op, topic, onItem as (v: unknown) => void, {
-        signal: opts.signal,
-        frame: opts.frame,
+    const startNow = (): Unsubscribe => {
+      const t = resolveFor(op, "signal");
+      if (t?.subscribe) {
+        const sub = t.subscribe(op, topic, onItem as (v: unknown) => void, {
+          signal: opts.signal,
+          frame: opts.frame,
+        });
+        if (opts.onError) sub.closed.then((err) => err && opts.onError!(err));
+        return sub;
+      }
+      const err = new IpcError("UNSUPPORTED", `Signal "${op}" is not supported by active transports`, {
+        outcome: "not-sent",
       });
-      if (opts.onError) sub.closed.then((err) => err && opts.onError!(err));
-      return sub;
-    }
-    const err = new IpcError("UNSUPPORTED", `Signal "${op}" is not supported by active transports`, {
-      outcome: "not-sent",
+      if (opts.onError) queueMicrotask(() => opts.onError!(err));
+      return makeUnsubscribe(() => {}, Promise.reject(err), Promise.resolve(err));
+    };
+
+    if (ipcReadySettled) return startNow();
+
+    let resolveReady!: () => void;
+    let rejectReady!: (e: IpcError) => void;
+    const subReady = new Promise<void>((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
     });
-    if (opts.onError) queueMicrotask(() => opts.onError!(err));
-    return makeUnsubscribe(() => {}, Promise.resolve(err));
+    let resolveClosed!: (e: IpcError | undefined) => void;
+    const subClosed = new Promise<IpcError | undefined>((r) => (resolveClosed = r));
+
+    if (opts.signal?.aborted) {
+      rejectReady(new IpcError("CANCELLED", "Aborted before subscribe", { outcome: "not-sent" }));
+      resolveClosed(undefined);
+      return makeUnsubscribe(() => {}, subReady, subClosed);
+    }
+
+    let inner: Unsubscribe | null = null;
+    let cancelled = false;
+    const onAbort = () => unsub();
+    const unsub = () => {
+      if (cancelled) return;
+      cancelled = true;
+      opts.signal?.removeEventListener("abort", onAbort);
+      if (inner) {
+        inner();
+      } else {
+        rejectReady(new IpcError("CANCELLED", "Unsubscribed before registration completed", { outcome: "not-sent" }));
+        resolveClosed(undefined);
+      }
+    };
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+    void ready.then(
+      () => {
+        if (cancelled) return;
+        opts.signal?.removeEventListener("abort", onAbort);
+        const sub = startNow();
+        inner = sub;
+        void sub.ready.then(resolveReady, rejectReady);
+        void sub.closed.then(resolveClosed);
+      },
+      (err) => {
+        if (cancelled) return;
+        opts.signal?.removeEventListener("abort", onAbort);
+        const ipcErr = reviveError(err, "not-sent");
+        if (opts.onError) opts.onError(ipcErr);
+        rejectReady(ipcErr);
+        resolveClosed(ipcErr);
+      },
+    );
+
+    return makeUnsubscribe(unsub, subReady, subClosed);
   };
 
   const use = <Name extends string, Shape extends ServiceShape>(
@@ -3041,19 +3797,15 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
 
     for (const [mName, spec] of Object.entries(service.$members)) {
       if (spec.kind === "call") {
-        svcProxy[mName] = async (...args: any[]) => {
-          const isVoidCall = args.length === 0 || (args.length === 1 && isCallOpts(args[0]) && spec.input === undefined);
-          const input = isVoidCall ? undefined : args[0];
-          const callOpts: CallOpts = (isVoidCall ? args[0] : args[1]) ?? {};
+        // Strictly positional: arg 0 is ALWAYS application payload, arg 1 is ALWAYS IPC CallOpts.
+        svcProxy[mName] = async (input?: unknown, callOpts: CallOpts = {}) => {
           const validIn = await validateSchema(spec.input, input, `${spec.op} input`, "not-sent");
           const out = await rawCall(spec.op, validIn, callOpts);
           return validateSchema(spec.output, out, `${spec.op} output`, "unknown");
         };
       } else if (spec.kind === "stream") {
-        svcProxy[mName] = (...args: any[]) => {
-          const isVoidStream = args.length === 0 || (args.length === 1 && isCallOpts(args[0]) && spec.input === undefined);
-          const input = isVoidStream ? undefined : args[0];
-          const callOpts: CallOpts = (isVoidStream ? args[0] : args[1]) ?? {};
+        // Strictly positional: arg 0 is ALWAYS application payload, arg 1 is ALWAYS IPC CallOpts.
+        svcProxy[mName] = (input?: unknown, callOpts: CallOpts = {}) => {
           const iter = rawStream(spec.op, input, callOpts);
           if (!spec.item && !spec.input) return iter;
           return {
@@ -3067,7 +3819,7 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
         };
       } else if (spec.kind === "signal") {
         onProxy[mName] = (...args: any[]) => {
-          // If arg0 is a function, topic is void: (cb, opts?). Otherwise (topic, cb, opts?).
+          // Topic is a JSON value; listener is always a function (never payload inspection).
           const hasTopic = typeof args[0] !== "function";
           const topic = hasTopic ? args[0] : undefined;
           const cb: (v: unknown) => void = hasTopic ? args[1] : args[0];
@@ -3252,10 +4004,23 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
           (v) => sendChild({ t: "item", id: frame.id, v }),
           { frame: frameName },
         );
-        activeCancels.set(frame.id, () => sub());
+        let cancelledByChild = false;
+        activeCancels.set(frame.id, () => {
+          cancelledByChild = true;
+          sub();
+        });
+        // Forward registration confirmation ONLY after upstream backend confirms `sub.ready`.
+        // Registering `sub.ready.then` before `sub.closed.then` guarantees `ok` precedes `end`
+        // if a server ends cleanly right after confirming registration.
+        void sub.ready.then(
+          () => {
+            if (!closed && !cancelledByChild) sendChild({ t: "ok", id: frame.id });
+          },
+          () => {},
+        );
         void sub.closed.then((err) => {
           activeCancels.delete(frame.id);
-          if (closed) return;
+          if (closed || cancelledByChild) return;
           if (err) sendChild({ t: "err", id: frame.id, e: err.toJSON() });
           else sendChild({ t: "end", id: frame.id });
         });
@@ -3367,16 +4132,6 @@ export function createIpc(options: IpcClientOptions = {}): IpcClient {
       for (const fn of stateListeners) fn(state);
     },
   };
-}
-
-function isCallOpts(x: unknown): x is CallOpts {
-  if (!x || typeof x !== "object") return false;
-  const keys = Object.keys(x);
-  if (keys.length === 0 || !keys.every((k) => k === "signal" || k === "timeoutMs")) return false;
-  const o = x as { signal?: unknown; timeoutMs?: unknown };
-  if (o.signal !== undefined && !(o.signal instanceof AbortSignal)) return false;
-  if (o.timeoutMs !== undefined && typeof o.timeoutMs !== "number") return false;
-  return true;
 }
 
 // ============================================================================

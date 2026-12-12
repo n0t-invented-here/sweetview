@@ -47,11 +47,12 @@ Inside every iframe, the page uses the **exact same `createIpc({ url: "/ipc" })`
 2. Parent checks `event.origin` and `event.source === iframe.contentWindow`, tears down any previous attachment if the iframe reloaded, stamps `f: frameName` onto every outbound op, filters the manifest by `only` (so `ipc.has` inside the iframe is exact), and rejects disallowed ops with `FORBIDDEN` before they reach the backend.
 3. Backend registers a lightweight `ClientInfo` (`{ id: "<parentId>:<frame>", transport, window, frame }`) — giving you:
    - **Colliding local IDs never cross-talk** across any number of windows and iframes.
-   - **True frame-level targeting:** `{ to: (c) => c.window === "win-1" && c.frame === "iframe-2" }`, `{ to: (c) => c.window === "win-2" }`, `{ to: (c) => !c.frame }` (main frames only), or `{ to: ctx.client.id }`.
+   - **True frame-level targeting:** `emitTo((c) => c.window === "win-1" && c.frame === "iframe-2")`, `emitTo((c) => c.window === "win-2")`, `emitTo((c) => !c.frame)` (main frames only), or `emitTo(ctx.client.id)`.
+   - **End-to-end `sub.ready` confirmation & reconnect recovery:** parent never synthesizes `{ t: "ok" }` on receipt of an iframe's `sub`; it forwards `{ t: "ok" }` only after the upstream backend confirms registration. When the parent's WS or SSE connection drops and reconnects, active relayed iframe signal subscriptions are restored and independently re-confirmed automatically while in-flight calls and streams fail cleanly without replay.
    - **Isolated single-iframe teardown:** when one iframe reloads, detaches, or unmounts, parent sends `{ t: "frame_close", f }` (or `POST /ipc/frame-close` on HTTP+SSE) — aborting ONLY that iframe's in-flight calls, streams, and subscriptions while siblings and the parent keep running.
    - **Shared connections in browsers too:** 3 iframes in a browser tab share the parent's **1** WebSocket or **1** multiplexed SSE stream (avoiding HTTP/1.1's 6-connection cap automatically).
 
-*Proven live in both [`verify.ts`](./verify.ts) (3 windows × 3 iframes = 12 views + HTTP+SSE iframe sharing) and real headless Chrome in [`browser-verify.ts`](./browser-verify.ts) (2 isolated Chrome windows × 3 real DOM `<iframe>`s = 8 views over 2 WebSockets).*
+*Proven live in both [`verify.ts`](./verify.ts) (15 scenarios including 3 windows × 3 iframes = 12 views, HTTP+SSE iframe sharing, reconnect recovery, and end-to-end iframe `sub.ready`) and real headless Chrome in [`browser-verify.ts`](./browser-verify.ts) (2 isolated Chrome windows × 3 real DOM `<iframe>`s = 8 views over 2 WebSockets).*
 
 ---
 

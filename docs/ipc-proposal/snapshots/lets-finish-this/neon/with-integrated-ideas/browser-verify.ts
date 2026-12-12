@@ -73,7 +73,7 @@ async function main() {
     entryTmp,
     `export {
       defineService, call, signal, stream, createIpc, IpcError, isIpcError,
-      httpTransport, sseTransport, wsTransport, customRoutes, onCall, Shell
+      httpTransport, sseTransport, wsTransport, customRoutes, onCall, via, Shell
     } from "${sweetipcPath}";\n`,
   );
   const built = await Bun.build({
@@ -99,7 +99,7 @@ async function main() {
     for (const fn of dirty.get(id) ?? []) fn();
   };
 
-  const notesImpl = implement(Notes, ({ emit }) => ({
+  const notesImpl = implement(Notes, ({ emitTo }) => ({
     get({ id }) {
       const n = store.get(id);
       if (!n) throw new IpcError("NOT_FOUND", id);
@@ -118,7 +118,7 @@ async function main() {
       return ctx.client;
     },
     pingCaller({ msg }, ctx) {
-      emit.privatePing({ msg }, { to: ctx.client.id });
+      emitTo(ctx.client.id).privatePing({ msg });
       return { ok: true as const };
     },
     changed({ noteId }, ctx, out) {
@@ -168,6 +168,8 @@ async function main() {
       changed: signal(), notice: signal(), privatePing: signal(), countdown: stream(),
     });
     const assert = (c, m) => { if (!c) throw new Error("ASSERT: " + m); };
+    const unhandled = [];
+    window.addEventListener("unhandledrejection", (ev) => unhandled.push(String(ev.reason)));
     const waitFor = async (fn, ms = 3000) => {
       const t0 = Date.now();
       while (Date.now() - t0 < ms) { if (fn()) return; await new Promise(r => setTimeout(r, 15)); }
@@ -175,10 +177,12 @@ async function main() {
     };
 
     (async () => {
-      // 1. HTTP-only in real browser fetch
+      // 1. HTTP-only in real browser fetch (plus ignored failing sub.ready -> 0 unhandledrejection!)
       const httpIpc = createIpc({ url: "/ipc-http" });
       await httpIpc.ready;
       assert(httpIpc.has(Notes.get) && httpIpc.has(Notes.countdown) && !httpIpc.has(Notes.changed), "http-only caps");
+      const unsupportedSub = httpIpc.use(Notes).on.changed({ noteId: "skyrim" }, () => {});
+      assert(isIpcError(await unsupportedSub.closed, "UNSUPPORTED"), "http-only sub closes UNSUPPORTED");
       const n1 = await httpIpc.use(Notes).get({ id: "skyrim" });
       assert(n1.rev === 1, "http get rev 1");
       const steps = [];
@@ -186,23 +190,25 @@ async function main() {
       assert(steps.join(",") === "1,2,3", "http NDJSON stream");
       httpIpc.close();
 
-      // 2. SSE-only in real browser fetch stream
+      // 2. SSE-only in real browser fetch stream (with await sub.ready!)
       const sseIpc = createIpc({ url: "/ipc-sse" });
       await sseIpc.ready;
       assert(!sseIpc.has(Notes.get) && sseIpc.has(Notes.changed), "sse-only caps");
       const sseSeen = [];
       const offSse = sseIpc.use(Notes).on.changed({ noteId: "skyrim" }, (v) => sseSeen.push(v));
+      await offSse.ready;
       await waitFor(() => sseSeen.length === 1);
       offSse();
       sseIpc.close();
 
-      // 3. HTTP + multiplexed SSE + x-ipc-client caller targeting in real browser
+      // 3. HTTP + multiplexed SSE + x-ipc-client caller targeting in real browser (with await sub.ready!)
       const hsIpc = createIpc({ url: "/ipc-http-sse" });
       await hsIpc.ready;
       const hsSeen = [];
       const priv = [];
       const offHs = hsIpc.use(Notes).on.changed({ noteId: "skyrim" }, (v) => hsSeen.push(v));
       const offPriv = hsIpc.use(Notes).on.privatePing((p) => priv.push(p.msg));
+      await Promise.all([offHs.ready, offPriv.ready]);
       await waitFor(() => hsSeen.length === 1);
       await hsIpc.use(Notes).rename({ id: "skyrim", title: "Browser HTTP+SSE", ifRev: 1 });
       await waitFor(() => hsSeen.some(x => x.rev === 2));
@@ -211,16 +217,20 @@ async function main() {
       offHs(); offPriv();
       hsIpc.close();
 
-      // 4. WebSocket-only in real browser WebSocket
+      // 4. WebSocket-only in real browser WebSocket (with await sub.ready!)
       const wsIpc = createIpc({ url: "/ipc-ws" });
       await wsIpc.ready;
       const wsSeen = [];
       const offWs = wsIpc.use(Notes).on.changed({ noteId: "skyrim" }, (v) => wsSeen.push(v));
+      await offWs.ready;
       await waitFor(() => wsSeen.length === 1);
       await wsIpc.use(Notes).rename({ id: "skyrim", title: "Browser WS", ifRev: 2 });
       await waitFor(() => wsSeen.some(x => x.rev === 3));
       offWs();
       wsIpc.close();
+
+      await new Promise((r) => setTimeout(r, 30));
+      assert(unhandled.length === 0, "Browser had unhandled rejections: " + unhandled.join("; "));
 
       await fetch("/report/transports", {
         method: "POST",
@@ -248,8 +258,9 @@ async function main() {
     const notes = ipc.use(Notes);
     const seenRevs = [];
     const notices = [];
-    notes.on.changed({ noteId: "skyrim" }, (n) => seenRevs.push(n.rev));
-    notes.on.notice((p) => notices.push(p.text));
+    const subChanged = notes.on.changed({ noteId: "skyrim" }, (n) => seenRevs.push(n.rev));
+    const subNotice = notes.on.notice((p) => notices.push(p.text));
+    await Promise.all([subChanged.ready, subNotice.ready]);
 
     let allowedGet = false;
     let deniedRename = false;
@@ -479,8 +490,8 @@ async function main() {
     // Trigger rev 4 + targeted single-iframe emit + main-frames-only emit!
     store.set("skyrim", { id: "skyrim", title: "Rev 4 Broadcast", rev: 4 });
     markDirty("skyrim");
-    backend.emit(Notes.notice, { text: "only-A-iframe-2" }, { to: (c) => c.frame === "A-iframe-2" });
-    backend.emit(Notes.notice, { text: "main-only" }, { to: (c) => !c.frame });
+    backend.emitTo((c) => c.frame === "A-iframe-2", Notes.notice, { text: "only-A-iframe-2" });
+    backend.emitTo((c) => !c.frame, Notes.notice, { text: "main-only" });
 
     await Promise.race([
       detachedSignal,
