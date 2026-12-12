@@ -49,7 +49,7 @@ An implementation declares which role(s) and transport profile(s) it claims. An 
 | **Profile: HTTP NDJSON Streams** | Profile HTTP JSON + `03` (§3.2, §5.3 Route 3) |
 | **Profile: Pure-GET SSE** | `01` (§1–§4), `03` (§3.3, §4, §5.1–§5.3 Route 4b, §5.4) |
 | **Profile: Multiplexed SSE** | `01` (§1–§4), `03` (§3.3, §4, §5.1–§5.3 Route 4a, §5.4) |
-| **Profile: Ordered Duplex Pipe / WebSocket** | `01` (§1–§4), `03` (§1–§4, §5.3 Route 5 for WS) |
+| **Profile: Ordered Duplex Pipe / WebSocket** | `01` (§1–§4), `03` (§1–§4, §5.3 Route 5 for WebSocket) |
 | **Profile: Resource URLs (`fileUrl`)** | `03` (§5.3 Route 6), `04` (§6) |
 | **Profile: Iframe Relay** | `03` (§2, §4), `05` (§1–§2) |
 | **Profile: Optional Desktop `Shell` & Host** | [`shell.d.ts`](./shell.d.ts), `05` (§1, §3–§5) |
@@ -79,7 +79,7 @@ SweetIPC defines **three** closed primitives:
 
 | Primitive | Application Receives | On Unexpected Connection Loss |
 |---|---|---|
-| **`call`** | One `Promise<Out>` | Reject (`DISCONNECTED`/`unknown`). **Never replay automatically.** |
+| **`call`** | One `Promise<Output>` | Reject (`DISCONNECTED`/`unknown`). **Never replay automatically.** |
 | **`signal`** | Callable `Unsubscribe` with `ready` and `closed` | Restore active listeners on reconnect, re-confirm each, and deliver fresh snapshot where stateful. |
 | **`stream`** | Single-use ordered `AsyncIterable<Item>` | Fail iterator (`DISCONNECTED`/`unknown`). **Never restart automatically.** |
 
@@ -103,7 +103,7 @@ SweetIPC defines **three** closed primitives:
 | [`tsconfig.json`](./tsconfig.json) | Standalone strict TypeScript configuration (`tsc -p tsconfig.json`). |
 | [`01-data-model-and-contracts.md`](./01-data-model-and-contracts.md) | Naming grammar, JSON & `void` value model, canonical topic equality, errors & outcomes, schema validation & async ordering, contracts, and `current()`. |
 | [`02-client-api-and-routing.md`](./02-client-api-and-routing.md) | Client lifecycle, strict positional signatures, explicit per-member ownership (`via`, `customRoutes`), conflict rejection, logical client ID propagation, discovery, `has`, `state`, deadlines, and `close()`. |
-| [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) | `Pipe` contract, 11-frame JSON wire protocol, monotonic non-reusable operation IDs, operation state machines, stream EOF & credit pacing, staged `sub.ready` confirmation, reconnection, and all 6 HTTP/SSE/WS/Range routes. |
-| [`04-backend-api.md`](./04-backend-api.md) | Backend registration, positional `emit`/`emitTo`, staged `startSub` algorithm, multi-connection logical presence, `context()` auth, `fileUrl`/`revokeFileUrl`, and cross-language backend rules. |
+| [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) | `Pipe` contract, 11-frame JSON wire protocol, public API ↔ wire field mapping, monotonic non-reusable operation IDs, operation state machines, stream EOF & credit pacing, staged `sub.ready` confirmation, reconnection, and all 6 HTTP/SSE/WebSocket/Range routes. |
+| [`04-backend-api.md`](./04-backend-api.md) | Backend registration, positional `emit`/`emitTo`, staged `startSub` algorithm, multi-connection logical presence, `context()` authentication, `fileUrl`/`revokeFileUrl`, and cross-language backend rules. |
 | [`05-desktop-iframes-and-hosts.md`](./05-desktop-iframes-and-hosts.md) | Multi-window & iframe identity (`I1`–`I7`), `MessageChannel` relay protocol, optional `Shell` profile (`D1`–`D10`), `acquireSingleInstance` protocol, and host adapter integration requirements. |
 | [`06-conformance-checklist.md`](./06-conformance-checklist.md) | Numbered conformance test matrix (`CONF-01`–`CONF-57`) partitioned by role and transport profile. |

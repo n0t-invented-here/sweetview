@@ -2,7 +2,7 @@
 // Normative behavior is defined in 05-desktop-iframes-and-hosts.md.
 // Plain web deployments do not need to import or implement this module.
 
-import type { CallSpec, Pipe, ServiceDef, SignalSpec } from "./api.js";
+import type { CallSpec, Pipe, ServiceDefinition, SignalSpec } from "./api.js";
 
 export interface WindowInfo {
   id: string;
@@ -20,7 +20,7 @@ export interface LaunchPayload {
 export interface FilePick {
   name: string;
   size: number;
-  mime: string;
+  mimeType: string;
   url: string;
 }
 
@@ -32,7 +32,7 @@ export interface OpenWindowOptions {
   height?: number;
 }
 
-export const Shell: ServiceDef<
+export const Shell: ServiceDefinition<
   "shell",
   {
     windows: CallSpec<void, WindowInfo[]>;

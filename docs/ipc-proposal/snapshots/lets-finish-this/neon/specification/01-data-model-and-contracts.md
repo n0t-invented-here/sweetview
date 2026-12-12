@@ -11,7 +11,7 @@ Normative TypeScript declarations for all symbols in this document live in [`api
 2. **Member names:**
    - MUST be non-empty strings matching `^[A-Za-z][A-Za-z0-9_-]*$` (case-sensitive, MUST NOT contain `.`).
    - MUST NOT be any reserved property name: `"on"`, `"$service"`, `"$members"`, `"then"`, `"toJSON"`, `"constructor"`, `"prototype"`, `"__proto__"`.
-3. **Operation identifiers (`op`):**
+3. **Operation identifiers (`operation`; serialized on the wire as `op`):**
    - MUST be formed as `${serviceName}.${memberName}` (always containing **exactly one** `.`).
 4. `defineService(name, shape)` MUST synchronously throw `IpcError("CONFIG_ERROR", ..., { outcome: "not-sent" })` if `name` or any member key in `shape` violates rules 1–2.
 
@@ -35,7 +35,7 @@ Normative TypeScript declarations for all symbols in this document live in [`api
 
 ## 3. Canonical Topic Equality
 
-Signal subscriptions match emissions by `(op, canonicalKey(topic))`. Every backend implementation (TypeScript, Rust, C++, Go, etc.) MUST compute identical topic keys using the following deterministic algorithm:
+Signal subscriptions match emissions by `(operation, canonicalKey(topic))`. Every backend implementation (TypeScript, Rust, C++, Go, etc.) MUST compute identical topic keys using the following deterministic algorithm:
 
 ```text
 canonicalKey(value):
@@ -79,9 +79,13 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 2. **`toJSON()` and normative wire format:** Every conformant backend MUST include a valid `outcome` (`"rejected"` or `"unknown"`) on every `WireError` transmitted over any transport (`toJSON()` returns `{ code, message, outcome }` and includes `data` ONLY when `data !== undefined`).
 3. **Cross-realm `isIpcError(error, code?)`:** MUST identify `IpcError` across JS realms (iframes, workers, dual module instances) using an internal brand property or global symbol (e.g., `Symbol.for("sweetipc.error")` or a non-enumerable brand), NOT solely `instanceof`. When `code` is provided, returns `true` iff the brand matches AND `error.code === code`.
 4. **Custom application error codes:** Backend handlers MAY throw `new IpcError("<CUSTOM_CODE>", message, { outcome, data })`. Implementations MUST preserve `code`, `message`, `outcome`, and JSON-serializable `data` verbatim across every transport.
-5. **Defensive wire error revival:** When a client revives a remote `WireError` from an already-dispatched request:
-   - If `outcome` is `"rejected"` or `"unknown"`, preserve it verbatim.
-   - If `outcome` is **missing, invalid (any value other than `"rejected"` or `"unknown"`), or `"not-sent"`** (since an already-dispatched remote request can never be `"not-sent"`), the client MUST normalize `outcome` to **`"unknown"`**.
+5. **Defensive wire error revival (and HTTP precedence):**
+   - A **recognizable structured IPC error** is a plain object carrying a non-empty string `code` and a string `message` (with optional `outcome` and `data`).
+   - When a client revives any recognizable structured IPC error from an already-dispatched remote request (over Pipe, WebSocket, SSE, or HTTP):
+     - Preserve `code`, `message`, and optional `data` verbatim.
+     - If `outcome` is `"rejected"` or `"unknown"`, preserve it verbatim.
+     - If `outcome` is **missing, invalid (any value other than `"rejected"` or `"unknown"`), or `"not-sent"`** (since an already-dispatched remote request can never be `"not-sent"`), the client MUST normalize `outcome` to **`"unknown"`**.
+   - Over HTTP, structured IPC error revival ALWAYS takes precedence over HTTP status-based proxy error mapping ([`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) §5.4): for example, HTTP `409` with `{"error":{"code":"CONFLICT","message":"Stale revision"}}` MUST revive as `IpcError("CONFLICT", "Stale revision", { outcome: "unknown" })`, NEVER falling through to a generic HTTP `4xx` mapping.
 6. **Unhandled backend exceptions:** Any non-`IpcError` exception thrown by a backend handler MUST be converted to `IpcError("INTERNAL", message, { outcome: "unknown" })`. Never infer retry safety solely from a code or HTTP status — always inspect `outcome`.
 
 ### 4.3 Standard Error Codes
@@ -91,7 +95,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 | `CONFIG_ERROR` | — | `"not-sent"` | Invalid service definition, duplicate service, invalid transport/ownership plan, conflicting explicit `clientId`, duplicate sibling frame name, or second iterator on a single-use stream. |
 | `VERSION` | `400` | `"rejected"` | Incompatible peer protocol version (`v !== 1`). |
 | `UNSUPPORTED` | `404` | `"not-sent"` (client) / `"rejected"` (server) | Operation, member kind, or facility (e.g. `fileUrl` with no provider/mount) is unavailable. |
-| `BAD_INPUT` | `400` | `"not-sent"` (client in/topic/deadline) / `"rejected"` (server) / `"unknown"` (client out/item/payload) | Schema validation failure, invalid `timeoutMs`, non-portable input, or malformed JSON body / `?topic=`. |
+| `BAD_INPUT` | `400` | `"not-sent"` (client input/topic/deadline) / `"rejected"` (server) / `"unknown"` (client output/item/payload) | Schema validation failure, invalid `timeoutMs`, non-portable input, or malformed JSON body / `?topic=`. |
 | `UNAUTHENTICATED` | `401` | `"rejected"` | Missing or invalid credentials rejected by `context()`. |
 | `FORBIDDEN` | `403` | `"rejected"` | Origin blocked, iframe `only` allowlist blocked, or application authorization denied. |
 | `NOT_FOUND` | `404` | `"rejected"` | Requested application resource does not exist. |
@@ -99,7 +103,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 | `CANCELLED` | — | `"not-sent"` (pre-send) / `"unknown"` (in-flight) | Explicit cancellation via `AbortSignal`, early unsubscribe before `sub.ready`, `ipc.close()`, or declined close guard (`CANCELLED`/`rejected`). |
 | `TIMEOUT` | `408` / `504` | `"unknown"` | Operation deadline (`timeoutMs`) expired or upstream gateway timed out. |
 | `OFFLINE` | — | `"not-sent"` | `call` or `stream` attempted while its owning transport is `"reconnecting"` (never dispatched). |
-| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport closed, connection dropped mid-operation, or stream ended at EOF without explicit `end`. |
+| `DISCONNECTED` | `410` / `502` / `503` | `"not-sent"` (closed) / `"unknown"` (dropped) | Transport closed, connection dropped mid-operation, stale SSE `x-ipc-conn`, or stream ended at EOF without explicit `end`. |
 | `INTERNAL` | `500` | `"unknown"` | Unhandled backend exception, response serialization failure, malformed `200 OK` JSON, or synchronous exception thrown by a signal listener. |
 
 ---
@@ -108,7 +112,7 @@ Exact TypeScript declarations: [`api.d.ts`](./api.d.ts) §1.
 
 Exact schema interfaces (`StandardSchemaV1`, `ParseSchema`, `Schema`): [`api.d.ts`](./api.d.ts) §2.
 
-1. **Optional by default:** Type-only declarations (`call<In, Out>()`, `signal<Topic, Payload>()`, `stream<In, Item>()`) require zero runtime schemas and zero validation overhead.
+1. **Optional by default:** Type-only declarations (`call<Input, Output>()`, `signal<Topic, Payload>()`, `stream<Input, Item>()`) require zero runtime schemas and zero validation overhead.
 2. **Detection and execution:**
    - If `"~standard" in schema && schema["~standard"]?.version === 1`: invoke `await schema["~standard"].validate(value)`. If `"issues" in result && result.issues`, fail with `IpcError("BAD_INPUT", ..., { outcome, data: result.issues })`. Otherwise use `result.value`.
    - Else if `typeof schema.parse === "function"`: invoke `schema.parse(value)`. If it throws an `IpcError`, preserve it; otherwise wrap as `IpcError("BAD_INPUT", ..., { outcome })`.
@@ -133,10 +137,10 @@ Exact schema interfaces (`StandardSchemaV1`, `ParseSchema`, `Schema`): [`api.d.t
 
 ## 6. Service Contract Descriptors
 
-Exact TypeScript declarations (`defineService`, `call`, `signal`, `stream`, `ServiceDef`, `ServiceRef`, `BoundMember`, `TargetRef`): [`api.d.ts`](./api.d.ts) §3.
+Exact TypeScript declarations (`defineService`, `call`, `signal`, `stream`, `ServiceDefinition`, `ServiceReference`, `BoundMember`, `TargetReference`): [`api.d.ts`](./api.d.ts) §3.
 
 1. **Decentralized & side-effect free:** Importing or calling `defineService`, `call`, `signal`, and `stream` MUST NOT open connections, mutate global registries, or import host/server runtimes.
-2. **Member identity:** For every key `k` in `shape`, `Service[k]` and `Service.$members[k]` MUST reference the same `BoundMember` with `$member: true`, `service: name`, `member: k`, `op: `${name}.${k}``, and `kind: spec.kind`.
+2. **Member identity:** For every key `k` in `shape`, `Service[k]` and `Service.$members[k]` MUST reference the same `BoundMember` with `$member: true`, `service: name`, `member: k`, `operation: `${name}.${k}`` (serialized on the wire as `op`), and `kind: spec.kind`.
 3. **Shapes:**
    - `call` / `stream`: one input object with named properties (or `void` for no input), one output / item type.
    - `signal()` or `signal<void>()`: zero-topic occurrence signal carrying no payload.
@@ -149,11 +153,11 @@ Exact TypeScript declarations (`defineService`, `call`, `signal`, `stream`, `Ser
 
 Exact TypeScript declaration: [`api.d.ts`](./api.d.ts) §5.
 
-When provided, `current({ listen, read, out, signal })` MUST uphold all of the following guarantees:
+When provided, `current({ listen, read, sink, signal })` MUST uphold all of the following guarantees:
 
 1. MUST call `listen(dirty)` **synchronously before** starting the first `read()` so concurrent changes during the initial read cannot be missed.
 2. MUST trigger an immediate initial `read()`.
 3. MUST serialize `read()` executions (at most one `read()` in flight at a time) and coalesce overlapping `dirty()` notifications while a `read()` is running into a single subsequent `read()`.
-4. MUST publish ONLY values whose finite `rev` is **strictly greater** than the highest `rev` published during this registration attempt (a fresh registration after reconnect starts a fresh `current()` call and MAY repeat the last revision the client previously saw).
-5. If `read()` rejects while not disposed and `!signal.aborted`, MUST invoke `out.fail(err)`.
-6. Calling the returned disposer (or aborting `signal`) MUST invoke the `listen` cleanup function **exactly once**, suppress any pending `read()` result, and prevent future reads or `out.next`/`out.fail` calls.
+4. MUST publish ONLY values whose finite `revision` is **strictly greater** than the highest `revision` published during this registration attempt (a fresh registration after reconnect starts a fresh `current()` call and MAY repeat the last revision the client previously saw).
+5. If `read()` rejects while not disposed and `!signal.aborted`, MUST invoke `sink.fail(error)`.
+6. Calling the returned disposer (or aborting `signal`) MUST invoke the `listen` cleanup function **exactly once**, suppress any pending `read()` result, and prevent future reads or `sink.next`/`sink.fail` calls.

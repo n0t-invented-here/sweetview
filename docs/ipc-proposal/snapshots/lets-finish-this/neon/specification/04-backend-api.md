@@ -15,8 +15,8 @@ Normative TypeScript declarations for all backend symbols live in [`api.d.ts`](.
    - Advertises ONLY supplied handler functions and signals explicitly marked `true`.
    - Omitted members are absent from `backend.manifest` and fail with `UNSUPPORTED` (`outcome: "rejected"`) if invoked by name.
 5. **Mount-level restrictions (`web({ only })`):**
-   - Filters the advertised manifest in `GET <base>`, SSE `hello`, and WS `hello` to ONLY the members in `only`.
-   - MUST enforce `only` on every inbound `call`, `stream`, and `sub` (including by-name calls and upgraded WebSockets via `mount.attach(pipe, req)`), refusing excluded ops with `UNSUPPORTED`/`rejected`.
+   - Filters the advertised manifest in `GET <base>`, SSE `hello`, and WebSocket `hello` to ONLY the members in `only`.
+   - MUST enforce `only` on every inbound `call`, `stream`, and `sub` (including by-name calls and upgraded WebSockets via `mount.attach(pipe, request)`), refusing excluded operations with `UNSUPPORTED`/`rejected`.
 
 ---
 
@@ -28,24 +28,24 @@ Broadcast (`emit`) and targeted (`emitTo(target)`) emissions are strictly separa
    - `0` args → `(topic = undefined, payload = undefined)` (zero-topic void signal).
    - `1` arg → `(topic = undefined, payload = args[0])` (zero-topic payload signal).
    - `2` args → `(topic = args[0], payload = args[1])` (topic-keyed signal — including keyed `void`-payload signals, which MUST pass `(topic, undefined)` as enforced by `EmitArgs` in [`api.d.ts`](./api.d.ts)).
-2. **Delivery matching:** An emission to `(op, topic, payload, target?)` delivers `payload` to every currently **active** (already confirmed — NEVER `"registering"` or `"closed"`) subscription `sub` across ALL live physical attachments where:
-   - `sub.op === op`, AND
-   - `sub.topicKey === canonicalKey(topic)` (`01` §3), AND
-   - If `target` is a `string`: `sub.client.id === target` (exact logical client match across split transports!).
-   - If `target` is a function: `target(sub.client, sub.extraCtx) === true`.
+2. **Delivery matching:** An emission to `(operation, topic, payload, target?)` delivers `payload` to every currently **active** (already confirmed — NEVER `"registering"` or `"closed"`) subscription `entry` across ALL live physical attachments where:
+   - `entry.operation === operation`, AND
+   - `entry.topicKey === canonicalKey(topic)` (`01` §3), AND
+   - If `target` is a `string`: `entry.client.id === target` (exact logical client match across split transports).
+   - If `target` is a function: `target(entry.client, entry.extraContext) === true`.
 3. **Iteration snapshot safety:** Implementations MUST iterate over a snapshot of active subscribers so that a subscriber closing or unsubscribing during emission cannot corrupt delivery to remaining subscribers.
-4. **Sink isolation (`out`):** `out.next(v)` targets ONLY that single subscription. `out.end()` and `out.fail(err)` are terminal — any subsequent calls to `out.next`, `out.end`, or `out.fail` on the same sink MUST be silently ignored.
+4. **Sink isolation (`sink`):** `sink.next(value)` targets ONLY that single subscription. `sink.end()` and `sink.fail(error)` are terminal — any subsequent calls to `sink.next`, `sink.end`, or `sink.fail` on the same sink MUST be silently ignored.
 
 ---
 
 ## 3. Logical Client Presence and Independent Physical Attachments
 
-One logical client (`clientId`, or `${rootId}:${frame}:${frameDocId}` for a specific document occupying a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
+One logical client (`clientId`, or `${rootId}:${frame}:${frameDocumentId}` for a specific document occupying a relayed frame) MAY hold multiple simultaneous physical connections to the same backend (for example, an HTTP call, a WebSocket stream, and an SSE subscription running concurrently).
 
 1. **Logical vs physical separation:**
    - Every live physical connection (each `backend.attach(pipe, ...)`, each WebSocket upgrade, each Multiplexed SSE stream — identified on the wire by its unique `conn` token — and each Pure-GET SSE stream) MUST be assigned a distinct internal `attachmentId`.
-   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** (keyed by `(attachmentId, f ?? "", fd ?? "", opId)`), NOT solely to `clientId`.
-   - Closing or replacing attachment `A1` MUST tear down ONLY the ops and subscriptions owned by `A1`, leaving attachment `A2` (e.g., an SSE subscription for the same logical `clientId` when a WebSocket closes) completely intact!
+   - Active calls, streams, and subscriptions belong to their **specific `attachmentId`** and are keyed by the full composite identity `(attachmentId, frame ?? "", frameDocumentId ?? "", operationId)` (wire `(attachmentId, f ?? "", fd ?? "", id)`), NOT solely by `clientId` or `operationId`.
+   - Closing or replacing attachment `A1` MUST tear down ONLY the operations and subscriptions owned by `A1`, leaving attachment `A2` (e.g., an SSE subscription for the same logical `clientId` when a WebSocket closes) completely intact.
    - Late messages, closes, `context()` results, or HTTP control POSTs carrying a stale `x-ipc-conn` from a closed/superseded attachment MUST be rejected/ignored (`410 Gone` for stale SSE control POSTs) and MUST NEVER interfere with its replacement.
 2. **Presence (`backend.clients()`, `onConnect`, `onDisconnect`):**
    - A logical client (`ClientInfo`) is considered connected while it has **at least one** live physical attachment (`attachmentCount >= 1`).
@@ -59,103 +59,107 @@ One logical client (`clientId`, or `${rootId}:${frame}:${frameDocId}` for a spec
 
 ## 4. Normative Staged Subscription Registration Algorithm (`startSub`)
 
-To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend MUST execute registration in the following exact sequence:
+To guarantee that consumer callbacks NEVER receive items from a registration that subsequently fails or cancels, and that `sub.ready` confirmation ALWAYS precedes any delivered item or clean close, every backend MUST execute registration in the following exact sequence (where `subscriptionKey` is the full composite key `(attachmentId, frame ?? "", frameDocumentId ?? "", operationId)`):
 
 ```text
-startSub(attachment, peer, subKey, op, rawTopic, callbacks, allowed?, request?):
-  1. If allowed is defined and op not in allowed:
+startSub(attachment, peer, subscriptionKey, operation, rawTopic, callbacks, allowed?, request?):
+  1. If allowed is defined and operation not in allowed:
        callbacks.sendErr(IpcError("UNSUPPORTED", outcome: "rejected"))
        return
 
-  2. Look up signal handler entry for op:
+  2. Look up signal handler entry for operation:
        if not found:
          callbacks.sendErr(IpcError("UNSUPPORTED", outcome: "rejected"))
          return
 
-  3. Create SubEntry `sub`:
+  3. Create SubscriptionEntry `entry`:
        state = "registering"         // "registering" | "active" | "closed"
        staged = []                   // FIFO buffer for items emitted during setup
-       pendingEnd = false            // set if out.end() called cleanly during setup
-       ac = new AbortController()
+       pendingEnd = false            // set if sink.end() called cleanly during setup
+       controller = new AbortController()
        disposer = null
-     If attachment.subs already has subKey, tear down that previous entry first.
-     Insert `sub` into attachment.subs[subKey] IMMEDIATELY so an early `cancel`,
+     If attachment.subscriptions already has subscriptionKey, tear down that previous entry first.
+     Insert `entry` into attachment.subscriptions[subscriptionKey] IMMEDIATELY so an early `cancel`,
      `frame_close`, reload, or disconnect during async validation or onSubscribe
-     marks `sub.state = "closed"`, aborts `ac`, and discards `sub.staged`!
-     MUST NOT insert `sub` into global broadcast set `allSubs` yet!
+     marks `entry.state = "closed"`, aborts `controller`, and discards `entry.staged`.
+     MUST NOT insert `entry` into global broadcast set `activeSubscriptions` yet!
 
-  4. Validate rawTopic with entry.spec.topic (if present, awaiting async validation):
+  4. Validate rawTopic with handler.spec.topic (if present, awaiting async validation):
        on validation error:
-         if sub.state !== "closed":
-           markClosed(sub, discardStaged = true)
+         if entry.state !== "closed":
+           markClosed(entry, discardStaged = true)
            callbacks.sendErr(IpcError("BAD_INPUT", outcome: "rejected"))
          return
-       if sub.state === "closed" or attachment.closed:
+       if entry.state === "closed" or attachment.closed:
          return                      // cancelled/disconnected during async validation!
-     sub.topicKey = canonicalKey(validTopic)
+     entry.topicKey = canonicalKey(validTopic)
 
-  5. If entry.onSubscribe is present:
+  5. If handler.onSubscribe is present:
        sink = {
-         next(v):
-           if sub.state === "closed" or sub.pendingEnd: return
-           if sub.state === "registering":
-             sub.staged.push(v)      // STAGE — MUST NOT send on wire yet!
-           else:                     // sub.state === "active"
-             callbacks.sendItem(v)
+         next(value):
+           if entry.state === "closed" or entry.pendingEnd: return
+           if entry.state === "registering":
+             entry.staged.push(value)  // STAGE — MUST NOT send on wire yet!
+           else:                       // entry.state === "active"
+             callbacks.sendItem(value)
 
          end():
-           if sub.state === "closed" or sub.pendingEnd: return
-           if sub.state === "registering":
-             sub.pendingEnd = true   // record clean one-shot end; wait for onSubscribe to finish!
-           else:                     // sub.state === "active"
-             markClosed(sub, discardStaged = true)
+           if entry.state === "closed" or entry.pendingEnd: return
+           if entry.state === "registering":
+             entry.pendingEnd = true   // record clean one-shot end; wait for onSubscribe to finish!
+           else:                       // entry.state === "active"
+             markClosed(entry, discardStaged = true)
              callbacks.sendEnd()
 
-         fail(err):
-           if sub.state === "closed": return
-           markClosed(sub, discardStaged = true)
-           callbacks.sendErr(reviveError(err, "rejected")) // NEVER sends ok or staged items!
+         fail(error):
+           if entry.state === "closed": return
+           markClosed(entry, discardStaged = true)
+           callbacks.sendErr(reviveError(error, "rejected")) // NEVER sends ok or staged items!
        }
 
        try:
-         disposer = await entry.onSubscribe(validTopic, makeCtx(peer, sub.ac.signal, request), sink)
-       catch err:
-         sink.fail(err)              // discards staged items; sends ONLY err!
+         disposer = await handler.onSubscribe(
+           validTopic,
+           makeContext(peer, entry.controller.signal, request),
+           sink,
+         )
+       catch error:
+         sink.fail(error)              // discards staged items; sends ONLY err!
          return
 
        if typeof disposer === "function":
-         if sub.state === "closed":
-           invoke disposer() once    // retired while onSubscribe was awaiting
+         if entry.state === "closed":
+           invoke disposer() once      // retired while onSubscribe was awaiting
          else:
-           sub.disposer = disposer
+           entry.disposer = disposer
 
-       if sub.state === "closed" or attachment.closed:
-         sub.staged.length = 0
-         invokeAndClearDisposer(sub)
-         return                      // cancelled/disconnected/failed during onSubscribe!
+       if entry.state === "closed" or attachment.closed:
+         entry.staged.length = 0
+         invokeAndClearDisposer(entry)
+         return                        // cancelled/disconnected/failed during onSubscribe!
 
-       if sub.pendingEnd:            // clean one-shot signal completed during setup!
-         items = sub.staged.splice(0)
-         markClosed(sub, discardStaged = true)
-         callbacks.sendOk()          // 1. confirm registration FIRST
-         for v of items:
-           callbacks.sendItem(v)     // 2. deliver staged items in FIFO order
-         callbacks.sendEnd()         // 3. close cleanly
+       if entry.pendingEnd:            // clean one-shot signal completed during setup!
+         items = entry.staged.splice(0)
+         markClosed(entry, discardStaged = true)
+         callbacks.sendOk()            // 1. confirm registration FIRST
+         for value of items:
+           callbacks.sendItem(value)   // 2. deliver staged items in FIFO order
+         callbacks.sendEnd()           // 3. close cleanly
          return
 
   6. Activation (normal active subscription):
-       items = sub.staged.splice(0)
-       sub.state = "active"
-       callbacks.sendOk()            // 1. confirm registration FIRST
-       for v of items:
-         callbacks.sendItem(v)       // 2. flush staged items in FIFO order
-       allSubs.add(sub)              // 3. admit live broadcast emits AFTER ok & staged items
+       items = entry.staged.splice(0)
+       entry.state = "active"
+       callbacks.sendOk()              // 1. confirm registration FIRST
+       for value of items:
+         callbacks.sendItem(value)     // 2. flush staged items in FIFO order
+       activeSubscriptions.add(entry)  // 3. admit live broadcast emits AFTER ok & staged items
 ```
 
 **Guaranteed properties of this algorithm:**
-- **Zero leaked data on failure or cancellation:** If `onSubscribe` calls `out.next(snapshot)` and then throws (or fails an async check, or client cancels mid-setup), `staged` is discarded and zero `item` frames are ever transmitted.
+- **Zero leaked data on failure or cancellation:** If `onSubscribe` calls `sink.next(snapshot)` and then throws (or fails an async check, or client cancels mid-setup), `staged` is discarded and zero `item` frames are ever transmitted.
 - **Strict wire order:** `ok` ALWAYS precedes every `item`, and staged setup items ALWAYS precede both `end` (on one-shot signals) and live broadcast `emit`s (on ongoing signals).
-- **Zero broadcast leak during setup:** Because `sub` is added to `allSubs` only in Step 6, broadcasts emitted while an async `onSubscribe` is still checking authorization NEVER reach that unconfirmed subscriber.
+- **Zero broadcast leak during setup:** Because `entry` is added to `activeSubscriptions` only in Step 6, broadcasts emitted while an async `onSubscribe` is still checking authorization NEVER reach that unconfirmed subscriber.
 - **Disposer called exactly once:** Even when a handler returns a disposer *after* the subscription was cancelled or closed mid-`await`, the disposer is invoked exactly once and never leaked.
 - **Applies identically to initial registration and every reconnect attempt.**
 
@@ -163,22 +167,22 @@ startSub(attachment, peer, subKey, op, rawTopic, callbacks, allowed?, request?):
 
 ## 5. Authentication Context Hook (`context()`) and Hosting
 
-1. **Admission before work:** `options.context({ auth, request, client })` MUST run BEFORE admitting operations:
-   - **Pipe / WebSocket:** Once per `hello` handshake (with `{ ...upgradeAuth, ...(hello.auth ?? {}) }`). Failure replies `{ t: "hello", v: 1, error }` and refuses the session.
+1. **Admission before work:** `options.context({ authentication, request, client })` MUST run BEFORE admitting operations:
+   - **Pipe / WebSocket:** Once per `hello` handshake (with `{ ...upgradeAuthentication, ...(hello.auth ?? {}) }`). Failure replies `{ t: "hello", v: 1, error }` and refuses the session.
    - **Multiplexed SSE:** On `GET /events` before opening the stream. On multi-user servers, `POST /sub`, `POST /cancel`, and `POST /frame-close` SHOULD additionally authenticate the request and verify the principal matches the SSE channel's owner.
    - **Pure-GET SSE / HTTP Call / HTTP Stream:** Per request before invoking the handler.
 2. **Reserved context keys:** `client`, `signal`, `request`, and `fileUrl` on `HandlerContext` MUST NEVER be overwritten by application properties returned from `context()`.
 3. **Portable `WebMount` hosting:**
    - `backend.web(options?)` returns a runtime-agnostic `WebMount` (`{ base, match, fetch, attach }` in `api.d.ts` §5) using standard Fetch `Request`/`Response` and `Pipe` — requiring zero Bun, Node, or framework globals in the portable core.
-   - A Bun host adapter (e.g., `bunWeb(mount)` or a `Bun.serve` helper) wraps `mount.fetch` + `mount.attach(wsPipe, upgradeReq)` cleanly, disabling idle timeouts on SSE/NDJSON streams and wiring Bun's `drain` event to resume **all** paused streams on that WebSocket.
-   - A plain HTTP JSON-only server (`backend.web({ http: true, streams: false, sse: false, ws: false })`) uses only `mount.match(req)` and `mount.fetch(req)` with zero WebSocket or streaming setup.
+   - A Bun host adapter (e.g., `bunWeb(mount)` or a `Bun.serve` helper) wraps `mount.fetch` + `mount.attach(webSocketPipe, upgradeRequest)` cleanly, disabling idle timeouts on SSE/NDJSON streams and wiring Bun's `drain` event to resume **all** paused streams on that WebSocket.
+   - A plain HTTP JSON-only server (`backend.web({ http: true, streams: false, sse: false, webSocket: false })`) uses only `mount.match(request)` and `mount.fetch(request)` with zero WebSocket or streaming setup.
 
 ---
 
 ## 6. Resource URLs (`fileUrl` and `revokeFileUrl`)
 
 1. **Availability:**
-   - If `BackendOptions.fileUrlProvider` is configured, `backend.fileUrl(...)` and `ctx.fileUrl(...)` MUST delegate to it.
+   - If `BackendOptions.fileUrlProvider` is configured, `backend.fileUrl(...)` and `context.fileUrl(...)` MUST delegate to it.
    - Else if a file-serving `WebMount` is active on the backend, `fileUrl(...)` mints `${base}/file/${token}/${encodeURIComponent(name)}` where `token` has at least 128 bits of cryptographically secure randomness.
    - If NEITHER a `fileUrlProvider` NOR a file-serving mount is configured, `fileUrl(...)` MUST throw `IpcError("UNSUPPORTED", ..., { outcome: "rejected" })` rather than returning a broken URL.
 2. **Revocation:**
@@ -193,8 +197,8 @@ startSub(attachment, peer, subKey, op, rawTopic, callbacks, allowed?, request?):
 
 A backend written in Rust, C++, Go, or another language does NOT need the TypeScript authoring DSL (`defineService`, `implement`). It is fully conformant to SweetIPC 1.0 for its claimed transport profile(s) iff it:
 
-1. Implements the normative wire/HTTP formats in [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) for its claimed profile(s) (e.g., HTTP JSON-only requires ONLY Routes 1–2 or Route 2 alone; Pipe/WS requires the 11-frame Pipe protocol).
+1. Implements the normative wire/HTTP formats in [`03-wire-protocol-and-transports.md`](./03-wire-protocol-and-transports.md) for its claimed profile(s) (e.g., HTTP JSON-only requires ONLY Routes 1–2 or Route 2 alone; Pipe/WebSocket requires the 11-frame Pipe protocol).
 2. Advertises its actual `ServiceManifest` and enabled facilities accurately in `hello` and `GET <base>`.
 3. Implements `void` vs `null` distinction (`01` §2), `WireError` codes and outcomes (`01` §4), and canonical topic equality (`01` §3).
 4. Enforces the staged `startSub` ordering in §4 (never emitting `item` before `ok`, discarding staged items on failure/cancel, emitting `ok` → staged items → `end` on clean one-shot signals).
-5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `conn` verification on control POSTs), monotonic non-reusable ID scoping `(attachmentId, f ?? "", fd ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(f, fd)` `frame_close` isolation (`05` §2).
+5. Maintains independent physical attachment lifetimes (`§3`, including unique multiplexed SSE `conn` verification on control POSTs), composite monotonic non-reusable operation ID scoping `(attachmentId, f ?? "", fd ?? "", id)` (`03` §2.3), stream `credit` flow control (`03` §3.2), reload second-`hello` teardown (`03` §2.3), and `(f, fd)` `frame_close` isolation (`05` §2).

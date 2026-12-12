@@ -24,9 +24,18 @@ import {
   sseTransport,
   stream,
   via,
-  wsTransport,
+  webSocketTransport,
+  type AuthenticationProvider,
+  type CallOptions,
+  type DispatchOptions,
   type IpcClient,
+  type ReconnectOptions,
+  type ServiceDefinition,
+  type ServiceReference,
+  type SignalOptions,
   type StandardSchemaV1,
+  type SubscriptionDispatchOptions,
+  type TargetReference,
   type Unsubscribe,
   type WebMount,
   type WireError,
@@ -35,6 +44,7 @@ import {
   Shell,
   acquireSingleInstance,
   singleInstanceEndpoint,
+  type FilePick,
   type WindowInfo,
 } from "./shell.js";
 
@@ -47,16 +57,21 @@ interface Key {
 }
 interface Note extends Key {
   title: string;
-  rev: number;
+  revision: number;
 }
 
 const KeyStandardSchema: StandardSchemaV1<Key> = {
   "~standard": {
     version: 1,
     vendor: "spec-check",
-    validate(v) {
-      if (typeof v === "object" && v !== null && "id" in v && typeof v.id === "string") {
-        return { value: { id: v.id } };
+    validate(value) {
+      if (
+        typeof value === "object" &&
+        value !== null &&
+        "id" in value &&
+        typeof value.id === "string"
+      ) {
+        return { value: { id: value.id } };
       }
       return { issues: [{ message: "expected { id: string }" }] };
     },
@@ -64,8 +79,8 @@ const KeyStandardSchema: StandardSchemaV1<Key> = {
 };
 
 const NoteParseSchema = {
-  parse(v: unknown): Note {
-    return v as Note;
+  parse(value: unknown): Note {
+    return value as Note;
   },
 };
 
@@ -85,6 +100,17 @@ const Notes = defineService("notes", {
   ticks: stream<void, number>(),
   feed: stream(undefined, NoteParseSchema),
 });
+
+// Verify BoundMember.operation, ServiceDefinition, ServiceReference, TargetReference
+const getOperation: string = Notes.get.operation;
+const notesDefinition: ServiceDefinition<"notes", { get: ReturnType<typeof call<Key, Note>> }> =
+  defineService("notes", { get: call<Key, Note>() });
+const notesReference: ServiceReference = Notes;
+const notesTarget: TargetReference = Notes.get;
+void getOperation;
+void notesDefinition;
+void notesReference;
+void notesTarget;
 
 // Degenerate shapes: calls-only service, signals-only service, and keyed void-payload signal
 const CallsOnly = defineService("callsOnly", { ping: call<void, string>() });
@@ -113,16 +139,16 @@ void jobsImpl;
 // ============================================================================
 
 const sampleKey: Key = { id: "n1" };
-const sampleNote: Note = { id: "n1", title: "Hello", rev: 1 };
+const sampleNote: Note = { id: "n1", title: "Hello", revision: 1 };
 
 const notesImpl = implement(Notes, ({ emit, emitTo }) => ({
   get: ({ id }) => ({ ...sampleNote, id }),
   list: () => [sampleNote],
-  configure(input, ctx) {
+  configure(input, context) {
     emit.notice({ to: input.signal });
     emit.heartbeat();
-    emitTo(ctx.client.id).changed(sampleKey, sampleNote);
-    emitTo((c) => c.window === ctx.client.window && c.frame === "inspector").heartbeat();
+    emitTo(context.client.id).changed(sampleKey, sampleNote);
+    emitTo((client) => client.window === context.client.window && client.frame === "inspector").heartbeat();
 
     // @ts-expect-error streams cannot be emitted
     emit.scan(1);
@@ -136,14 +162,14 @@ const notesImpl = implement(Notes, ({ emit, emitTo }) => ({
   refresh() {},
   pingVoidValidated: () => sampleNote,
   checked: ({ id }) => ({ ...sampleNote, id }),
-  changed(topic, ctx, out) {
+  changed(topic, context, sink) {
     // @ts-expect-error wrong sink payload type
-    out.next(topic);
+    sink.next(topic);
     return current<Note>({
       listen: () => () => {},
       read: async () => ({ ...sampleNote, id: topic.id }),
-      out,
-      signal: ctx.signal,
+      sink,
+      signal: context.signal,
     });
   },
   async *scan({ id }) {
@@ -156,6 +182,15 @@ const notesImpl = implement(Notes, ({ emit, emitTo }) => ({
     yield sampleNote;
   },
 }));
+
+// Verify current() requires { revision: number }
+// @ts-expect-error current() requires revision: number on the snapshot type
+current<{ id: string; version: number }>({
+  listen: () => () => {},
+  read: async () => ({ id: "n1", version: 1 }),
+  sink: { next() {}, end() {}, fail() {} },
+  signal: new AbortController().signal,
+});
 
 // @ts-expect-error full implement() requires all calls and streams
 implement(Notes, () => ({}));
@@ -173,8 +208,8 @@ implement.partial(Notes, () => ({ async *changed() { yield sampleNote; } }));
 implement.partial(Notes, () => ({ async *scan() { yield "not-a-number"; } }));
 
 const backend = createBackend([notesImpl], {
-  context: async ({ auth }) => ({ token: auth.authorization ?? "" }),
-  fileUrlProvider: (p) => `app-file://local/${p}`,
+  context: async ({ authentication }) => ({ token: authentication.authorization ?? "" }),
+  fileUrlProvider: (filePath) => `app-file://local/${filePath}`,
   revokeFileUrl: () => {},
 });
 
@@ -184,7 +219,7 @@ backend.emit(Notes.notice, { to: "alice" });
 backend.emit(Notes.heartbeat);
 backend.emit(Jobs.done, { id: "123" }, undefined);
 backend.emitTo("c1", Jobs.done, { id: "123" }, undefined);
-backend.emitTo((c) => c.frame === "panel", Notes.changed, sampleKey, sampleNote);
+backend.emitTo((client) => client.frame === "panel", Notes.changed, sampleKey, sampleNote);
 
 // @ts-expect-error keyed void signal must pass explicit undefined payload arg on backend.emit
 backend.emit(Jobs.done, { id: "123" });
@@ -199,10 +234,21 @@ backend.emit(Notes.changed, sampleKey);
 // @ts-expect-error extra trailing target arg on backend.emit
 backend.emit(Notes.notice, { to: "alice" }, { to: "win-1" });
 
-// Portable WebMount (HTTP JSON-only, HTTP+NDJSON, HTTP+SSE, WS, etc.)
-const httpOnlyMount: WebMount = backend.web({ http: true, streams: false, sse: false, ws: false });
-const fullMount: WebMount = backend.web({ http: true, streams: true, sse: true, ws: true, only: [Notes] });
-// @ts-expect-error only allowlist must reject non-TargetRef values
+// Portable WebMount (HTTP JSON-only, HTTP+NDJSON, HTTP+SSE, WebSocket, etc.)
+const httpOnlyMount: WebMount = backend.web({
+  http: true,
+  streams: false,
+  sse: false,
+  webSocket: false,
+});
+const fullMount: WebMount = backend.web({
+  http: true,
+  streams: true,
+  sse: true,
+  webSocket: true,
+  only: [Notes],
+});
+// @ts-expect-error only allowlist must reject non-TargetReference values
 backend.web({ only: [42] });
 void httpOnlyMount;
 void fullMount;
@@ -212,31 +258,39 @@ void partialImpl;
 // 3. Explicit Ownership Routing & Type-Safety Regression Checks
 // ============================================================================
 
-const httpJsonOnly = httpTransport({ baseUrl: "/ipc" });
+const authenticationProvider: AuthenticationProvider = async () => ({
+  authorization: "Bearer token",
+});
+const reconnectOptions: ReconnectOptions = { initialMs: 250, maxMs: 5000 };
+
+const httpJsonOnly = httpTransport({ baseUrl: "/ipc", authentication: authenticationProvider });
 const httpJsonWithId = httpTransport({ baseUrl: "/ipc", clientId: "logical-1" });
 const httpWithStreams = httpTransport({ baseUrl: "/ipc", streams: true });
-const ws = wsTransport("wss://example.invalid/ipc/ws");
-const sse = sseTransport({ baseUrl: "/ipc" });
+const webSocket = webSocketTransport("wss://example.invalid/ipc/ws", {
+  authentication: authenticationProvider,
+  reconnect: reconnectOptions,
+});
+const sse = sseTransport({ baseUrl: "/ipc", reconnect: reconnectOptions });
 const sseGetOnly = sseTransport({ baseUrl: "/ipc", multiplex: false });
-const [p1, p2] = createMemoryPipePair();
-const pipeT = pipeTransport(p1, { label: "custom" });
-const memT = memoryTransport(backend, { signals: false, window: "main" });
-void p2;
+const [pipeA, pipeB] = createMemoryPipePair();
+const pipeT = pipeTransport(pipeA, { label: "custom" });
+const memoryT = memoryTransport(backend, { signals: false, window: "main" });
+void pipeB;
 void httpJsonWithId;
 
 const legacy = customRoutes("legacy-rest", [
-  onCall(Notes.get, async ({ id }, opts) => {
-    void opts.clientId;
-    void opts.frame;
-    void opts.frameDocId;
+  onCall(Notes.get, async ({ id }, options: DispatchOptions) => {
+    void options.clientId;
+    void options.frame;
+    void options.frameDocumentId;
     return { ...sampleNote, id };
   }),
   onStream(Notes.scan, async function* ({ id }) {
     yield id.length;
   }),
-  onSignal(Notes.notice, (_topic, listener, opts) => {
-    void opts.clientId;
-    void opts.frameDocId;
+  onSignal(Notes.notice, (_topic, listener, options: SubscriptionDispatchOptions) => {
+    void options.clientId;
+    void options.frameDocumentId;
     listener({ to: "ok" });
     return makeUnsubscribe(() => {}, Promise.resolve(), new Promise(() => {}));
   }),
@@ -258,22 +312,24 @@ via(httpJsonOnly).only("typo", {}, 17);
 via(httpJsonOnly).only(Notes);
 // @ts-expect-error non-service values must be rejected by via().calls()
 via(httpJsonOnly).calls("typo");
-// @ts-expect-error single member must be rejected by via().signals() (expects ServiceRef)
+// @ts-expect-error single member must be rejected by via().signals() (expects ServiceReference)
 via(sse).signals(Notes.changed);
 
 const client: IpcClient = createIpc({
+  authentication: authenticationProvider,
+  reconnect: reconnectOptions,
   transports: [
     legacy,
     via(httpJsonOnly).only(Notes.configure, Notes.refresh, Notes.pingVoidValidated, Notes.checked),
     via(httpWithStreams).only(Notes.feed),
     via(sse).only(Notes.changed, Notes.heartbeat),
-    via(ws).fallback(),
+    via(webSocket).fallback(),
   ],
 });
 
 void sseGetOnly;
 void pipeT;
-void memT;
+void memoryT;
 
 // ============================================================================
 // 4. Frontend Consumption, Positional Rules, Capabilities & Shell Profile
@@ -282,26 +338,37 @@ void memT;
 export async function consume(ipc: IpcClient = client) {
   await ipc.ready;
 
+  // Capabilities snapshot
+  const canCall: boolean = ipc.capabilities.calls;
+  const canSignal: boolean = ipc.capabilities.signals;
+  const canStream: boolean = ipc.capabilities.streams;
+  const transportLabels: readonly string[] = ipc.capabilities.transports;
+  void canCall;
+  void canSignal;
+  void canStream;
+  void transportLabels;
+
   // Positive capability checks
   const hasNotes: boolean = ipc.has(Notes);
   const hasGet: boolean = ipc.has(Notes.get);
   const hasShell: boolean = ipc.has(Shell.thisWindow);
 
   // Regression checks: ipc.has() MUST reject primitives and arbitrary objects!
-  // @ts-expect-error number is not a valid TargetRef
+  // @ts-expect-error number is not a valid TargetReference
   ipc.has(42);
-  // @ts-expect-error string is not a valid TargetRef
+  // @ts-expect-error string is not a valid TargetReference
   ipc.has("typo");
-  // @ts-expect-error plain object is not a valid TargetRef
+  // @ts-expect-error plain object is not a valid TargetReference
   ipc.has({});
-  // @ts-expect-error fake object missing $members is not a ServiceRef
+  // @ts-expect-error fake object missing $members is not a ServiceReference
   ipc.has({ $service: "notes" });
 
   const notes = ipc.use(Notes);
 
-  // Strict positional calls: arg 0 = payload, arg 1 = CallOpts
+  // Strict positional calls: arg 0 = payload, arg 1 = CallOptions
+  const callOptions: CallOptions = { timeoutMs: 10_000 };
   await notes.configure({ timeoutMs: 5000, signal: "SIGTERM" });
-  await notes.configure({ timeoutMs: 5000, signal: "SIGTERM" }, { timeoutMs: 10_000 });
+  await notes.configure({ timeoutMs: 5000, signal: "SIGTERM" }, callOptions);
   await notes.refresh();
   await notes.refresh(undefined, { timeoutMs: 250 });
   const got: Note = await notes.get(sampleKey);
@@ -313,9 +380,9 @@ export async function consume(ipc: IpcClient = client) {
   void allNotesTimed;
 
   // Strict positional negative checks
-  // @ts-expect-error CallOpts must NEVER be passed as arg 0 of a void-input call
+  // @ts-expect-error CallOptions must NEVER be passed as arg 0 of a void-input call
   await notes.refresh({ timeoutMs: 5000 });
-  // @ts-expect-error CallOpts must NEVER be passed as arg 0 of a call<void, Note[]>
+  // @ts-expect-error CallOptions must NEVER be passed as arg 0 of a call<void, Note[]>
   await notes.list({ timeoutMs: 5000 });
   // @ts-expect-error non-void call requires input
   await notes.get();
@@ -327,9 +394,14 @@ export async function consume(ipc: IpcClient = client) {
   notes.changed(sampleKey);
 
   // Signals: callable handle + ready + closed
-  const sub: Unsubscribe = notes.on.changed(sampleKey, (n) => n.rev.toFixed());
+  const signalOptions: SignalOptions = { onError: () => {} };
+  const sub: Unsubscribe = notes.on.changed(
+    sampleKey,
+    (note) => note.revision.toFixed(),
+    signalOptions,
+  );
   await sub.ready;
-  const subNotice = notes.on.notice((p) => p.to.toUpperCase());
+  const subNotice = notes.on.notice((payload) => payload.to.toUpperCase());
   const subBeat = notes.on.heartbeat(() => {});
   sub();
   subNotice();
@@ -343,27 +415,27 @@ export async function consume(ipc: IpcClient = client) {
   // @ts-expect-error keyed signal requires topic before callback
   notes.on.changed(() => {});
   // @ts-expect-error callback parameter must accept Note
-  notes.on.changed(sampleKey, (v: string) => v);
+  notes.on.changed(sampleKey, (value: string) => value);
   // @ts-expect-error stream is not exposed under .on
   notes.on.scan(sampleKey, () => {});
 
   // Streams
-  for await (const n of notes.scan(sampleKey, { timeoutMs: 5000 })) n.toFixed();
-  for await (const n of notes.ticks(undefined, { timeoutMs: 5000 })) n.toFixed();
-  for await (const n of notes.feed(undefined, { timeoutMs: 5000 })) n.title.trim();
+  for await (const item of notes.scan(sampleKey, { timeoutMs: 5000 })) item.toFixed();
+  for await (const item of notes.ticks(undefined, { timeoutMs: 5000 })) item.toFixed();
+  for await (const item of notes.feed(undefined, { timeoutMs: 5000 })) item.title.trim();
 
-  // @ts-expect-error CallOpts cannot be arg 0 of a void-input stream
+  // @ts-expect-error CallOptions cannot be arg 0 of a void-input stream
   notes.ticks({ timeoutMs: 5000 });
-  // @ts-expect-error CallOpts cannot be arg 0 of a void-input stream
+  // @ts-expect-error CallOptions cannot be arg 0 of a void-input stream
   notes.feed({ timeoutMs: 5000 });
   // @ts-expect-error stream returns AsyncIterable, not Promise
   const badStream: Promise<number> = notes.scan(sampleKey);
 
   // Relay allowlist type check
-  const [cPipe] = createMemoryPipePair();
-  ipc.relayPipe(cPipe, { name: "panel", only: [Notes.get, SignalsOnly] });
+  const [childPipe] = createMemoryPipePair();
+  ipc.relayPipe(childPipe, { name: "panel", only: [Notes.get, SignalsOnly] });
   // @ts-expect-error relayPipe only must reject arbitrary strings
-  ipc.relayPipe(cPipe, { name: "bad", only: ["notes.get"] });
+  ipc.relayPipe(childPipe, { name: "bad", only: ["notes.get"] });
 
   // Optional desktop Shell profile
   if (hasShell) {
@@ -371,6 +443,9 @@ export async function consume(ipc: IpcClient = client) {
     const info: WindowInfo = await shell.thisWindow();
     await shell.focusWindow({ id: info.id });
     await shell.setCloseGuard({ message: null });
+    const picked = await shell.pickFiles({ multiple: true });
+    const firstPick: FilePick | undefined = picked.files[0];
+    void firstPick?.mimeType;
     const launches = await shell.takeLaunches();
     void launches;
   }
@@ -381,7 +456,7 @@ export async function consume(ipc: IpcClient = client) {
     appId: "com.example.app",
     argv: [],
     cwd: "/",
-    onSecondLaunch: (l) => void l.argv,
+    onSecondLaunch: (launch) => void launch.argv,
   });
   handle.close();
 

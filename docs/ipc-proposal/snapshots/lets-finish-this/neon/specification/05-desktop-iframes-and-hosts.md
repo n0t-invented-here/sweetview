@@ -12,8 +12,8 @@ Every view talking to a backend is identified by a host/backend-assigned `Client
 
 1. **One logical caller (`I1`):**
    - One `IpcClient` instance represents one page or one relayed frame at one backend authority.
-   - `ctx.client.id` is its stable, opaque correlation ID for that document lifetime — identical across HTTP, SSE, and WebSocket transports bound to the same `IpcClient` (`02` §3).
-   - Each operation reports the actual `transport` that carried it (`"http"`, `"ws"`, `"native"`, `"electron"`, `"tauri"`, `"wry"`, `"qt"`, `"memory"`, etc.).
+   - `context.client.id` is its stable, opaque correlation ID for that document lifetime — identical across HTTP, SSE, and WebSocket transports bound to the same `IpcClient` (`02` §3).
+   - Each operation reports the actual `transport` label that carried it (`"http"`, `"websocket"`, `"native"`, `"electron"`, `"tauri"`, `"wry"`, `"qt"`, `"memory"`, etc.).
    - Client IDs are correlation handles only and NEVER grant permissions.
 2. **Independent physical connection lifetimes (`I2`):**
    - Each live connection (Pipe, WebSocket, Multiplexed SSE, Pure-GET SSE) and each subscription attempt has a distinct internal lifetime (`attachmentId`).
@@ -22,13 +22,13 @@ Every view talking to a backend is identified by a host/backend-assigned `Client
 3. **Host/parent provenance & frame vs document identity (`I4`):**
    - Desktop hosts assign `window` via `backend.attach(pipe, { transport, window })`. Backends MUST NEVER accept `window` from client messages.
    - Parent relays distinguish two separate values for every relayed iframe:
-     - **Stable human-readable frame name (`frame`, wire `f` / `x-ipc-frame`):** assigned by the parent (e.g. `"inspector"`), preserved across reloads of that iframe slot for predicate targeting like `emitTo((c) => c.window === "win-1" && c.frame === "inspector")`.
-     - **Unique per-document identity (`frameDocId`, wire `fd` / `x-ipc-frame-doc`):** minted fresh by the parent on EVERY attachment (including every iframe reload — never reused within the parent and never accepted from untrusted child input).
-   - Backends form the relayed logical client ID as `${rootId}:${frame}:${frameDocId}` (with `client.frame = frame`, inheriting the parent's `window` and `transport`).
-   - Because `frameDocId` changes on every reload, reloading an iframe while the parent stays open gives the replacement document a **genuinely fresh `client.id`** while retaining its stable `client.frame`:
-     - `emitTo(originalClientId)` captured by an async operation from the pre-reload document will **NEVER** mistakenly reach the replacement document!
-     - `emitTo(ctx.client.id)` from a live document reaches ONLY that exact document across split HTTP, SSE, and WebSocket transports!
-     - `emitTo((c) => c.window === "win-1" && c.frame === "inspector")` reaches whichever live document currently occupies the `"inspector"` frame!
+     - **Stable human-readable frame name (`frame`, wire `f` / `x-ipc-frame`):** assigned by the parent (e.g. `"inspector"`), preserved across reloads of that iframe slot for predicate targeting like `emitTo((client) => client.window === "win-1" && client.frame === "inspector")`.
+     - **Unique per-document identity (`frameDocumentId`, wire `fd` / `x-ipc-frame-doc`):** minted fresh by the parent on EVERY attachment (including every iframe reload — never reused within the parent and never accepted from untrusted child input).
+   - Backends form the relayed logical client ID as `${rootId}:${frame}:${frameDocumentId}` (with `client.frame = frame`, inheriting the parent's `window` and `transport`).
+   - Because `frameDocumentId` changes on every reload, reloading an iframe while the parent stays open gives the replacement document a **genuinely fresh `client.id`** while retaining its stable `client.frame`:
+     - `emitTo(originalClientId)` captured by an async operation from the pre-reload document will **NEVER** mistakenly reach the replacement document.
+     - `emitTo(context.client.id)` from a live document reaches ONLY that exact document across split HTTP, SSE, and WebSocket transports.
+     - `emitTo((client) => client.window === "win-1" && client.frame === "inspector")` reaches whichever live document currently occupies the `"inspector"` frame.
    - A parent retains its own logical identity (`id = rootId`, `frame = undefined`) regardless of relayed child traffic.
 4. **Distinct live siblings (`I5`):**
    - Simultaneously attached sibling iframes on the same parent MUST have distinct frame names.
@@ -59,39 +59,39 @@ When `createIpc` runs in a child frame (`window.parent && window.parent !== wind
    - On timeout: closes `port1` and falls through to `options.url` discovery (if configured).
 3. **Parent acceptance:**
    - **`relayIframe(iframe, { name?, origin?, only? })`:**
-     - MUST verify `event.source === iframe.contentWindow`, `event.origin === (opts.origin ?? location.origin)` (when non-empty), `event.data?.sweetipc === "connect"`, and `event.ports[0]` is a `MessagePort`.
-     - Frame name defaults to `opts.name ?? iframe.dataset?.ipcFrame ?? (iframe.name || uniqueGeneratedName)`.
+     - MUST verify `event.source === iframe.contentWindow`, `event.origin === (options.origin ?? location.origin)` (when non-empty), `event.data?.sweetipc === "connect"`, and `event.ports[0]` is a `MessagePort`.
+     - Frame name defaults to `options.name ?? iframe.dataset?.ipcFrame ?? (iframe.name || uniqueGeneratedName)`.
    - **`enableIframeBridge({ allowedOrigins? })`:**
      - `allowedOrigins` defaults to `[location.origin]`.
      - MUST verify `event.origin` is in `allowedOrigins` (when non-empty) and `event.source` matches an existing child `<iframe>` element's `contentWindow`.
-   - **Iframe reload:** If a previous relay attachment exists for that same `iframe` / `contentWindow`, parent MUST invoke the previous attachment's cleanup (aborting old ops/subs and sending `frame_close`) BEFORE attaching the new port and posting `"__sweetipc_ready__"`.
+   - **Iframe reload:** If a previous relay attachment exists for that same `iframe` / `contentWindow`, parent MUST invoke the previous attachment's cleanup (aborting old operations/subscriptions and sending `frame_close` with the retiring `(f, fd)`) BEFORE attaching the new port and posting `"__sweetipc_ready__"`.
 
 ### 2.2 Parent `relayPipe(childPipe, { name, only? })` Normative Rules
 
-1. **Handshake gating, fresh `frameDocId`, & manifest intersection:**
+1. **Handshake gating, fresh `frameDocumentId`, & manifest intersection:**
    - Ignore all frames from `childPipe` arriving before child's `hello` completes.
-   - Mint a fresh unique `frameDocId` (never reused within the parent) for each `relayPipe` attachment — AND mint a new `frameDocId` after retiring the old one if a second `hello` arrives on the same `childPipe` (reload rule).
-   - Await `parentIpc.ready`, compute child `services` by intersecting the parent's effective routes with `only` (preserving every allowed member's exact `MemberKind` — NEVER defaulting wildcard members to `"call"`!), and reply `{ t: "hello", v: 1, client: { id: "${parentId}:${name}:${frameDocId}", transport, window, frame: name }, services, caps }`.
+   - Mint a fresh unique `frameDocumentId` (never reused within the parent) for each `relayPipe` attachment — AND mint a new `frameDocumentId` after retiring the old one if a second `hello` arrives on the same `childPipe` (reload rule).
+   - Await `parentIpc.ready`, compute child `services` by intersecting the parent's effective routes with `only` (preserving every allowed member's exact `MemberKind` — NEVER defaulting wildcard members to `"call"`), and reply `{ t: "hello", v: 1, client: { id: "${parentId}:${name}:${frameDocumentId}", transport, window, frame: name }, services, caps }`.
 2. **Allowlist enforcement (`only`):**
    - Check `only` on every inbound `call`, `stream`, and `sub` (both typed and by-name).
-   - Refused ops MUST return `{ t: "err", id: frame.id, e: { code: "FORBIDDEN", message: ..., outcome: "rejected" } }` directly to the child and MUST NOT reach upstream.
+   - Refused operations MUST return `{ t: "err", id: frame.id, e: { code: "FORBIDDEN", message: ..., outcome: "rejected" } }` directly to the child and MUST NOT reach upstream.
    - A blocked child MUST NOT bypass its relay by silently establishing an alternate direct connection.
-3. **Frame & document stamping + monotonic IDs:**
-   - Ignore/overwrite any `f` or `fd` sent by the child; stamp `{ frame: name, frameDocId }` onto every upstream dispatch (`f: name, fd: frameDocId` on Pipe/WS; `x-ipc-frame: name` + `x-ipc-frame-doc: frameDocId` on HTTP, Multiplexed SSE, and Pure-GET SSE).
-   - Maintain monotonic non-reusable upstream IDs (`03` §2.3) so late replies from a retired child attachment cannot settle a replacement attachment that reuses `name`.
+3. **Frame & document stamping + composite monotonic IDs:**
+   - Ignore/overwrite any `f` or `fd` sent by the child; stamp `{ frame: name, frameDocumentId }` onto every upstream dispatch (wire `f: name, fd: frameDocumentId` on Pipe/WebSocket; `x-ipc-frame: name` + `x-ipc-frame-doc: frameDocumentId` on HTTP, Multiplexed SSE, and Pure-GET SSE).
+   - Maintain monotonic non-reusable upstream IDs and match replies, items, ends, errors, cancels, and credits by the full composite key `(attachmentId, f ?? "", fd ?? "", id)` (`03` §2.3) so late frames from a retired child attachment cannot settle a replacement attachment that reuses `name`.
 4. **Relayed `stream` backpressure & cancellation:**
-   - Maintain a bounded `32`-item credit window toward the child (`credit` refills from child resume pulling upstream).
-   - Child `cancel` MUST abort the upstream stream so the backend generator's `finally` runs.
+   - Maintain a bounded `32`-item credit window toward the child (`{ t: "credit", id, n }` refills from child resume pulling upstream).
+   - Child `{ t: "cancel", id }` MUST abort the upstream stream so the backend generator's `finally` runs.
 5. **Relayed `sub` with staged `ok` → `item` → `end` ordering:**
    - Parent MUST NOT send `{ t: "ok", id }` upon receiving child's `{ t: "sub" }`.
-   - Parent subscribes upstream via `subscribe(..., { frame: name, frameDocId })` and forwards `{ t: "ok", id }` to the child **ONLY after upstream `sub.ready` resolves** (unless child cancelled or detached).
-   - Parent MUST preserve strict FIFO order on `childPipe`: `{ t: "ok", id }` MUST ALWAYS be sent to the child **before** any `{ t: "item", id, v }` or `{ t: "end", id }` frames (avoiding microtask inversion between `sub.ready.then` and `onItem`!).
+   - Parent subscribes upstream via `subscribe(..., { frame: name, frameDocumentId })` and forwards `{ t: "ok", id }` to the child **ONLY after upstream `sub.ready` resolves** (unless child cancelled or detached).
+   - Parent MUST preserve strict FIFO order on `childPipe`: `{ t: "ok", id }` MUST ALWAYS be sent to the child **before** any `{ t: "item", id, v }` or `{ t: "end", id }` frames (avoiding microtask inversion between `sub.ready.then` and `onItem`).
    - Upstream `sub.closed` failure sends `{ t: "err", id, e }` to child; clean end sends `{ t: "end", id }`.
    - Child `cancel` stops forwarding immediately and cancels upstream.
 6. **Isolated teardown (`I6`):**
-   - Calling the disposer returned by `relayPipe`/`relayIframe`, removing an automatically bridged iframe, or closing `childPipe` MUST retire ONLY that attachment's ops/subs and call `transport.closeFrame?.(name, frameDocId)` on all parent transports (`{ t: "frame_close", f: name, fd: frameDocId }` on Pipe/WS; `POST <base>/frame-close` `{ f: name, fd: frameDocId }` with `x-ipc-conn` on multiplexed SSE).
-   - Sibling iframes, the parent window, and any replacement document occupying `name` with a newer `frameDocId` MUST continue uninterrupted.
-   - Reusing `name` for a later frame MUST NOT revive or receive messages targeted at the retired `frameDocId`.
+   - Calling the disposer returned by `relayPipe`/`relayIframe`, removing an automatically bridged iframe, or closing `childPipe` MUST retire ONLY that attachment's operations/subscriptions and call `transport.closeFrame?.(name, frameDocumentId)` on all parent transports (`{ t: "frame_close", f: name, fd: frameDocumentId }` on Pipe/WebSocket; `POST <base>/frame-close` `{ f: name, fd: frameDocumentId }` with `x-ipc-conn` on multiplexed SSE).
+   - Sibling iframes, the parent window, and any replacement document occupying `name` with a newer `frameDocumentId` MUST continue uninterrupted.
+   - Reusing `name` for a later frame MUST NOT revive or receive messages targeted at the retired `frameDocumentId`.
 
 ---
 
@@ -142,7 +142,7 @@ When a web deployment omits `Shell` from its discovered or configured manifest (
 - **`D9` — File picker (`pickFiles`):**
   - User dismissal MUST resolve with `{ cancelled: true, files: [] }` (distinct from aborting the IPC call via `AbortSignal`, which rejects `CANCELLED`).
   - Selection resolves with `{ cancelled: false, files }`. Unless `multiple === true`, MUST return at most one entry. `title` and `accept` are picker preferences.
-  - Every `FilePick` MUST carry `{ name, size, mime, url }` where `url` satisfies the Resource URL profile (`03` §5.3 Route 6, `04` §6).
+  - Every `FilePick` MUST carry `{ name, size, mimeType, url }` where `url` satisfies the Resource URL profile (`03` §5.3 Route 6, `04` §6).
 - **`D10` — File drops (`filesDropped`):**
   - Window-targeted occurrence signal. `x` and `y` MUST be CSS pixels relative to the receiving document's viewport at drop time.
   - Closing a different window MUST NOT invalidate resource URLs delivered to a surviving window.
@@ -178,7 +178,7 @@ These integration requirements apply ONLY to desktop shells hosting WebViews:
 
 1. **Pre-script injection:** Inject `window.__sweetipc__` (`Pipe | Promise<Pipe>`, declared in [`shell.d.ts`](./shell.d.ts)) into top-level WebView documents BEFORE application scripts execute.
 2. **Main-frame-only direct pipe:** Attach the direct host `Pipe` ONLY for each window's **main frame** (e.g., Electron verifies `event.senderFrame === event.sender.mainFrame`). Child iframes MUST traverse the parent's `MessageChannel` relay (§2) so frame identity and `only` allowlists cannot be bypassed.
-3. **Host-assigned `window`:** Attach each window via `backend.attach(pipe, { transport, window: winId })` using a stable host-owned `winId`.
+3. **Host-assigned `window`:** Attach each window via `backend.attach(pipe, { transport, window: windowId })` using a stable host-owned `windowId`.
 4. **Window destroy & reload cleanup:** Fire the pipe's `onClose` (or invoke the detach function returned by `backend.attach`) when a window destroys. Top-level reloads are cleaned up automatically by the backend's second-`hello` teardown rule (`03` §2.3).
 5. **Non-blocking `Range`-capable local files:** Supply `BackendOptions.fileUrlProvider` (and `revokeFileUrl`) backed either by a native custom protocol/asset handler answering `200`/`206 Range` directly from disk or by a `127.0.0.1:0` loopback HTTP Range server behind 128-bit random tokens.
 6. **App-lifetime multi-window wakeup:** When a shared backend runs on a worker thread serving `N` native windows (e.g. Sweetview), UI thread wakeup MUST be bound to application lifetime (e.g. a dedicated hidden Win32 message window or main-queue dispatch), NEVER to Window 1's handle, so closing Window 1 never stalls IPC to surviving windows.
