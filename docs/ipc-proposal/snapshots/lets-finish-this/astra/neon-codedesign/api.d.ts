@@ -123,6 +123,8 @@ export interface IpcClientOptions {
 }
 export interface RelayPipeOptions { name: string; only?: readonly TargetRef[] }
 export interface RelayIframeOptions { name?: string; origin?: string; only?: readonly TargetRef[] }
+// The DOM profile supplies a real iframe. Shared declarations also work without the DOM element library.
+export interface FrameElement { readonly contentWindow: object | null; readonly name: string }
 export interface IpcClient {
   readonly ready: Promise<void>
   readonly state: ConnectionState
@@ -134,7 +136,7 @@ export interface IpcClient {
   stream<V = unknown>(op: string, input?: unknown, opts?: CallOpts): AsyncIterable<V>
   subscribe<P = unknown>(op: string, topic: unknown, listener: (value: P) => void, opts?: SignalOpts): Unsubscribe
   relayPipe(child: Pipe, opts: RelayPipeOptions): () => void
-  relayIframe(iframe: HTMLIFrameElement, opts?: RelayIframeOptions): () => void
+  relayIframe(iframe: FrameElement, opts?: RelayIframeOptions): () => void
   enableIframeBridge(opts?: { allowedOrigins?: readonly string[] }): () => void
   close(): void
 }
@@ -208,6 +210,7 @@ export interface BackendOptions {
   onConnect?: (client: ClientInfo) => void
   onDisconnect?: (client: ClientInfo) => void
   fileUrlProvider?: (path: string, options?: FileOptions) => string
+  revokeFileUrl?: (url: string) => void
 }
 type SignalMember = BoundMember<SignalSpec<unknown, unknown>>
 export interface Backend {
@@ -229,7 +232,12 @@ export interface Pipe {
   onClose?(listener: (reason?: string) => void): void | (() => void)
   close?(reason?: string): void
 }
-export interface DispatchOpts extends CallOpts { frame?: string }
+export interface SubscriptionDispatch {
+  readonly clientId: string
+  readonly frame?: string
+  signal?: AbortSignal
+}
+export interface DispatchOpts extends CallOpts, SubscriptionDispatch {}
 export interface Transport {
   readonly label: string
   readonly capabilities: TransportCapabilities
@@ -241,7 +249,7 @@ export interface Transport {
   call?(op: string, input: unknown, opts: DispatchOpts): Promise<unknown>
   stream?(op: string, input: unknown, opts: DispatchOpts): AsyncIterable<unknown>
   subscribe?(op: string, topic: unknown, listener: (v: unknown) => void,
-             opts: { signal?: AbortSignal; frame?: string }): Unsubscribe
+             opts: SubscriptionDispatch): Unsubscribe
   closeFrame?(frame: string): void
   close?(): void
 }
@@ -269,7 +277,7 @@ export function onCall<I, O>(
 export function onSignal<T, P>(
   member: BoundMember<SignalSpec<T, P>>,
   handler: (topic: NoInfer<T>, listener: (item: NoInfer<P>) => void,
-            opts: { signal?: AbortSignal; frame?: string }) => Unsubscribe
+            opts: SubscriptionDispatch) => Unsubscribe
 ): CustomBinding
 export function customRoutes(label: string, bindings: readonly CustomBinding[]): RouteBinding
 export function makeUnsubscribe(

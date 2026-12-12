@@ -15,7 +15,10 @@ const Notes = defineService("notes", {
   changed: signal<Key, Note>(),
   notice: signal<{ to: string }>(),
   scan: stream<Key, number>(),
-  checked: call({ parse: (v: unknown) => Number(v) }, { parse: (v: unknown) => String(v) }),
+  checked: call({ parse: (v: unknown): Key => {
+    if (typeof v === "object" && v !== null && "id" in v && typeof v.id === "string") return { id: v.id }
+    throw new Error("Missing id")
+  } }, { parse: (v: unknown) => String(v) }),
 })
 
 const key = { id: "a" }
@@ -40,7 +43,7 @@ const impl = implement(Notes, ({ emit, emitTo }) => ({
     return () => {}
   },
   async *scan({ id }) { yield id.length },
-  checked: n => n.toFixed(2),
+  checked: input => input.id.toUpperCase(),
 }))
 const backend = createBackend([impl])
 backend.emit(Notes.changed, key, value)
@@ -79,7 +82,7 @@ export async function consume(ipc: IpcClient = client) {
   await notes.refresh()
   await notes.refresh(undefined, { timeoutMs: 200 })
   const n: Note = await notes.get(key)
-  const s: string = await notes.checked(1)
+  const s: string = await notes.checked(key)
   const sub: Unsubscribe = notes.on.changed(key, v => v.rev.toFixed())
   await sub.ready
   const stop = notes.on.notice(v => v.to.toUpperCase())
@@ -101,7 +104,7 @@ export async function consume(ipc: IpcClient = client) {
   await notes.checked("1")
   // @ts-expect-error a signal cannot be invoked as a method
   notes.changed(key)
-  // @ts-expect-error no key omitted for a keyed signal
+  // @ts-expect-error a keyed signal requires a topic
   notes.on.changed(() => {})
   // @ts-expect-error callback must accept a Note
   notes.on.changed(key, (v: string) => v)
