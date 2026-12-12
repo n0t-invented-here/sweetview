@@ -21,12 +21,16 @@ type FileRef = {
   mediaType: string
 }
 
-const ref = await files.describe({ documentId }, { signal })
-if (!ipc.has(Files.readRange)) return ui.showMetadata(ref)
+async function inspectTail(documentId: string, signal: AbortSignal) {
+  const ref = await files.describe({ documentId }, { signal })
+  if (!ipc.has(Files.readRange)) return ui.showMetadata(ref)
 
-const start = Math.max(0, ref.size - 65_536)
-for await (const bytes of files.read(ref, { start, endExclusive: ref.size, signal })) {
-  indexParser.push(bytes)
+  const start = Math.max(0, ref.size - 65_536)
+  const indexParser = makeIndexParser()
+  for await (const bytes of files.read(ref, { start, endExclusive: ref.size, signal })) {
+    indexParser.push(bytes)
+  }
+  return indexParser.finish()
 }
 ```
 

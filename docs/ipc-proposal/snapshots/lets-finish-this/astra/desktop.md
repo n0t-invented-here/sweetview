@@ -135,6 +135,8 @@ This baseline covers first-party panels with concrete origins. Opaque-origin thi
 
 ### A collision test
 
+The [runnable browser check](proof/README.md#two-windows-six-iframes) exercises the mapping with two top documents and six real iframes. The document replacement and native teardown cases below are the follow-up test for the C++ adapter.
+
 | Sender | Child request | Parent mapping | What the backend sees |
 | --- | --- | --- | --- |
 | A, frame 1 | `1` | A/doc4, call 31 | Window A |

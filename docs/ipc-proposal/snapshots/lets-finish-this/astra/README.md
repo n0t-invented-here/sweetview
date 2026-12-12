@@ -4,13 +4,13 @@ I'd build two things into the common IPC library. **A call returns one answer. A
 
 The smallest working app has one method and an existing JSON endpoint. It opens zero persistent connections. A desktop app can run the exact same method against a Bun Worker through C++ with zero listening ports.
 
-This is a proposal. The API names below are illustrative.
+This is a proposal. The API names below are illustrative. Two [executable checks](proof/README.md) passed against Bun in Chrome, including six simultaneous iframe clients. The native mappings are design work.
 
 | To review | Start here |
 | --- | --- |
 | The API a feature author would use | [Contract, Bun handlers, React-independent UI and two-way workflows](authoring.md) |
 | The web port | [Existing XHR, SSE-only, WS-only and mixed routes with wire examples](adapters.md) |
-| A runnable check | [One browser feature, seven real transport combinations, Bun server](proof/README.md) |
+| Runnable checks | [Seven real web transport combinations and two windows with three iframes each](proof/README.md) |
 | The native port | [Bun + C++ FFI, windows, iframes, launch forwarding, close guards and other shells](desktop.md) |
 | Files larger than RAM | [Bounded reads, media and uploads](files.md) |
 | What changed from the previous proposals | [Decisions, review findings and where to stop](decisions.md) |
@@ -73,20 +73,22 @@ A JSON-only build reads once, offers Refresh and uses the reply to update the ed
 These are alternative startup configurations. The same contract drives the client and generic Bun endpoints. `.calls` and `.signals` select by kind, `.all` selects both, and `.only` selects particular members. They expand into a table keyed by service, major version and member. An existing API can supply a handwritten binding instead.
 
 ```ts
-// Browser, no server changes required for an existing API with a mapping
-const ipc = createIpc(existingProfilesApi)
+// Pick one plan for this build.
+const existing = existingProfilesApi
 
 // Browser, new Bun API with XHR + SSE
-const ipc = createIpc([xhr("/rpc").calls(Profiles), sse("/events").signals(Profiles)])
+const web = [xhr("/rpc").calls(Profiles), sse("/events").signals(Profiles)]
 
 // Browser, one WebSocket, no HTTP JSON endpoints
-const ipc = createIpc([ws("/live").all(Profiles)])
+const socket = [ws("/live").all(Profiles)]
 
 // Packaged, no local server
-const ipc = createIpc([native().all(Profiles, Shell)])
+const desktop = [native().all(Profiles, Shell)]
 
 // Packaged, keep the hosted API and add local windows and file pickers
-const ipc = createIpc([...existingProfilesApi, native().all(Shell)])
+const hybrid = [...existing, native().all(Shell)]
+
+export const ipc = createIpc(web) // swap just this choice for the port
 ```
 
 Use **one owner per member**. A failing save never gets replayed on another route. The cheapest desktop port of a hosted product usually keeps its data where it already lives. A local product can share its TypeScript handlers between the web server and the Worker.

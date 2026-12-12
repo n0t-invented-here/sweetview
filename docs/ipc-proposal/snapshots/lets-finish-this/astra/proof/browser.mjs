@@ -148,14 +148,25 @@ async function exercise(ipc, profileId) {
 }
 
 async function run() {
+  const windowName = new URL(location.href).searchParams.get("window")
+  if (windowName) {
+    const { exercisePanels } = await import("./panels.mjs")
+    const ipc = await clientFor(["panels", "ws", "ws", "ws"])
+    try {
+      await exercisePanels(ipc.use(Profiles), windowName)
+      return { windowName }
+    } finally {
+      ipc.close()
+    }
+  }
   const passed = []
   for (const plan of plans) {
     await exercise(await clientFor(plan), plan[0])
     passed.push(plan[0])
   }
-  return passed
+  return { passed }
 }
 
-const result = await run().then(passed => ({ passed }), e => ({ error: e?.stack || String(e) }))
+const result = await run().catch(e => ({ error: e?.stack || String(e) }))
 document.querySelector("pre").textContent = JSON.stringify(result, null, 2)
 await fetch("report", { method: "POST", body: JSON.stringify(result) })

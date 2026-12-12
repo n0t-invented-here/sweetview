@@ -6,6 +6,8 @@ const trace = new Map()
 const token = "/" + crypto.randomUUID() + "/"
 const report = Promise.withResolvers()
 const hold = Promise.withResolvers()
+const panels = Bun.argv.includes("--panels")
+const results = new Set()
 let openedSockets = 0
 let liveSubscriptions = 0
 
@@ -38,7 +40,7 @@ function subscribe(via, op, key, next) {
   state.listeners.add(next)
   liveSubscriptions++
   next(state.value)
-  if (key.profileId === "SSE only") {
+  if (key.profileId === "SSE only" || (panels && state.listeners.size === 6)) {
     // Simulate a different writer. The browser has no command route here.
     call("host", "profiles/1/setEnabled", { ...key, ifRev: 7, modId: "skyui", enabled: true })
   }
@@ -46,7 +48,7 @@ function subscribe(via, op, key, next) {
 }
 
 const server = Bun.serve({
-  hostname: "127.0.0.1", port: 0,
+  hostname: "127.0.0.1", port: 0, idleTimeout: 65,
   async fetch(req, server) {
     const url = new URL(req.url)
     if (url.host !== server.url.host || !url.pathname.startsWith(token)) {
@@ -63,13 +65,19 @@ const server = Bun.serve({
     }
     if (path === "browser.mjs") return new Response(Bun.file(import.meta.dir + "/browser.mjs"),
       { headers: { "content-type": "text/javascript" } })
+    if (path === "panels.mjs") return new Response(Bun.file(import.meta.dir + "/panels.mjs"),
+      { headers: { "content-type": "text/javascript" } })
     if (path === "hold") {
       // Keep the load event pending for headless browsers that exit on page load.
       await hold.promise
       return new Response(null, { status: 204 })
     }
     if (path === "report" && req.method === "POST") {
-      report.resolve(await req.json())
+      const result = await req.json()
+      if (panels && !result.error) {
+        results.add(result.windowName)
+        if (results.has("A") && results.has("B")) report.resolve(result)
+      } else report.resolve(result)
       return new Response(null, { status: 204 })
     }
     if (path.startsWith("rpc/") && req.method === "POST") {
@@ -108,7 +116,15 @@ const server = Bun.serve({
         catch (error) { send({ t: "error", error }) }
       }
     },
-    close(ws) { for (const stop of ws.data.values()) stop() },
+    close(ws) {
+      for (const stop of ws.data.values()) stop()
+      if (panels && liveSubscriptions === 3) {
+        // After A retired, B alone must receive one more host edit.
+        call("host", "profiles/1/setEnabled", {
+          profileId: "shared", ifRev: 8, modId: "skyui", enabled: false,
+        })
+      }
+    },
   },
 })
 
@@ -123,11 +139,7 @@ const expected = {
   "all three":     "sse xhr ws ws",
 }
 
-console.log(new URL(token, server.url).href)
-const timeout = setTimeout(() => report.resolve({ error: "Browser did not finish in 60 seconds" }), 60_000)
-try {
-  const result = await report.promise
-  if (result.error) throw new Error(result.error)
+function checkWebRoutes(result) {
   assert.deepEqual(result.passed, Object.keys(expected))
   for (const [name, routes] of Object.entries(expected)) {
     const actual = trace.get(name).map(entry => entry.split(" ")[0]).join(" ")
@@ -135,10 +147,35 @@ try {
     console.log("PASS", name.padEnd(16), actual)
   }
   assert.equal(openedSockets, 4)
+}
+
+function checkPanels() {
+  assert.equal(openedSockets, 2)
+  for (const name of ["A", "B"]) {
+    for (const i of [1, 2, 3]) {
+      assert.deepEqual(trace.get(name + i), ["ws profiles/1/get"])
+    }
+  }
+  assert.deepEqual(trace.get("shared"), [
+    ...Array(6).fill("ws profiles/1/changed"),
+    "host profiles/1/setEnabled", "host profiles/1/setEnabled", "ws profiles/1/get",
+  ])
+  console.log("PASS 2 top documents, 6 child ports, B updated and read after A disconnected")
+}
+
+for (const suffix of panels ? ["?window=A", "?window=B"] : [""]) {
+  console.log(new URL(token + suffix, server.url).href)
+}
+const timeout = setTimeout(() => report.resolve({ error: "Browser did not finish in 60 seconds" }), 60_000)
+try {
+  const result = await report.promise
+  if (result.error) throw new Error(result.error)
+  if (panels) checkPanels()
+  else checkWebRoutes(result)
   // Browser disconnect reaches the server asynchronously.
   for (let i = 0; i < 100 && liveSubscriptions; i++) await Bun.sleep(10)
   assert.equal(liveSubscriptions, 0, "subscription leak")
-  console.log("PASS 4 sockets total, all subscriptions released")
+  console.log("PASS", openedSockets, "sockets total, all subscriptions released")
 } finally {
   clearTimeout(timeout)
   hold.resolve()
