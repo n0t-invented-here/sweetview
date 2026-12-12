@@ -353,7 +353,7 @@ export function createBackend(impls: Implementation[], hooks: { onConnect?(clien
           const body = new ReadableStream<Uint8Array>({
             start(ctrl) {
               const write = (f: object) => ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(f)}\n\n`));
-              write({ t: "hello", ipc: 1, client });
+              write({ t: "hello", ipc: 1, client, services: visible(scope) }); // an SSE-only page learns which events exist
               leave = join(client, (e, p) => write({ t: "event", e, p }), scope);
             },
             cancel: () => leave(),
@@ -603,7 +603,7 @@ export function sse(base: string): Transport {
       const res = await fetch(`${base}/events?client=${io.clientId}`, { signal: stop.signal, headers: { accept: "text/event-stream" } });
       if (!res.ok || !res.body) throw new IpcError("DISCONNECTED", `no event stream at ${base}/events (HTTP ${res.status})`);
       const frames = (async function* () {
-        for await (const line of lines(res.body as ReadableStream<Uint8Array>)) if (line.startsWith("data: ")) yield JSON.parse(line.slice(6)) as { t: string; e?: string; p?: unknown; client?: Client };
+        for await (const line of lines(res.body as ReadableStream<Uint8Array>)) if (line.startsWith("data: ")) yield JSON.parse(line.slice(6)) as { t: string; e?: string; p?: unknown; client?: Client; services?: Services };
       })();
       const hello = await frames.next();
       void (async () => {
@@ -612,7 +612,7 @@ export function sse(base: string): Transport {
         } catch {}
         io.onState("closed"); // a real client reconnects with backoff here
       })();
-      return { client: hello.value?.client };
+      return { client: hello.value?.client, services: hello.value?.services };
     },
     close: () => stop.abort(),
   };
@@ -670,7 +670,7 @@ export function createIpc(options: { transport: TransportSource }) {
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   const watchers = new Set<(state: State) => void>();
   let state: State = "connecting";
-  let services: Services = {};
+  const servedBy = new Map<Transport, Services>(); // what each transport said its end serves
   let me: Client | undefined;
   let all: Transport[] = [];
   let carrier: { call?: Transport; stream?: Transport; event?: Transport } = {};
@@ -685,10 +685,11 @@ export function createIpc(options: { transport: TransportSource }) {
   const ready = (async () => {
     const source = typeof options.transport === "function" ? await options.transport() : options.transport;
     all = [source].flat();
-    for (const hello of await Promise.all(all.map((t) => t.connect(io)))) {
-      for (const [svc, members] of Object.entries(hello.services ?? {})) services[svc] = { ...services[svc], ...members };
+    const hellos = await Promise.all(all.map((t) => t.connect(io)));
+    hellos.forEach((hello, i) => {
+      servedBy.set(all[i] as Transport, hello.services ?? {});
       me ??= hello.client;
-    }
+    });
     // The whole composition rule: the first transport that can carry a kind carries it.
     carrier = { call: all.find((t) => t.call), stream: all.find((t) => t.stream), event: all.find((t) => t.events) };
     setState("open");
@@ -698,7 +699,8 @@ export function createIpc(options: { transport: TransportSource }) {
   const transportName = () => all.map((t) => t.label).join("+") || "nothing";
   const usable = (id: string, kind: Kind) => {
     const dot = id.indexOf(".");
-    return services[id.slice(0, dot)]?.[id.slice(dot + 1)] === kind && !!carrier[kind];
+    const via = carrier[kind]; // a member is usable when the transport that would carry it says it is served
+    return !!via && servedBy.get(via)?.[id.slice(0, dot)]?.[id.slice(dot + 1)] === kind;
   };
   const refuse = (id: string) => new IpcError("UNSUPPORTED", `${id} is not available over ${transportName()}`);
   const bounded = (o: CallOptions) => (o.timeout ? AbortSignal.any([...(o.signal ? [o.signal] : []), AbortSignal.timeout(o.timeout)]) : o.signal);
@@ -777,10 +779,10 @@ export function createIpc(options: { transport: TransportSource }) {
           stop();
           await ready;
           const shown: Services = {};
-          for (const [svc, members] of Object.entries(services)) {
+          for (const [svc, members] of [...servedBy.values()].flatMap((s) => Object.entries(s))) {
             for (const [name, kind] of Object.entries(members)) {
               const id = `${svc}.${name}`;
-              if (!inScope(o.only, id) || !carrier[kind]) continue;
+              if (!inScope(o.only, id) || !usable(id, kind) || shown[svc]?.[name]) continue;
               (shown[svc] ??= {})[name] = kind;
               if (kind === "event") offs.push(on(id, (p) => post({ t: "event", e: id, p })));
             }
@@ -958,6 +960,7 @@ async function frontend(ipc: Ipc, anotherWindowAdds: () => Promise<unknown>) {
     transport: ipc.caps.transport,
     "calls/streams/events": [ipc.caps.calls, ipc.caps.streams, ipc.caps.events].map((b) => (b ? "yes" : "no")).join("/"),
     "has(add)": ipc.has(Todos.add),
+    "has(changed)": ipc.has(Todos.changed),
     export: pcts.join(",") || "-",
     "events seen": seen.length,
     "nudged (to me only)": nudges,
@@ -1004,18 +1007,18 @@ const expect = (row: string, got: unknown, want: unknown) => {
 const pick = (row: string) => {
   const r = table[row];
   if (!r) throw new Error(`no row ${row}`);
-  return [r["calls/streams/events"], r.export, r["events seen"], r["nudged (to me only)"], r["stream cancelled"], r.error, r["seen as"], r["shell.windows"], r.pickFile];
+  return [r["has(changed)"], r["calls/streams/events"], r.export, r["events seen"], r["nudged (to me only)"], r["stream cancelled"], r.error, r["seen as"], r["shell.windows"], r.pickFile];
 };
-const live = ["yes/yes/yes", "0,50,100", 2, 1, true, "EMPTY_TEXT"];
-expect("1", pick("1 plain HTTP"), ["yes/yes/no", "0,50,100", 0, 0, true, "EMPTY_TEXT", "http", "-", "UNSUPPORTED"]);
-expect("2", pick("2 SSE only"), ["no/no/yes", "-", 1, 0, "-", "-", "http", "-", "UNSUPPORTED"]);
+const live = [true, "yes/yes/yes", "0,50,100", 2, 1, true, "EMPTY_TEXT"];
+expect("1", pick("1 plain HTTP"), [false, "yes/yes/no", "0,50,100", 0, 0, true, "EMPTY_TEXT", "http", "-", "UNSUPPORTED"]);
+expect("2", pick("2 SSE only"), [true, "no/no/yes", "-", 1, 0, "-", "-", "http", "-", "UNSUPPORTED"]);
 expect("3", pick("3 HTTP + SSE"), [...live, "http", "-", "UNSUPPORTED"]);
 expect("4", pick("4 WebSocket"), [...live, "ws", "-", "UNSUPPORTED"]);
 expect("5", pick("5 HTTP calls, WS events"), [...live, "http", "-", "UNSUPPORTED"]);
 expect("6", pick("6 native window"), [...live, "native:main", "second,main", "UNSUPPORTED"]);
 expect("7", pick("7 iframe in that window"), [...live, "native:main:sidebar", "-", "UNSUPPORTED"]);
-expect("8", pick("8 existing REST API"), ["yes/no/no", "-", 0, 0, "-", "none", "-", "-", "UNSUPPORTED"]);
-expect("9", pick("9 existing REST + SSE"), ["yes/no/yes", "-", 1, 0, "-", "none", "http", "-", "UNSUPPORTED"]);
+expect("8", pick("8 existing REST API"), [false, "yes/no/no", "-", 0, 0, "-", "none", "-", "-", "UNSUPPORTED"]);
+expect("9", pick("9 existing REST + SSE"), [true, "yes/no/yes", "-", 1, 0, "-", "none", "http", "-", "UNSUPPORTED"]);
 
 for (const ipc of opened) ipc.close();
 await server.stop(true);
