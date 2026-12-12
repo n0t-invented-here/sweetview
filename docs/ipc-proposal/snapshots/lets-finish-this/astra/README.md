@@ -4,7 +4,15 @@ I'd build two things into the common IPC library. **A call returns one answer. A
 
 The smallest working app has one method and an existing JSON endpoint. It opens zero persistent connections. A desktop app can run the exact same method against a Bun Worker through C++ with zero listening ports.
 
-This is a proposal. The API names below are illustrative. The [authoring guide](authoring.md) follows one feature through its TypeScript contract, Bun handlers, UI and failure cases.
+This is a proposal. The API names below are illustrative.
+
+| To review | Start here |
+| --- | --- |
+| The API a feature author would use | [Contract, Bun handlers, React-independent UI and two-way workflows](authoring.md) |
+| The web port | [Existing XHR, SSE-only, WS-only and mixed routes with wire examples](adapters.md) |
+| The native port | [Bun + C++ FFI, windows, iframes, launch forwarding, close guards and other shells](desktop.md) |
+| Files larger than RAM | [Bounded reads, media and uploads](files.md) |
+| What changed from the previous proposals | [Decisions, review findings and where to stop](decisions.md) |
 
 ## The code I'd want in app number eleven
 
@@ -65,7 +73,7 @@ These are alternative startup configurations. The same contract drives the clien
 
 ```ts
 // Browser, no server changes required for an existing API with a mapping
-const ipc = createIpc([existingProfilesApi])
+const ipc = createIpc(existingProfilesApi)
 
 // Browser, new Bun API with XHR + SSE
 const ipc = createIpc([xhr("/rpc").calls(Profiles), sse("/events").signals(Profiles)])
@@ -77,7 +85,7 @@ const ipc = createIpc([ws("/live").all(Profiles)])
 const ipc = createIpc([native().all(Profiles, Shell)])
 
 // Packaged, keep the hosted API and add local windows and file pickers
-const ipc = createIpc([existingProfilesApi, native().all(Shell)])
+const ipc = createIpc([...existingProfilesApi, native().all(Shell)])
 ```
 
 Use **one owner per member**. A failing save never gets replayed on another route. The cheapest desktop port of a hosted product usually keeps its data where it already lives. A local product can share its TypeScript handlers between the web server and the Worker.
