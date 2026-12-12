@@ -118,9 +118,9 @@ function openWindow(id: string, query: string) {
 
 const loop = runEventLoop(); // the OS loop on a Bun timer: Bun's own loop stays alive on this thread, so the backend can live here
 const names = (w: string, panels: string[]) => [w, ...panels.map((p) => `${w}-${p}`)];
-const pick = (r: Row | undefined) => (r ? [r.transport, r["calls/signals"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.pickFile, r.range] : "no row");
+const pick = (r: Row | undefined) => (r ? [r.transport, r["call/stream/signal"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.pickFile, r.range] : "no row");
 const file = `206, 10 of ${bigSize} bytes, first is 2`;
-const live = ["yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
+const live = ["yes/yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
 const check = (who: string[]) => {
   for (const w of who) {
     const [win, frame] = w.split("-") as [string, string | undefined];

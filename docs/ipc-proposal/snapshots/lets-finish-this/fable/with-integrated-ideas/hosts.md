@@ -14,7 +14,7 @@ interface Pipe {
 The page's end is put at `window.__ipc__` before the page's own code runs (a
 `Pipe`, or a `Promise` of one). The backend's end goes to
 `backend.attach(pipe, { transport, window, files })`. Everything else (calls,
-signals, capabilities, errors, iframes) is the shared library on top,
+signals, streams, capabilities, errors, iframes) is the shared library on top,
 identical on every host.
 
 | Host | Page to host | Host to page | Window id | Status |
@@ -81,7 +81,7 @@ What the run showed, on Windows with WebView2:
 |---|---|
 | N windows, one backend | Two windows and their six iframes all followed one shared profile and saw the same edit. The backend held exactly two clients, one per window. |
 | The backend knows which window and which iframe asked | `ctx.client` was `native:w1` for a top document and `native:w1:a` for its iframe `a`. |
-| A reload needs no native hook | Navigating a window to a new document made the page say `hello` again; the backend dropped the old document and its subscriptions, and the new one ran clean. |
+| A reload needs no native hook | Navigating a window to a new document made the page say `hello` again; the backend dropped the old document with its listeners and streams, and the new one ran clean. |
 | Closing one window leaves the others working | After `w1` was destroyed, `w2` navigated, relayed for an iframe and ran everything again. |
 | Iframes need nothing native | Each iframe connected through its parent page; the bridge is installed in the top document only. |
 | A big file reaches the page | A page at `http://webview.localhost` read bytes 2 to 11 of a 1 MiB file from the loopback file URL: `206`, ten bytes, the right ones. |
@@ -133,20 +133,24 @@ whoever writes the real Bun carrier:
   that way. The events route now exempts its own request with
   `server.timeout(req, 0)` and still writes a `: ping` comment every 15 s for
   proxies in between.
-- **One stream per page.** Every subscription of a page, and of the iframes
-  it relays for, rides that page's single event stream; subscribing is a
-  `POST`. A browser allows about six HTTP/1.1 connections per origin across
-  all tabs, so one stream per subscription would run out quickly. One per
-  page still means the seventh tab waits, which is the practical reason a
+- **One event stream per page.** Every signal a page listens to, and those of
+  the iframes it relays for, ride that page's single event stream; listening
+  is a `POST`. A browser allows about six HTTP/1.1 connections per origin
+  across all tabs, so one event stream per signal would run out quickly. One
+  per page still means the seventh tab waits, and each stream that is running
+  over HTTP holds a connection of its own. That is the practical reason a
   page prefers the WebSocket when the server mounts it.
+- **A stream over HTTP is paced by the socket.** The response body is written
+  from a `ReadableStream` whose `pull` asks the handler's generator for the
+  next item, so a reader that stops reading stops the generator. On a
+  WebSocket the same job is done by the `pull` frame
+  ([wire.md](wire.md#rules), rule 5).
 - **The page reads the stream with `fetch`**, not `EventSource`, so `auth()`
   headers work and the reconnect loop is the WebSocket's. The format is
   standard SSE; `curl -N` reads it.
-- Not in the sketch: waiting for Bun's `drain` before taking the next value
-  from a generator when a socket is backed up; an `origins` allow-list for
-  pages on another origin (the default should be the page's own origin, as
-  `wsHost` does today, because browsers do not apply the same-origin rule to
-  WebSockets).
+- Not in the sketch: an `origins` allow-list for pages on another origin
+  (the default should be the page's own origin, as `wsHost` does today,
+  because browsers do not apply the same-origin rule to WebSockets).
 
 ## An iframe
 
@@ -169,13 +173,15 @@ window.addEventListener("message", (event) => {
 });
 ```
 
-The relay answers the child as a backend would, and re-issues each call and
-each subscription through the parent's own client, tagged with the frame's
+The relay answers the child as a backend would, and re-issues each call,
+stream and listener through the parent's own client, tagged with the frame's
 name. So:
 
 - the backend, the wire and every host are unaware of iframes;
 - it works over whatever the parent has, including plain HTTP;
 - a window's iframes add no connections;
+- a stream's pacing holds end to end: the relay reads the parent's stream
+  only as fast as the child has room;
 - a child can relay for children of its own.
 
 ## Big files on the desktop
@@ -324,7 +330,7 @@ stay available beside it.
 |---|---|
 | **Run, in real WebView2 windows on Windows** | The sweetview bridge, two windows, six iframes, navigation, closing a window, a ranged file read from the loopback server. |
 | **Run, in headless Edge** | Plain HTTP, an event stream alone, HTTP + an event stream, a WebSocket, HTTP calls with WebSocket signals; two windows with three real iframes each. |
-| **Run, in Bun** | The same five, an in-memory pipe, a relayed iframe, a hand-wrapped REST API with and without an event stream, a dropped WebSocket, the auth hook. |
+| **Run, in Bun** | The same five, an in-memory pipe, a relayed iframe, a hand-wrapped REST API with and without an event stream, a dropped WebSocket, the auth hook, and a million-item stream read slowly over a WebSocket, a pipe and a relayed iframe. |
 | **Not run: macOS** | The same proof should run there unchanged (`WKWebView`, the `webview://localhost` origin). The one thing to watch is the page loading `http://127.0.0.1` file URLs from that origin. |
 | **Not run: layouts B and C** | The backend in a Worker. The bridge code is the same; the thread hop is the shell's existing machinery. |
 | **Not run: Electron, Tauri, wry, Qt** | Written from their documentation. Each is one pipe. |

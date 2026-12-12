@@ -6,7 +6,7 @@ browser, and in real desktop windows.
 
 | File | What it is |
 |---|---|
-| [ipc.ts](ipc.ts) | The library as a sketch: both ends, every web carrier, the iframe relay. About 1,100 lines, no dependencies, Web APIs only. |
+| [ipc.ts](ipc.ts) | The library as a sketch: both ends, every web carrier, the iframe relay. About 1,200 lines, no dependencies, Web APIs only. |
 | [app.ts](app.ts) | The demo app: a mod manager's profile editor. One contract, one backend, and **one frontend function that never names a transport**. |
 | [page.ts](page.ts) | What a real page runs: that frontend function, in a top document and in each iframe. |
 | [run.ts](run.ts), [browser.ts](browser.ts), [native.ts](native.ts) | The three runners. |
@@ -25,17 +25,17 @@ bun docs/ipc-proposal/snapshots/lets-finish-this/fable/with-integrated-ideas/pro
 Real sockets on a loopback port the OS picks. One backend, mounted three
 ways; the same frontend function against each.
 
-| Row | Reached by | call / signal | Followed revisions | Stale write | Bad input | Sent to caller only | A finite run | Backend saw |
+| Row | Reached by | call / stream / signal | Followed revisions | Stale write | Bad input | Sent to caller only | A stream, start to end | Backend saw |
 |---|---|---|---|---|---|---|---|---|
-| 1 | plain HTTP | yes / no | 1, then 3 on asking again | `CONFLICT` | `BAD_INPUT` | | | `http` |
-| 2 | an event stream alone | no / yes | 1, 2 | | | | 0, 50, 100 | `http` |
-| 3 | HTTP + an event stream | yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `http` |
-| 4 | a WebSocket | yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `ws` |
-| 5 | HTTP calls + WebSocket signals | yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `http` |
-| 6 | a desktop window's pipe | yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `native`, window `main` |
-| 7 | an iframe relayed through that window | yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `native`, window `main`, frame `sidebar` |
-| 8 | an old REST API wrapped by hand | yes / no | 1, then 3 | `CONFLICT` | | | | |
-| 9 | that API + an event stream | yes / yes | 1, 2, 3 | `CONFLICT` | | | 0, 50, 100 | `http` |
+| 1 | plain HTTP | yes / yes / no | 1, then 3 on asking again | `CONFLICT` | `BAD_INPUT` | | 0, 50, 100 | `http` |
+| 2 | an event stream alone | no / no / yes | 1, 2 | | | | | `http` |
+| 3 | HTTP + an event stream | yes / yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `http` |
+| 4 | a WebSocket | yes / yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `ws` |
+| 5 | HTTP calls + WebSocket signals | yes / yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `http` |
+| 6 | a desktop window's pipe | yes / yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `native`, window `main` |
+| 7 | an iframe relayed through that window | yes / yes / yes | 1, 2, 3 | `CONFLICT` | `BAD_INPUT` | 1 | 0, 50, 100 | `native`, window `main`, frame `sidebar` |
+| 8 | an old REST API wrapped by hand | yes / no / no | 1, then 3 | `CONFLICT` | | | | |
+| 9 | that API + an event stream | yes / no / yes | 1, 2, 3 | `CONFLICT` | | | | `http` |
 
 How to read it:
 
@@ -44,6 +44,8 @@ How to read it:
   signals the page hears all three. Without them (rows 1 and 8) it reads
   once and reads again, and that is the same frontend function taking its
   `ipc.has()` branch.
+- **Row 1** is plain HTTP and nothing else: calls and a stream work, signals
+  are simply not there.
 - **Row 2** has no calls at all and still shows the profile, because the
   signal's first value is the current state.
 - **Row 3** is worth a second look: a call over HTTP and a signal over the
@@ -51,20 +53,21 @@ How to read it:
   only" arrives.
 - **Rows 8 and 9**: the old server is untouched. Row 9 adds live updates to it
   without changing it.
-- Also checked: in every row with signals, a second subscription with another
-  key heard only its own first value; in rows 3 to 7, leaving a `watch` loop
-  early stopped the backend's generator; in every row, a member the backend
-  does not serve failed with `UNSUPPORTED` before anything was sent; and in
-  rows 1 and 3 to 7, a ranged read of a 1 MiB file by URL returned `206` and
-  the right ten bytes.
+- Also checked: in every row with signals, a second listener with another key
+  heard only its own first value; in rows 1 and 3 to 7, leaving a stream's
+  loop early stopped the backend's generator; in every row, a member the
+  backend does not serve failed with `UNSUPPORTED` before anything was sent;
+  and in rows 1 and 3 to 7, a ranged read of a 1 MiB file by URL returned
+  `206` and the right ten bytes.
 
-Then three behaviours on their own:
+Then four behaviours on their own:
 
 | | Observed |
 |---|---|
-| **10. The server drops the WebSocket mid-run** | The `watch` run threw `DISCONNECTED`. A call made during the gap failed with `OFFLINE` and was not sent. State went `reconnecting → open`. The `on` subscription heard `1, 1, 2`: the profile, the profile again after it subscribed itself again, then the next edit. |
+| **10. The server drops the WebSocket mid-run** | The stream that was in flight threw `DISCONNECTED` and was not started again. A call made during the gap failed with `OFFLINE` and was not sent. State went `reconnecting → open`. The `on` listener heard `1, 1, 2`: the profile, the profile again after it listened again by itself, then the next edit. |
 | **11. The `context()` hook** | With the token, `ctx.user` reached the handler over a WebSocket, over HTTP and in memory. Without it, the WebSocket and the HTTP call were both refused with `UNAUTHENTICATED`. |
-| **12. A capability switched off in a test** | The same backend in memory with signals off: `has(get)` true, `has(changed)` false. |
+| **12. A capability switched off in a test** | The same backend in memory with signals off: `has(get)` and `has(progress)` true, `has(changed)` false. |
+| **13. A slow reader holds a fast stream back** | A stream able to produce a million items was read slowly. The backend never got more than 60 items ahead of the reader over a WebSocket or a window's pipe (the window is 64), and 92 ahead through a relayed iframe (two hops, 128). |
 
 ## 2. A real browser
 
@@ -89,7 +92,7 @@ Starts headless Edge or Chrome three times with throwaway profiles
 | B's iframes `a`, `b`, `c` | `frame` | `ws`, frame `a` / `b` / `c` | as row 4, through B's one socket |
 
 All eight documents also follow one shared profile. The runner edits it once
-all eight have subscribed, and every one of them sees `1, 2`.
+all eight are listening, and every one of them sees `1, 2`.
 
 The script ends the browser processes it started and removes their profile
 folders.
@@ -107,7 +110,7 @@ process; the IPC has no listening port.
 
 | Step | Observed (Windows, WebView2) |
 |---|---|
-| Two windows, three iframes each | All eight documents ran the full frontend function with the same results as row 6 and row 7. The backend saw `native:w1`, `native:w1:a`, … and held two clients, one per window. All eight saw the shared profile's edit. |
+| Two windows, three iframes each | All eight documents ran the full frontend function (calls, a stream, signals) with the same results as row 6 and row 7. The backend saw `native:w1`, `native:w1:a`, … and held two clients, one per window. All eight saw the shared profile's edit. |
 | A window navigated to a new document | The page said `hello` again on the same bridge. The backend dropped the old document; the new one, and a new iframe in it, ran clean. No native "navigated" hook is used. |
 | A window closed | The other window navigated, relayed for an iframe and ran everything again. |
 | A big file | A page at `http://webview.localhost` read bytes 2 to 11 of a 1 MiB file from the loopback file URL: `206`, the right ten bytes. |
@@ -127,11 +130,17 @@ socket elsewhere) and exits; the first receives both. No C++, no TCP port.
 ## 5. Types
 
 [types.ts](types.ts) is type-checked, not run (its header has the command).
-Fourteen `@ts-expect-error` lines are mistakes the contract catches: a wrong
-input, a missing input, a wrong result type, a keyed signal without its key,
-a wrong key, a wrong listener, a missing handler, a handler returning the
-wrong type, an emit with the wrong value or the wrong arity. If any of them
-stopped being an error, the type check would fail.
+Eighteen `@ts-expect-error` lines are mistakes the contract catches. Among
+them: a wrong input, a missing input, a wrong result type, a keyed signal
+without its key, a missing handler, an emit with the wrong value, and the
+three that keep the lifetimes apart:
+
+- **a stream cannot be listened to with `on`**, so a dropped connection can
+  never start a run again;
+- a stream cannot be emitted to;
+- a signal cannot be fed by a generator.
+
+If any of the eighteen stopped being an error, the type check would fail.
 
 ## What these do not prove
 
@@ -145,5 +154,4 @@ stopped being an error, the type check would fail.
 
 What the sketch leaves out, described in the guides: returning the existing
 client when `createIpc()` is called twice inside a shell, `ipc.reconnect()`,
-an `origins` allow-list, waiting for a WebSocket's `drain`, and the `Shell`
-service itself.
+an `origins` allow-list, and the `Shell` service itself.

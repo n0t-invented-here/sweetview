@@ -17,6 +17,7 @@ not in that file, it says so.
 3. **State lives in the backend.** A signal tells pages about it; a page that
    was not listening must still be able to ask.
 4. **A signal that reports state starts with the state.** Give it a `first`.
+   **Work done for one caller is a stream**, not a signal.
 5. **Bytes are a URL, not a message.**
 6. **Throw `IpcError` with your own code** for anything the page should react
    to. Anything else that is thrown reaches the page as `INTERNAL`.
@@ -25,7 +26,7 @@ not in that file, it says so.
 
 ```ts
 // shared/profiles.ts: imported by the page and by the backend
-import { call, defineService, signal } from "@n1h/ipc";
+import { call, defineService, signal, stream } from "@n1h/ipc";
 
 export type Profile = { profileId: string; rev: number; enabled: string[] };
 type Key = { profileId: string };
@@ -38,19 +39,24 @@ export const Profiles = defineService("profiles", {
   setEnabled: call<Edit, Profile>(),
   /** The current profile first, then every newer one. Revisions only go up. */
   changed:    signal<Key, Profile>(),
+  /** Checks every mod of the profile, reporting as it goes. For the caller only; stops when the caller leaves. */
+  scan:       stream<Key, { pct: number }>(),
 });
 ```
 
-| Kind | What it is | Use it for |
-|---|---|---|
-| `call<In, Out>()` | The page asks, the backend answers once. | Almost everything. |
-| `signal<Key, Value>()` | The backend tells the pages that subscribed with that key. `signal<void, Value>()` has no key. | State that changes, things that happen, progress of a job. |
+Pick the kind by what happens when the page leaves:
+
+| Kind | What it is | When the page leaves | Use it for |
+|---|---|---|---|
+| `call<In, Out>()` | The page asks, the backend answers once. | It stops waiting. The effect may already have happened. | Almost everything. |
+| `signal<Key, Value>()` | The backend tells the pages listening with that key. `signal<void, Value>()` has no key. | It stops listening. The thing goes on, for others and for itself later. | State that changes, things that happen, the status of a job. |
+| `stream<In, Item>()` | The page asks, the backend answers many times, to that page only. | The work stops. | A scan, a log tail, tokens from a model. |
 
 - The types cost nothing at run time: `call<In, Out>()` is a marker object.
   No code generation, no schema library, no build step.
 - An input and a key are one object, or `void`. A value is anything JSON can
   carry. Use strings for ids, plain numbers for revisions.
-- A member cannot be named `on` or `watch`: the page side uses those.
+- A member cannot be named `on`: the page side uses it.
 - Services are independent. An app has as many as it has features, and a
   package can ship its own.
 - **Write the sentence the types cannot say**, as the comments above do: what
@@ -95,13 +101,23 @@ export const profiles = implement(Profiles, ({ emit }) => ({
     return saved;
   },
 
-  changed: { first: ({ profileId }) => repo.read(profileId) }, // a new follower starts from the current state
+  changed: { first: ({ profileId }) => repo.read(profileId) }, // a new listener starts from the current state
+
+  async *scan({ profileId }, ctx) {
+    const scanner = mods.openScanner(profileId);
+    try {
+      for await (const pct of scanner.run(ctx.signal)) yield { pct };
+    } finally {
+      scanner.close();                                       // runs when the page leaves the loop, aborts, or goes away
+    }
+  },
 }));
 ```
 
-- `implement` requires every call of the contract; forgetting one is a
-  compile error.
-- Handlers may be sync or async.
+- `implement` requires every call and every stream of the contract;
+  forgetting one is a compile error.
+- A call handler may be sync or async. A stream handler is an async
+  generator.
 
 `ctx`:
 
@@ -111,40 +127,28 @@ export const profiles = implement(Profiles, ({ emit }) => ({
 | `ctx.client.window` | The shell's id for the window that asked. Set by the host, never by the page. |
 | `ctx.client.frame` | The name of the iframe that asked, when a page relays for one. |
 | `ctx.client.transport` | `"http"`, `"ws"`, `"native"`, … For logs, not for branching. |
-| `ctx.signal` | Aborts when the page cancels, unsubscribes, times out or goes away. Pass it to anything slow. |
+| `ctx.signal` | Aborts when the page cancels, stops listening, leaves a stream, times out or goes away. Pass it to anything slow. |
 | `ctx.request` | The HTTP request, when there is one. An escape hatch. |
 | `ctx.fileUrl(path)` | A URL the calling page can load ([big files](#big-files-a-url-not-a-message)). |
 | your own fields | Whatever your `context()` hook returned ([who is calling](#who-is-calling)). |
 
-## 3. Signals: three ways to feed one
+## 3. Signals and streams
 
-A signal is one kind on the wire and in the page. On the backend you pick how
-its values are produced, per signal:
+### A signal is fed by `emit`
 
 ```ts
 implement(Jobs, ({ emit, emitTo }) => ({
-  // 1. Nothing at all: values come from `emit`, to whoever is subscribed with that key.
-  //    (no entry needed)
+  start({ profileId }) {
+    const job = jobs.start(profileId, (status) => emit.status({ jobId: job.id }, status)); // every listener of that job
+    return { jobId: job.id };
+  },
 
-  // 2. `first`: the same, and a new subscriber first gets the current state.
-  //    Throwing here refuses the subscription: this is also where you authorize it.
+  // Optional, per signal: what a new listener gets first. This is also where you refuse one.
   status: {
     first({ jobId }, ctx) {
       if (!canSee(ctx.user, jobId)) throw new IpcError("FORBIDDEN");
-      return jobs.status(jobId);
+      return jobs.status(jobId);          // the current status, "done" included
     },
-  },
-
-  // 3. A generator: every subscriber gets its own run. It ends when the generator returns,
-  //    and when the page stops listening the generator is closed and its `finally` runs.
-  //    (`emit` does nothing for a signal fed this way: its values are the generator's.)
-  async *tail({ jobId }, ctx) {
-    const reader = jobs.openLog(jobId);
-    try {
-      for await (const line of reader.lines(ctx.signal)) yield line;
-    } finally {
-      reader.close();
-    }
   },
 }));
 ```
@@ -170,32 +174,54 @@ backend.clients; // every page connected right now: [{ id, transport, window? },
 
 What the library guarantees:
 
-- **Only subscribers hear a signal.** Nothing is broadcast to pages that did
-  not ask, so an `emit` on a server with many users reaches the followers of
+- **Only listeners hear a signal.** Nothing is broadcast to pages that did
+  not ask, so an `emit` on a server with many users reaches the listeners of
   that key and nobody else.
-- **Subscribe, then read.** A subscriber is registered before `first` runs,
-  and anything emitted while `first` is still reading is delivered right
-  after it. There is no gap between "the state I read" and "the changes I
-  hear".
+- **Listen, then read.** A listener is registered before `first` runs, and
+  anything emitted while `first` is still reading is delivered right after
+  it. There is no gap between "the state I read" and "the changes I hear".
 - **Keys match by value**, whatever the property order.
 - **Nothing is replayed.** A page that was away hears nothing from that time;
-  when it subscribes again, `first` gives it the present.
+  when it listens again, `first` gives it the present.
+
+### A stream is a generator
+
+```ts
+async *tail({ jobId }, ctx) {
+  const reader = jobs.openLog(jobId);
+  try {
+    for await (const line of reader.lines(ctx.signal)) yield line;
+  } finally {
+    reader.close();
+  }
+},
+```
+
+- Each caller gets its own run. It ends when the generator returns.
+- When the page leaves the loop, aborts or disconnects, the generator is
+  closed and its `finally` runs.
+- **A slow reader holds the generator back.** On a pipe the library does not
+  ask for the next item once the page is a window (64 items) behind; over
+  HTTP the socket does the same. A generator that could produce a million
+  lines in a second produces them at the speed they are read.
+- A stream cannot be emitted to, and a signal cannot be a generator. Both are
+  compile errors: the kind in the contract is the lifetime.
 
 ### Work that outlives the page
 
-A progress bar that disappears must not kill an export. Start the work with a
-call, follow it with a signal keyed by the job:
+A progress bar that disappears must not kill an export. That is the
+difference between the two kinds:
 
 ```ts
+// The export keeps going when nobody watches: a call starts it, a signal reports it.
 start:    call<{ profileId: string }, { jobId: string }>(),
 /** The job's current status first (including "done" if it already finished), then every change. */
 status:   signal<{ jobId: string }, JobStatus>(),
 cancel:   call<{ jobId: string }>(),
-```
 
-Unsubscribing from `status` stops the reporting. Only `cancel` stops the job.
-Use a generator-fed signal when the work *should* stop with its listener: a
-log tail, tokens from a model.
+// The scan is for whoever asked and stops when they stop: a stream.
+scan:     stream<{ profileId: string }, { pct: number }>(),
+```
 
 ## 4. Put it behind something
 
@@ -214,7 +240,7 @@ export const backend = createBackend([profiles, jobs], {
 ### A web server (Bun)
 
 ```ts
-const web = backend.web({ base: "/ipc" }); // the manifest, calls, the event stream, a WebSocket, files
+const web = backend.web({ base: "/ipc" }); // the manifest, calls, streams, the event stream, a WebSocket, files
 
 Bun.serve({
   port: 3000,
@@ -226,11 +252,11 @@ Bun.serve({
 What is mounted decides what pages get. The page asks `GET /ipc` once and
 takes the best on offer, so **this is the only place the choice is made**:
 
-| Mount | Pages get | Calls | Signals |
-|---|---|---|---|
-| `backend.web()` | one WebSocket for everything | yes | yes |
-| `backend.web({ ws: false })` | HTTP calls, one event stream for signals | yes | yes |
-| `backend.web({ ws: false, events: false })` | HTTP calls | yes | no |
+| Mount | Pages get | Calls | Streams | Signals |
+|---|---|---|---|---|
+| `backend.web()` | one WebSocket for everything | yes | yes | yes |
+| `backend.web({ ws: false })` | HTTP for calls and streams, one event stream for signals | yes | yes | yes |
+| `backend.web({ ws: false, events: false })` | HTTP for calls and streams | yes | yes | no |
 
 Other options: `only: [Profiles]` limits a mount to some services or members
 (a desktop app that also serves a web UI on the LAN keeps `Shell` off it). A
@@ -321,8 +347,9 @@ const tail = await fetch(url, { headers: { range: `bytes=${size - 65536}-` } });
   difference.
 - A URL lives until the backend process exits. Never store one; store the id
   and ask again.
-- Work on a big file happens in the backend, next to the file: a call starts
-  it, a signal reports it. The page does not hold the bytes.
+- Work on a big file happens in the backend, next to the file: a stream
+  reports it while the page watches, or a call starts it and a signal reports
+  it when it should outlive the page. The page does not hold the bytes.
 - The other direction is rare on the desktop, where a picker or a drop gives
   the backend a path. On the web it is an ordinary upload to a route your
   server already has.
@@ -357,11 +384,15 @@ let ipc = ipc::Backend::new()
         ctx.emit("profiles.changed", &Key { profile_id: saved.profile_id.clone() }, &saved);
         Ok(saved)
     })
-    .signal_first("profiles.changed", |_ctx, key: Key| async move { Ok(Some(repo.read(&key.profile_id))) });
+    .signal_first("profiles.changed", |_ctx, key: Key| async move { Ok(Some(repo.read(&key.profile_id))) })
+    .stream("profiles.scan", |ctx, key: Key, out| async move {
+        for pct in scanner(&key.profile_id, ctx.cancelled()) { out.send(&Progress { pct }).await?; }  // `send` waits while the reader is a window behind
+        Ok(())
+    });
 ```
 
-That crate does not exist; the point is its size. It is the ten frames and
-six routes of [wire.md](wire.md). Keep the TypeScript contract and the Rust
+That crate does not exist; the point is its size. It is the twelve frames and
+seven routes of [wire.md](wire.md). Keep the TypeScript contract and the Rust
 structs in step with one shared JSON fixture per member (a request, a
 response, one failure), or generate the TypeScript types from the Rust ones
 with an existing tool such as `ts-rs` or `specta`. Do not write a generator.
@@ -369,11 +400,12 @@ with an existing tool such as `ts-rs` or `specta`. Do not write a generator.
 ## Checklist for an agent adding a feature
 
 1. Add members to the contract, each with the sentence the types cannot say.
-2. A `call` for anything the page asks. A `signal` for anything the backend
-   tells it later.
-3. If the signal reports state, give it `first`, and check permission there.
+2. Pick the kind by what happens when the page leaves: a `call` if there is
+   nothing more to wait for, a `signal` if the thing goes on, a `stream` if
+   the work should stop.
+3. If a signal reports state, give it `first`, and check permission there.
 4. After a write, `emit` the new state to its key.
-5. Pass `ctx.signal` to anything slow. Give a generator a `finally`.
+5. Pass `ctx.signal` to anything slow. Give a stream's generator a `finally`.
 6. Throw `IpcError("YOUR_CODE", message, data)` for outcomes the page should
    handle.
 7. Return a URL for anything bigger than a message.
