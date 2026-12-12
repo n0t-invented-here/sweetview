@@ -4,7 +4,7 @@
 // The app is a mod manager's profile editor: a profile has a revision and a list of enabled
 // mods, several windows can follow the same profile, and a write must not clobber a newer one.
 
-import { IpcError, call, createBackend, defineService, implement, isIpcError, signal } from "./ipc.ts";
+import { IpcError, call, createBackend, defineService, implement, isIpcError, signal, stream } from "./ipc.ts";
 import type { Backend, BackendOptions, Check, Client, Implementation, Ipc } from "./ipc.ts";
 
 // ─────────────────────────── the contract: shared by page and backend ───────────────────────────
@@ -39,10 +39,14 @@ export const Profiles = defineService("profiles", {
   /** Answered with `nudged`, sent to the page that called and to nobody else. */
   nudge: call(),
   nudged: signal<void, { for: string }>(),
-  /** Each subscriber gets its own run from 0 to 100. Unsubscribing stops the run. */
-  progress: signal<{ steps: number }, { pct: number }>(),
+  /** One run from 0 to 100, for the caller only. Leaving the loop stops the run. */
+  progress: stream<{ steps: number }, { pct: number }>(),
   /** How many of the caller's `progress` runs were stopped early. */
   stoppedRuns: call<void, number>(),
+  /** Numbers, as fast as the backend can make them: to see that a slow reader holds the backend back. */
+  flood: stream<{ items: number }, number>(),
+  /** How many numbers the caller's last `flood` has produced so far. */
+  flooded: call<void, number>(),
   /** A URL for bytes that are too big to be a message. */
   bigFile: call<void, { url: string; size: number }>(),
 });
@@ -66,6 +70,7 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export function makeApp(o: BackendOptions & { bigFile?: { path: string; size: number }; more?: Implementation[] } = {}) {
   const profiles = new Map<string, Profile>();
   const stopped = new Map<string, number>();
+  const flooded = new Map<string, number>();
   let announce: (p: Profile) => void = () => {};
 
   const read = (profileId: string): Profile => {
@@ -110,6 +115,13 @@ export function makeApp(o: BackendOptions & { bigFile?: { path: string; size: nu
             }
           },
           stoppedRuns: (_, ctx) => stopped.get(who(ctx.client)) ?? 0,
+          async *flood({ items }, ctx) {
+            for (let i = 1; i <= items && !ctx.signal.aborted; i++) {
+              flooded.set(who(ctx.client), i);
+              yield i;
+            }
+          },
+          flooded: (_, ctx) => flooded.get(who(ctx.client)) ?? 0,
           bigFile(_, ctx) {
             if (!o.bigFile) throw new IpcError("UNSUPPORTED", "this host has no big file");
             return { url: ctx.fileUrl(o.bigFile.path, { type: "application/octet-stream" }), size: o.bigFile.size };
@@ -169,14 +181,14 @@ export async function frontend(ipc: Ipc, o: { profileId: string; anotherWindowEd
   await o.anotherWindowEdits();
   if (ipc.has(Profiles.nudge)) await profiles.nudge();
 
-  // `watch` is one run: it ends when the backend ends it, and leaving the loop stops the backend's side.
+  // A stream is one run: it ends when the backend ends it, and leaving the loop stops the backend's side.
   const pcts: number[] = [];
   let stopsEarly: boolean | "-" = "-";
   if (ipc.has(Profiles.progress)) {
-    for await (const p of profiles.watch.progress({ steps: 2 })) pcts.push(p.pct);
+    for await (const p of profiles.progress({ steps: 2 })) pcts.push(p.pct);
     if (ipc.has(Profiles.stoppedRuns)) {
       const before = await profiles.stoppedRuns();
-      for await (const p of profiles.watch.progress({ steps: 100_000 })) if (p.pct >= 0) break;
+      for await (const p of profiles.progress({ steps: 100_000 })) if (p.pct >= 0) break;
       stopsEarly = false;
       for (let i = 0; i < 200 && !stopsEarly; i++) {
         await sleep(10);
@@ -204,7 +216,7 @@ export async function frontend(ipc: Ipc, o: { profileId: string; anotherWindowEd
 
   return {
     transport: ipc.caps.transport,
-    "calls/signals": `${ipc.caps.calls ? "yes" : "no"}/${ipc.caps.signals ? "yes" : "no"}`,
+    "call/stream/signal": [ipc.caps.calls, ipc.caps.streams, ipc.caps.signals].map((yes) => (yes ? "yes" : "no")).join("/"),
     followed: followed.join(","),
     "other key": otherKey.join(",") || "-",
     write,

@@ -128,15 +128,15 @@ for (const { profile } of started) {
 
 if (timedOut) failures.push(`no report within 60 s from: ${["matrix", ...everyone].filter((w) => !reports.has(w)).join(", ")}`);
 
-const pick = (r: Row | undefined) => (r ? [r.transport, r["calls/signals"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.pickFile, r.range] : "no row");
+const pick = (r: Row | undefined) => (r ? [r.transport, r["call/stream/signal"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.pickFile, r.range] : "no row");
 const file = `206, 10 of ${bigSize} bytes, first is 2`;
-const live = ["yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
+const live = ["yes/yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
 
 const matrix = reports.get("matrix")?.rows ?? {};
 console.log(`\nIn ${browser}\n\nOne page, each web transport in turn:`);
 console.table(matrix);
-expect("1", pick(matrix["1 plain HTTP"]), ["http", "yes/no", "1,3", "-", "rev 2", "CONFLICT", "BAD_INPUT", 0, "-", "-", "http", "UNSUPPORTED", file]);
-expect("2", pick(matrix["2 SSE only"]), ["sse", "no/yes", "1,2", "1", "-", "-", "-", 0, "0,50,100", "-", "http", "UNSUPPORTED", "-"]);
+expect("1", pick(matrix["1 plain HTTP"]), ["http", "yes/yes/no", "1,3", "-", "rev 2", "CONFLICT", "BAD_INPUT", 0, "0,50,100", true, "http", "UNSUPPORTED", file]);
+expect("2", pick(matrix["2 SSE only"]), ["sse", "no/no/yes", "1,2", "1", "-", "-", "-", 0, "-", "-", "http", "UNSUPPORTED", "-"]);
 expect("3", pick(matrix["3 HTTP + SSE"]), ["http+sse", ...live, "http", "UNSUPPORTED", file]);
 expect("4", pick(matrix["4 WebSocket"]), ["ws", ...live, "ws", "UNSUPPORTED", file]);
 expect("5", pick(matrix["5 HTTP calls + WS signals"]), ["http+ws", ...live, "http", "UNSUPPORTED", file]);

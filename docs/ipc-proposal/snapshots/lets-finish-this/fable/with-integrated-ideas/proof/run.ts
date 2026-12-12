@@ -3,7 +3,8 @@
 //   bun docs/ipc-proposal/snapshots/lets-finish-this/fable/with-integrated-ideas/proof/run.ts
 //
 // One backend. One frontend function (`frontend` in ./app.ts). Nine ways to connect them, then
-// three behaviours checked on their own: a dropped connection, an auth hook, and a file by URL.
+// four behaviours checked on their own: a dropped connection, the auth hook, a capability
+// switched off, and a slow reader holding a fast stream back.
 // Prints a table; exits non-zero if anything is not what the pages in this folder say.
 
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { join } from "node:path";
 import { unlink } from "node:fs/promises";
 import { Profiles, editFromAnotherWindow, frontend, makeApp } from "./app.ts";
 import type { Profile, Row } from "./app.ts";
-import { IpcError, createIpc, discover, http, isIpcError, memory, pipe, pipePair, sse, ws } from "./ipc.ts";
+import { IpcError, WINDOW, createIpc, http, isIpcError, memory, pipe, pipePair, sse, ws } from "./ipc.ts";
 import type { Ipc, Transport } from "./ipc.ts";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -136,24 +137,24 @@ console.table(table);
 
 const pick = (row: string) => {
   const r = table[row] as Row;
-  return [r["calls/signals"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.windows, r.pickFile, r.range];
+  return [r["call/stream/signal"], r.followed, r["other key"], r.write, r.stale, r.invalid, r["nudged (me only)"], r.progress, r["stops early"], r["seen as"], r.windows, r.pickFile, r.range];
 };
 const file = `206, 10 of ${bigSize} bytes, first is 2`;
-const live = ["yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
-// Plain HTTP: no signals, so it reads once and reads again; everything else is the same code.
-expect("1", pick("1 plain HTTP"), ["yes/no", "1,3", "-", "rev 2", "CONFLICT", "BAD_INPUT", 0, "-", "-", "http", "-", "UNSUPPORTED", file]);
+const live = ["yes/yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "BAD_INPUT", 1, "0,50,100", true];
+// Plain HTTP: calls and streams, no signals. It reads once and reads again; everything else is the same code.
+expect("1", pick("1 plain HTTP"), ["yes/yes/no", "1,3", "-", "rev 2", "CONFLICT", "BAD_INPUT", 0, "0,50,100", true, "http", "-", "UNSUPPORTED", file]);
 // SSE only: no calls at all, and it still shows the profile, because the first value of the signal is the current state.
-expect("2", pick("2 SSE only"), ["no/yes", "1,2", "1", "-", "-", "-", 0, "0,50,100", "-", "http", "-", "UNSUPPORTED", "-"]);
+expect("2", pick("2 SSE only"), ["no/no/yes", "1,2", "1", "-", "-", "-", 0, "-", "-", "http", "-", "UNSUPPORTED", "-"]);
 expect("3", pick("3 HTTP + SSE"), [...live, "http", "-", "UNSUPPORTED", file]);
 expect("4", pick("4 WebSocket"), [...live, "ws", "-", "UNSUPPORTED", file]);
 expect("5", pick("5 HTTP calls + WS signals"), [...live, "http", "-", "UNSUPPORTED", file]);
 expect("6", pick("6 native window"), [...live, "native:main", "main,second", "UNSUPPORTED", file]);
 expect("7", pick("7 iframe in that window"), [...live, "native:main:sidebar", "-", "UNSUPPORTED", file]);
 // The old API: only what was mapped. It has no schema, so the half revision is just "not the current one": a CONFLICT.
-expect("8", pick("8 old REST API"), ["yes/no", "1,3", "-", "rev 2", "CONFLICT", "CONFLICT", 0, "-", "-", "-", "-", "UNSUPPORTED", "-"]);
-expect("9", pick("9 old REST + SSE"), ["yes/yes", "1,2,3", "1", "rev 2", "CONFLICT", "CONFLICT", 0, "0,50,100", "-", "http", "-", "UNSUPPORTED", "-"]);
+expect("8", pick("8 old REST API"), ["yes/no/no", "1,3", "-", "rev 2", "CONFLICT", "CONFLICT", 0, "-", "-", "-", "-", "UNSUPPORTED", "-"]);
+expect("9", pick("9 old REST + SSE"), ["yes/no/yes", "1,2,3", "1", "rev 2", "CONFLICT", "CONFLICT", 0, "-", "-", "http", "-", "UNSUPPORTED", "-"]);
 
-// ── A dropped connection: `on` stays subscribed, `watch` is one run, and nothing is sent twice. ──
+// ── A dropped connection: `on` stays connected, a stream is one run, and nothing is sent twice. ──
 {
   const ipc = createIpc({ url: `${origin}/full` });
   await ipc.ready;
@@ -166,7 +167,7 @@ expect("9", pick("9 old REST + SSE"), ["yes/yes", "1,2,3", "1", "rev 2", "CONFLI
   await sub.ready;
   const oneRun = (async () => {
     try {
-      for await (const _ of profiles.watch.changed(key)) void _;
+      for await (const _ of profiles.progress({ steps: 100_000 })) void _;
       return "ended";
     } catch (e) {
       return isIpcError(e) ? e.code : String(e);
@@ -184,10 +185,10 @@ expect("9", pick("9 old REST + SSE"), ["yes/yes", "1,2,3", "1", "rev 2", "CONFLI
   for (let i = 0; i < 300 && followed.length < 2; i++) await sleep(10);
   await editFromAnotherWindow(other, "drop");
   for (let i = 0; i < 300 && followed.length < 3; i++) await sleep(10);
-  const dropped = { "the `watch` run": run, "a call during the outage": duringOutage, states: states.join(" → "), "`on` followed": followed.join(",") };
+  const dropped = { "the stream in flight": run, "a call during the outage": duringOutage, states: states.join(" → "), "`on` followed": followed.join(",") };
   console.table({ "10 WebSocket dropped mid-run": dropped });
-  // 1, then 1 again: the first value after re-subscribing is the current state, which is the resync.
-  expect("10", dropped, { "the `watch` run": "DISCONNECTED", "a call during the outage": "OFFLINE", states: "reconnecting → open", "`on` followed": "1,1,2" });
+  // 1, then 1 again: the first value after listening again is the current state, which is the resync.
+  expect("10", dropped, { "the stream in flight": "DISCONNECTED", "a call during the outage": "OFFLINE", states: "reconnecting → open", "`on` followed": "1,1,2" });
   ipc.close();
 }
 
@@ -219,13 +220,41 @@ expect("9", pick("9 old REST + SSE"), ["yes/yes", "1,2,3", "1", "rev 2", "CONFLI
 {
   const offline = createIpc({ transport: memory(app.backend, { signals: false }) });
   await offline.ready;
-  expect("12", [offline.has(Profiles.get), offline.has(Profiles.changed)], [true, false]);
+  expect("12", [offline.has(Profiles.get), offline.has(Profiles.progress), offline.has(Profiles.changed)], [true, true, false]);
   offline.close();
+}
+
+// ── A slow reader holds the backend back: on a pipe a stream never runs more than a window ahead. ──
+{
+  const paced = async (ipc: Ipc, hops: number) => {
+    await ipc.ready;
+    const profiles = ipc.use(Profiles);
+    let read = 0;
+    let ahead = 0;
+    for await (const n of profiles.flood({ items: 1_000_000 })) {
+      read = n;
+      if (n % 20 === 0) {
+        await sleep(15); // the backend could make a million numbers in this time; see how many it was allowed to
+        ahead = Math.max(ahead, (await profiles.flooded()) - read);
+      }
+      if (n === 300) break;
+    }
+    return { read, "furthest the backend got ahead": ahead, "the most it may": WINDOW * hops, held: ahead > 0 && ahead <= WINDOW * hops };
+  };
+  const socket = createIpc({ url: `${origin}/full` });
+  const pacing = {
+    "over a WebSocket": await paced(socket, 1),
+    "in the desktop window": await paced(main, 1),
+    "in its relayed iframe (two hops)": await paced(rows["7 iframe in that window"] as Ipc, 2),
+  };
+  console.table({ "13 a million-item stream, read slowly": Object.fromEntries(Object.entries(pacing).map(([k, v]) => [k, `read ${v.read}, backend at most ${v["furthest the backend got ahead"]} ahead (limit ${v["the most it may"]})`])) });
+  expect("13", Object.values(pacing).map((p) => p.held), [true, true, true]);
+  socket.close();
 }
 
 for (const ipc of [...Object.values(rows), other]) ipc.close();
 await server.stop(true);
 await unlink(bigPath);
 for (const f of failures) console.error(`FAIL ${f}`);
-console.log(failures.length ? "run.ts: FAILED" : "run.ts: nine transports, a dropped connection, the auth hook and a file by URL all behaved as documented");
+console.log(failures.length ? "run.ts: FAILED" : "run.ts: nine transports, a dropped connection, the auth hook, a file by URL and a paced stream all behaved as documented");
 process.exit(failures.length ? 1 : 0);

@@ -7,7 +7,7 @@
 
 // ═══════════════════════════ 1. Contract ═══════════════════════════
 
-export type Kind = "call" | "signal";
+export type Kind = "call" | "signal" | "stream";
 
 /** Any Standard Schema (Zod, Valibot, ArkType) fits here. Optional: without one, types are the whole contract. */
 export type Check = { readonly "~standard": { validate(value: unknown): unknown } };
@@ -16,7 +16,7 @@ export type Check = { readonly "~standard": { validate(value: unknown): unknown 
 export interface Member<K extends Kind = Kind, I = unknown, O = unknown> {
   readonly kind: K;
   readonly id: string; // "profiles.get": stamped by defineService()
-  readonly check?: Check; // checked on the backend: a call's input, a signal's key
+  readonly check?: Check; // checked on the backend: a call's or stream's input, a signal's key
   readonly _i: I;
   readonly _o: O;
 }
@@ -25,8 +25,10 @@ export interface Member<K extends Kind = Kind, I = unknown, O = unknown> {
 const member = (kind: Kind, check?: Check) => ({ kind, id: "", check }) as never;
 /** The page asks, the backend answers once. */
 export const call = <I = void, O = void>(o: { input?: Check } = {}): Member<"call", NoInfer<I>, NoInfer<O>> => member("call", o.input);
-/** The backend tells the pages that subscribed, optionally only those that subscribed with the same key. */
+/** The backend tells the pages that are listening, optionally only those listening with the same key. It goes on after any one page leaves. */
 export const signal = <K = void, V = void>(o: { key?: Check } = {}): Member<"signal", NoInfer<K>, NoInfer<V>> => member("signal", o.key);
+/** The page asks, the backend answers many times, to that page only, and then it is over. Leaving stops the work. */
+export const stream = <I = void, T = unknown>(o: { input?: Check } = {}): Member<"stream", NoInfer<I>, NoInfer<T>> => member("stream", o.input);
 
 export type Members = Record<string, Member>;
 const NAME = Symbol("ipc.service");
@@ -35,7 +37,7 @@ export type Service<M extends Members = Members> = M & { readonly [NAME]: string
 export function defineService<M extends Members>(name: string, members: M): Service<M> {
   const out: Record<string, Member> = {};
   for (const [key, m] of Object.entries(members)) {
-    if (key === "on" || key === "watch") throw new Error(`${name}: a member cannot be named "${key}"`);
+    if (key === "on") throw new Error(`${name}: a member cannot be named "on"`);
     out[key] = { ...m, id: `${name}.${key}` };
   }
   return Object.assign(out, { [NAME]: name }) as Service<M>;
@@ -67,7 +69,7 @@ const toWire = (e: unknown): WireError =>
 const fromWire = (w: WireError) => new IpcError(w.code, w.message, w.data);
 const aborted = (signal: AbortSignal) => new IpcError((signal.reason as { name?: string } | undefined)?.name === "TimeoutError" ? "TIMEOUT" : "CANCELLED");
 
-/** What a backend serves: { profiles: { get: "call", changed: "signal" } }. */
+/** What a backend serves: { profiles: { get: "call", changed: "signal", scan: "stream" } }. */
 export type Services = Record<string, Record<string, Kind>>;
 /** How the backend sees a page. `window` and `frame` are set by the host, never by the page. */
 export type Client = { id: string; transport: string; window?: string; frame?: string };
@@ -80,7 +82,8 @@ export interface Pipe {
   close?(): void;
 }
 
-type Frame = { t?: string; id?: unknown; m?: string; i?: unknown; f?: string; v?: unknown; e?: WireError; client?: unknown; auth?: Record<string, string>; services?: Services; error?: WireError };
+type Frame = { t?: string; id?: unknown; m?: string; i?: unknown; f?: string; v?: unknown; n?: number; e?: WireError; client?: unknown; auth?: Record<string, string>; services?: Services; error?: WireError };
+type Reply = { t: string; v?: unknown; e?: WireError };
 
 const randomId = () => crypto.randomUUID();
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -128,11 +131,34 @@ async function* lines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> 
   }
 }
 
+/**
+ * How far a stream may run ahead of its reader on a pipe: the sender stops after this many unread
+ * items and goes on when the reader asks for more with `pull`. Over HTTP the socket does this.
+ */
+export const WINDOW = 64;
+function creditGate(signal: AbortSignal) {
+  let credit = WINDOW;
+  let wake: (() => void) | undefined;
+  signal.addEventListener("abort", () => wake?.(), { once: true });
+  return {
+    grant(n: number) {
+      credit += n;
+      wake?.();
+    },
+    /** After sending one item: returns at once while the reader has room, otherwise when it pulls. */
+    async spent() {
+      credit--;
+      while (credit <= 0 && !signal.aborted) await new Promise<void>((r) => (wake = r));
+      wake = undefined;
+    },
+  };
+}
+
 // ═══════════════════════════ 3. Backend ═══════════════════════════
 
 export interface Ctx {
   client: Client;
-  /** Aborts when the page cancels, unsubscribes, times out or goes away. */
+  /** Aborts when the page cancels, stops listening, times out or goes away. */
   signal: AbortSignal;
   /** The HTTP request, when there is one. */
   request?: Request;
@@ -146,18 +172,19 @@ export type Target = string | Client | ((client: Client, extra: Record<string, u
 
 type CallKeys<M> = { [K in keyof M]: M[K] extends Member<"call"> ? K : never }[keyof M];
 type SignalKeys<M> = { [K in keyof M]: M[K] extends Member<"signal"> ? K : never }[keyof M];
+type StreamKeys<M> = { [K in keyof M]: M[K] extends Member<"stream"> ? K : never }[keyof M];
 
 /**
- * Three ways to feed a signal:
- *   nothing, or `true`   every `emit` reaches the subscribers of that key;
- *   `{ first }`          the same, and a new subscriber first gets what `first` returns (the current state);
- *                        throwing from `first` refuses the subscription;
- *   an async generator   each subscriber gets its own run: progress, a log tail, model tokens.
+ * A signal's values come from `emit`. Listing it with `first` also gives each new listener a first
+ * value (the current state); throwing from `first` refuses the listener.
  */
-export type Feed<K, V> = true | { first(key: K, ctx: Ctx): V | undefined | Promise<V | undefined> } | ((key: K, ctx: Ctx) => AsyncIterable<V>);
+export type Feed<K, V> = true | { first(key: K, ctx: Ctx): V | undefined | Promise<V | undefined> };
 
 export type Handlers<M> = {
   [K in CallKeys<M>]: M[K] extends Member<"call", infer I, infer O> ? (input: I, ctx: Ctx) => O | Promise<O> : never;
+} & {
+  /** A stream is an async generator: one run per caller. When the page leaves, it is closed and its `finally` runs. */
+  [K in StreamKeys<M>]: M[K] extends Member<"stream", infer I, infer T> ? (input: I, ctx: Ctx) => AsyncIterable<T> : never;
 } & {
   [K in SignalKeys<M>]?: M[K] extends Member<"signal", infer Key, infer V> ? Feed<Key, V> : never;
 };
@@ -165,13 +192,19 @@ export type Handlers<M> = {
 export type Emitters<M> = {
   [K in SignalKeys<M>]: M[K] extends Member<"signal", infer Key, infer V> ? ([Key] extends [void] ? (value: V) => void : (key: Key, value: V) => void) : never;
 };
-/** What `implement` hands the service: `emit` reaches every subscriber, `emitTo(target)` only those the target picks. */
+/** What `implement` hands the service: `emit` reaches every listener, `emitTo(target)` only those the target picks. */
 export type Tools<M> = { emit: Emitters<M>; emitTo(target: Target): Emitters<M> };
 
 type RawEmit = (id: string, key: unknown, value: unknown, to?: Target) => void;
 type CallFn = (input: unknown, ctx: Ctx) => unknown;
+type StreamFn = (input: unknown, ctx: Ctx) => AsyncIterable<unknown>;
 type AnyFeed = Feed<unknown, unknown>;
-type Served = { kinds: Record<string, Kind>; calls: Record<string, { fn: CallFn; check?: Check }>; feeds: Record<string, { feed: AnyFeed; check?: Check }> };
+type Served = {
+  kinds: Record<string, Kind>;
+  calls: Record<string, { fn: CallFn; check?: Check }>;
+  streams: Record<string, { fn: StreamFn; check?: Check }>;
+  feeds: Record<string, { feed: AnyFeed; check?: Check }>;
+};
 export type Implementation = { service: string; bind(emit: RawEmit): Served };
 
 function build(svc: Service, setup: (tools: { emit: Record<string, unknown>; emitTo(target: Target): Record<string, unknown> }) => Record<string, unknown>, partial: boolean): Implementation {
@@ -186,24 +219,25 @@ function build(svc: Service, setup: (tools: { emit: Record<string, unknown>; emi
         return out;
       };
       const handlers = setup({ emit: emitters(), emitTo: emitters });
-      const bound: Served = { kinds: {}, calls: {}, feeds: {} };
+      const served: Served = { kinds: {}, calls: {}, streams: {}, feeds: {} };
       for (const [name, m] of entries) {
         const h = handlers[name];
-        if (m.kind === "call") {
-          if (typeof h === "function") {
-            bound.kinds[name] = "call";
-            bound.calls[m.id] = { fn: h as CallFn, check: m.check };
-          } else if (!partial) throw new Error(`${m.id} is not implemented`);
-        } else if (h !== undefined || !partial) {
-          bound.kinds[name] = "signal";
-          bound.feeds[m.id] = { feed: (h ?? true) as AnyFeed, check: m.check };
-        }
+        if (m.kind === "signal") {
+          if (h === undefined && partial) continue;
+          served.kinds[name] = "signal";
+          served.feeds[m.id] = { feed: (h ?? true) as AnyFeed, check: m.check };
+        } else if (typeof h === "function") {
+          served.kinds[name] = m.kind;
+          if (m.kind === "call") served.calls[m.id] = { fn: h as CallFn, check: m.check };
+          else served.streams[m.id] = { fn: h as StreamFn, check: m.check };
+        } else if (!partial) throw new Error(`${m.id} is not implemented`);
       }
-      return bound;
+      return served;
     },
   };
 }
-/** Every call of the service. Every signal is served; one without an entry is fed by `emit` alone. */
+
+/** Every call and stream of the service. Every signal is served; one without an entry is fed by `emit` alone. */
 // NoInfer: M comes from the contract alone, so each handler's parameters get their types from it.
 export function implement<M extends Members>(svc: Service<M>, setup: (tools: Tools<M>) => NoInfer<Handlers<M>>): Implementation {
   return build(svc, setup as never, false);
@@ -222,29 +256,31 @@ export type BackendOptions = {
 export type Backend = ReturnType<typeof createBackend>;
 
 export function createBackend(impls: Implementation[], options: BackendOptions = {}) {
-  type Subscriber = { client: Client; extra: Record<string, unknown>; key: string; live: boolean; backlog: unknown[]; push(value: unknown): void };
+  type Listener = { client: Client; extra: Record<string, unknown>; key: string; live: boolean; backlog: unknown[]; push(value: unknown): void };
   const services: Services = {};
   const calls = new Map<string, { fn: CallFn; check?: Check }>();
+  const streams = new Map<string, { fn: StreamFn; check?: Check }>();
   const feeds = new Map<string, { feed: AnyFeed; check?: Check }>();
-  const subscribers = new Map<string, Set<Subscriber>>();
+  const listeners = new Map<string, Set<Listener>>();
   const connected = new Map<object, Client>();
   const files = new Map<string, { path: string; type?: string }>();
 
   const emitRaw: RawEmit = (id, key, value, to) => {
     const k = canon(key);
-    for (const s of subscribers.get(id) ?? []) {
+    for (const s of listeners.get(id) ?? []) {
       if (s.key !== k) continue;
       if (to !== undefined && !(typeof to === "string" ? s.client.id === to : typeof to === "function" ? to(s.client, s.extra) : s.client.id === to.id && s.client.frame === to.frame)) continue;
       if (s.live) s.push(value);
-      else s.backlog.push(value); // it subscribed and its first value is still being read: nothing is lost
+      else s.backlog.push(value); // it is listening and its first value is still being read: nothing is lost
     }
   };
 
   for (const impl of impls) {
-    const bound = impl.bind(emitRaw);
-    services[impl.service] = bound.kinds;
-    for (const [id, c] of Object.entries(bound.calls)) calls.set(id, c);
-    for (const [id, f] of Object.entries(bound.feeds)) feeds.set(id, f);
+    const served = impl.bind(emitRaw);
+    services[impl.service] = served.kinds;
+    for (const [id, c] of Object.entries(served.calls)) calls.set(id, c);
+    for (const [id, s] of Object.entries(served.streams)) streams.set(id, s);
+    for (const [id, f] of Object.entries(served.feeds)) feeds.set(id, f);
   }
 
   const visible = (scope?: Scope): Services => {
@@ -276,30 +312,26 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
     return await entry.fn(await checked(entry.check, input), ctx);
   }
 
-  /** Runs one subscription until it ends or `ac` aborts. `say` sends ready, item, end and err for it. */
-  async function runSignal(id: string, rawKey: unknown, info: Info, frame: string | undefined, ac: AbortController, say: (frame: { t: string; v?: unknown; e?: WireError }) => void) {
-    let me: Subscriber | undefined;
-    const leave = () => me && subscribers.get(id)?.delete(me);
+  /** One run of a stream. Leaving the loop that reads it closes the handler's generator. */
+  async function* runStream(id: string, input: unknown, ctx: Ctx, scope?: Scope): AsyncGenerator<unknown> {
+    const entry = streams.get(id);
+    if (!entry || !inScope(scope, id)) throw new IpcError("UNSUPPORTED", `no stream named ${id}`);
+    yield* entry.fn(await checked(entry.check, input), ctx);
+  }
+
+  /** One listener of a signal, until `ac` aborts. `say` sends `ready` and `item` for it, or `err` if it is refused. */
+  async function listen(id: string, rawKey: unknown, info: Info, frame: string | undefined, ac: AbortController, say: (frame: Reply) => void) {
+    let me: Listener | undefined;
+    const leave = () => me && listeners.get(id)?.delete(me);
     try {
       const entry = feeds.get(id);
       if (!entry || !inScope(info.scope, id)) throw new IpcError("UNSUPPORTED", `no signal named ${id}`);
       const key = await checked(entry.check, rawKey);
       const ctx = ctxFor(info, frame, ac.signal);
-
-      if (typeof entry.feed === "function") {
-        say({ t: "ready" });
-        for await (const v of entry.feed(key, ctx)) {
-          if (ac.signal.aborted) return; // leaving the loop runs the generator's `finally`
-          say({ t: "item", v });
-        }
-        if (!ac.signal.aborted) say({ t: "end" });
-        return;
-      }
-
-      // Subscribe first, then read the current state: a change in between waits in the backlog.
+      // Listen first, then read the current state: a change in between waits in the backlog.
       me = { client: ctx.client, extra: info.extra, key: canon(key), live: false, backlog: [], push: (v) => say({ t: "item", v }) };
-      let set = subscribers.get(id);
-      if (!set) subscribers.set(id, (set = new Set()));
+      let set = listeners.get(id);
+      if (!set) listeners.set(id, (set = new Set()));
       set.add(me);
       ac.signal.addEventListener("abort", leave, { once: true });
       const first = entry.feed === true ? undefined : await entry.feed.first(key, ctx);
@@ -314,33 +346,54 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
     }
   }
 
-  /** One page's operations: the same code behind a pipe and behind the SSE route. */
+  /** One page's operations: the same code behind a pipe and behind the event stream. `calls` is false on the event stream. */
   function session(post: (frame: object) => void, info: Info, o: { calls: boolean }) {
     let open = true;
     const running = new Map<unknown, AbortController>();
+    const gates = new Map<unknown, ReturnType<typeof creditGate>>();
     const handle = {};
     connected.set(handle, info.client);
     options.onConnect?.(info.client);
     return {
       receive(f: Frame) {
         if (!open) return;
-        if (f.t === "cancel") return void take(running, f.id)?.abort();
-        if (typeof f.m !== "string" || (f.t !== "sub" && !(f.t === "call" && o.calls))) return;
+        if (f.t === "cancel") return void (gates.delete(f.id), take(running, f.id)?.abort());
+        if (f.t === "pull") return void gates.get(f.id)?.grant(f.n ?? 0);
+        if (typeof f.m !== "string" || (f.t !== "sub" && !((f.t === "call" || f.t === "stream") && o.calls))) return;
+        const id = f.id;
+        const m = f.m;
         const ac = new AbortController();
-        running.set(f.id, ac);
-        const say = (frame: { t: string; v?: unknown; e?: WireError }) => {
-          if (!open || running.get(f.id) !== ac) return; // cancelled, or the page is gone
-          post({ ...frame, id: f.id });
-          if (frame.t === "ok" || frame.t === "end" || frame.t === "err") running.delete(f.id); // each operation ends once
+        running.set(id, ac);
+        const say = (frame: Reply) => {
+          if (!open || running.get(id) !== ac) return; // cancelled, or the page is gone
+          post({ ...frame, id });
+          if (frame.t === "ok" || frame.t === "end" || frame.t === "err") (running.delete(id), gates.delete(id)); // each operation ends once
         };
-        if (f.t === "sub") return void runSignal(f.m, f.i, info, f.f, ac, say);
-        runCall(f.m, f.i, ctxFor(info, f.f, ac.signal), info.scope).then((v) => say({ t: "ok", v }), (e) => say({ t: "err", e: toWire(e) }));
+        if (f.t === "sub") return void listen(m, f.i, info, f.f, ac, say);
+        const ctx = ctxFor(info, f.f, ac.signal);
+        if (f.t === "call") return void runCall(m, f.i, ctx, info.scope).then((v) => say({ t: "ok", v }), (e) => say({ t: "err", e: toWire(e) }));
+        const gate = creditGate(ac.signal);
+        gates.set(id, gate);
+        void (async () => {
+          try {
+            for await (const v of runStream(m, f.i, ctx, info.scope)) {
+              if (ac.signal.aborted) return; // leaving the loop runs the generator's `finally`
+              say({ t: "item", v });
+              await gate.spent(); // the generator is not asked for the next item until the reader has room
+              if (ac.signal.aborted) return;
+            }
+            say({ t: "end" });
+          } catch (e) {
+            say({ t: "err", e: toWire(e) });
+          }
+        })();
       },
       close() {
         if (!open) return;
         open = false;
         for (const ac of running.values()) ac.abort();
         running.clear();
+        gates.clear();
         connected.delete(handle);
         options.onDisconnect?.(info.client);
       },
@@ -392,11 +445,11 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
     return new Response(blob.slice(start, end), { status: 206, headers: { ...headers, "content-range": `bytes ${start}-${end - 1}/${blob.size}` } });
   }
 
-  /** The same operations as plain HTTP: calls as POSTs, signals over one event stream per page, a WebSocket for the frame protocol. */
+  /** The same operations as plain HTTP: calls and streams as POSTs, signals over one event stream per page, a WebSocket for the frame protocol. */
   function web(o: { base?: string; events?: boolean; ws?: boolean; only?: Scope } = {}) {
     const base = o.base ?? "/ipc";
     const scope = o.only;
-    const streams = new Map<string, ReturnType<typeof session>>();
+    const pages = new Map<string, ReturnType<typeof session>>();
     const STATUS: Record<string, number> = { BAD_INPUT: 400, UNAUTHENTICATED: 401, FORBIDDEN: 403, UNSUPPORTED: 404, NOT_FOUND: 404, CONFLICT: 409, OFFLINE: 409, INTERNAL: 500 };
     const failure = (e: unknown) => {
       const error = toWire(e);
@@ -425,17 +478,45 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
           const frame = req.headers.get("x-ipc-frame");
           const client: Client = { id: req.headers.get("x-ipc-client") ?? url.searchParams.get("client") ?? randomId(), transport: "http", ...(frame && { frame }) };
           const info = async (): Promise<Info> => ({ client, extra: (await options.context?.({ client, auth: Object.fromEntries(req.headers), request: req })) ?? {}, scope, files: `${base}/r`, request: req });
+          const ac = new AbortController();
+          req.signal.addEventListener("abort", () => ac.abort(), { once: true });
+          const input = async () => {
+            const text = await req.text();
+            return text ? (JSON.parse(text) as unknown) : undefined;
+          };
 
           if (path.startsWith("/call/") && req.method === "POST") {
-            const ac = new AbortController();
-            req.signal.addEventListener("abort", () => ac.abort(), { once: true });
-            const text = await req.text();
-            const value = await runCall(decodeURIComponent(path.slice(6)), text ? JSON.parse(text) : undefined, ctxFor(await info(), frame ?? undefined, ac.signal), scope);
+            const value = await runCall(decodeURIComponent(path.slice(6)), await input(), ctxFor(await info(), frame ?? undefined, ac.signal), scope);
             return value === undefined ? new Response(null, { status: 204 }) : Response.json(value);
           }
 
+          if (path.startsWith("/stream/") && req.method === "POST") {
+            // A stream over HTTP is the response body, one frame per line. `pull` runs only when the socket wants more,
+            // so the socket paces it; closing the request stops it.
+            server?.timeout?.(req, 0);
+            const iterator = runStream(decodeURIComponent(path.slice(8)), await input(), ctxFor(await info(), frame ?? undefined, ac.signal), scope);
+            const line = (f: Reply) => encoder.encode(`${JSON.stringify(f)}\n`);
+            const body = new ReadableStream<Uint8Array>({
+              async pull(ctrl) {
+                try {
+                  const { value, done } = await iterator.next();
+                  if (!done) return ctrl.enqueue(line({ t: "item", v: value }));
+                  ctrl.enqueue(line({ t: "end" }));
+                } catch (e) {
+                  ctrl.enqueue(line({ t: "err", e: toWire(e) }));
+                }
+                ctrl.close();
+              },
+              async cancel() {
+                ac.abort();
+                await iterator.return(undefined);
+              },
+            });
+            return new Response(body, { headers: { "content-type": "application/x-ndjson", "cache-control": "no-cache", "x-accel-buffering": "no" } });
+          }
+
           if (path === "/events" && o.events !== false && req.method === "GET") {
-            // One event stream per page carries every subscription of that page.
+            // One event stream per page carries every signal that page listens to.
             server?.timeout?.(req, 0); // Bun closes a silent request after 10 s; an event stream is allowed to be silent
             const mine = await info();
             let s: ReturnType<typeof session> | undefined;
@@ -443,16 +524,16 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
             const body = new ReadableStream<Uint8Array>({
               start(ctrl) {
                 const write = (text: string) => ctrl.enqueue(encoder.encode(text));
-                streams.get(client.id)?.close();
+                pages.get(client.id)?.close();
                 s = session((f) => write(`data: ${JSON.stringify(f)}\n\n`), mine, { calls: false });
-                streams.set(client.id, s);
+                pages.set(client.id, s);
                 write(`data: ${JSON.stringify({ t: "hello", ipc: 1, client, services: visible(scope) })}\n\n`);
                 ping = setInterval(() => write(": ping\n\n"), 15_000);
               },
               cancel() {
                 clearInterval(ping);
                 s?.close();
-                if (streams.get(client.id) === s) streams.delete(client.id);
+                if (pages.get(client.id) === s) pages.delete(client.id);
               },
             });
             return new Response(body, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache", "x-accel-buffering": "no" } });
@@ -460,7 +541,7 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
 
           if (path === "/events" && o.events !== false && req.method === "POST") {
             // The upstream half of that stream: `sub` and `cancel` frames.
-            const s = streams.get(client.id);
+            const s = pages.get(client.id);
             if (!s) throw new IpcError("OFFLINE", "open the event stream first");
             s.receive((await req.json()) as Frame);
             return new Response(null, { status: 204 });
@@ -503,17 +584,19 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
 
 export type State = "connecting" | "open" | "reconnecting" | "closed";
 type Carry = { signal?: AbortSignal; frame?: string };
-/** Where one subscription's frames go. */
+/** Where one listener's frames go. */
 export type Sink = { ready(): void; item(value: unknown): void; end(error?: IpcError): void };
 type Io = { clientId: string; auth?: () => Record<string, string> | Promise<Record<string, string>>; up(isUp: boolean): void };
 
-/** Layer 1. A transport carries whichever of the two operations it has. Plain HTTP is a complete transport. */
+/** Layer 1. A transport carries whichever of the three operations it has. Plain HTTP is a complete transport. */
 export interface Transport {
   readonly label: string;
   /** Resolves when first connected, with what its end serves. Later drops and returns are reported through `io.up`. */
   connect(io: Io): Promise<{ services?: Services; client?: Client }>;
   call?(id: string, input: unknown, carry: Carry): Promise<unknown>;
-  /** Starts one subscription; returns its cancel. */
+  /** One run. Leaving the loop that reads it stops the backend's side. */
+  stream?(id: string, input: unknown, carry: Carry): AsyncIterable<unknown>;
+  /** Starts listening to a signal; returns the function that stops. */
   subscribe?(id: string, key: unknown, sink: Sink, carry: Carry): () => void;
   close(): void;
 }
@@ -521,7 +604,7 @@ export interface Transport {
 const offline = (label: string) => new IpcError("OFFLINE", `${label} is not connected: nothing was sent`);
 const dropped = (label: string) => new IpcError("DISCONNECTED", `${label} dropped: whatever was in flight may or may not have run`);
 
-/** Calls and signals as frames on a Pipe. */
+/** Calls, streams and signals as frames on a Pipe. */
 export function pipe(label: string, open: () => Pipe | Promise<Pipe>, o: { reconnect?: boolean; helloWithin?: number } = {}): Transport {
   let wire: Pipe | undefined;
   let io: Io | undefined;
@@ -529,6 +612,7 @@ export function pipe(label: string, open: () => Pipe | Promise<Pipe>, o: { recon
   let nextId = 1;
   const calls = new Map<number, { resolve(v: unknown): void; reject(e: unknown): void }>();
   const subs = new Map<number, Sink>();
+  const runs = new Map<number, { item(v: unknown): void; end(error?: IpcError): void }>();
   const post = (frame: object) => wire?.send(JSON.stringify(frame));
 
   async function link(): Promise<{ services?: Services; client?: Client }> {
@@ -544,12 +628,12 @@ export function pipe(label: string, open: () => Pipe | Promise<Pipe>, o: { recon
       }
       if (f.t === "ok") take(calls, f.id)?.resolve(f.v);
       else if (f.t === "ready") subs.get(f.id)?.ready();
-      else if (f.t === "item") subs.get(f.id)?.item(f.v);
-      else if (f.t === "end") take(subs, f.id)?.end();
+      else if (f.t === "item") (subs.get(f.id) ?? runs.get(f.id))?.item(f.v);
+      else if (f.t === "end") (take(subs, f.id) ?? take(runs, f.id))?.end();
       else if (f.t === "err") {
         const error = fromWire(f.e as WireError);
         take(calls, f.id)?.reject(error);
-        take(subs, f.id)?.end(error);
+        (take(subs, f.id) ?? take(runs, f.id))?.end(error);
       }
     });
     opened.onClose?.(() => {
@@ -557,9 +641,10 @@ export function pipe(label: string, open: () => Pipe | Promise<Pipe>, o: { recon
       if (wire !== opened) return;
       wire = undefined;
       for (const c of calls.values()) c.reject(dropped(label));
-      for (const s of subs.values()) s.end(dropped(label));
+      for (const s of [...subs.values(), ...runs.values()]) s.end(dropped(label));
       calls.clear();
       subs.clear();
+      runs.clear();
       io?.up(false);
       if (o.reconnect && !stopped) void relink();
     });
@@ -596,6 +681,37 @@ export function pipe(label: string, open: () => Pipe | Promise<Pipe>, o: { recon
           { once: true },
         );
       });
+    },
+    async *stream(m, i, carry) {
+      if (!wire) throw offline(label);
+      const id = nextId++;
+      const waiting: unknown[] = [];
+      let wake: (() => void) | undefined;
+      let over = false;
+      let failure: IpcError | undefined;
+      const end = (error?: IpcError) => ((over = true), (failure = error), wake?.());
+      runs.set(id, { item: (v) => (waiting.push(v), wake?.()), end });
+      post({ t: "stream", id, m, i, ...(carry.frame && { f: carry.frame }) });
+      const onAbort = () => end(aborted(carry.signal as AbortSignal));
+      carry.signal?.addEventListener("abort", onAbort, { once: true });
+      let read = 0;
+      try {
+        for (;;) {
+          if (failure) throw failure;
+          if (waiting.length) {
+            yield waiting.shift();
+            // The reader came back for more. Every half window, tell the backend it may send that many again.
+            if (++read === WINDOW / 2) (read = 0), post({ t: "pull", id, n: WINDOW / 2 });
+          } else if (over) return;
+          else {
+            await new Promise<void>((r) => (wake = r));
+            wake = undefined;
+          }
+        }
+      } finally {
+        carry.signal?.removeEventListener("abort", onAbort);
+        if (runs.delete(id)) post({ t: "cancel", id }); // still registered: the backend has not ended it, so stop it
+      }
     },
     subscribe(m, i, sink, carry) {
       if (!wire) {
@@ -635,9 +751,25 @@ export const ws = (url: string): Transport =>
     { reconnect: true },
   );
 
-/** Calls as `POST <base>/call/<id>`. Nothing else: a complete transport for a backend that only answers JSON. */
+/** Calls as `POST <base>/call/<id>`, streams as `POST <base>/stream/<id>` answered line by line. A complete transport for a backend that only speaks HTTP. */
 export function http(base: string): Transport {
   let io: Io | undefined;
+  const send = async (kind: "call" | "stream", id: string, input: unknown, carry: Carry) => {
+    try {
+      return await fetch(`${base}/${kind}/${id}`, {
+        method: "POST",
+        signal: carry.signal,
+        headers: { ...(await io?.auth?.()), "content-type": "application/json", "x-ipc-client": io?.clientId ?? "", ...(carry.frame && { "x-ipc-frame": carry.frame }) },
+        body: input === undefined ? undefined : JSON.stringify(input),
+      });
+    } catch {
+      throw carry.signal?.aborted ? aborted(carry.signal) : dropped("http");
+    }
+  };
+  const refused = async (res: Response) => {
+    const body = (await res.json().catch(() => undefined)) as { error?: WireError } | undefined;
+    return body?.error ? fromWire(body.error) : new IpcError("INTERNAL", `HTTP ${res.status}`);
+  };
   return {
     label: "http",
     async connect(theIo) {
@@ -648,27 +780,35 @@ export function http(base: string): Transport {
       return { services: ((await res.json()) as { services: Services }).services };
     },
     async call(id, input, carry) {
-      let res: Response;
+      const res = await send("call", id, input, carry);
+      if (!res.ok) throw await refused(res);
+      return res.status === 204 ? undefined : await res.json();
+    },
+    async *stream(id, input, carry) {
+      const mine = new AbortController();
+      const signal = carry.signal ? AbortSignal.any([carry.signal, mine.signal]) : mine.signal;
       try {
-        res = await fetch(`${base}/call/${id}`, {
-          method: "POST",
-          signal: carry.signal,
-          headers: { ...(await io?.auth?.()), "content-type": "application/json", "x-ipc-client": io?.clientId ?? "", ...(carry.frame && { "x-ipc-frame": carry.frame }) },
-          body: input === undefined ? undefined : JSON.stringify(input),
-        });
+        const res = await send("stream", id, input, { ...carry, signal });
+        if (!res.ok) throw await refused(res);
+        for await (const line of lines(res.body as ReadableStream<Uint8Array>)) {
+          if (!line) continue;
+          const f = JSON.parse(line) as Reply;
+          if (f.t === "item") yield f.v;
+          else if (f.t === "err") throw fromWire(f.e as WireError);
+          else if (f.t === "end") return;
+        }
+        throw dropped("http");
       } catch (e) {
-        throw carry.signal?.aborted ? aborted(carry.signal) : dropped("http");
+        throw isIpcError(e) ? e : carry.signal?.aborted ? aborted(carry.signal) : dropped("http");
+      } finally {
+        mine.abort(); // leaving the loop early closes the request, which stops the backend's side
       }
-      if (res.status === 204) return undefined;
-      const body = (await res.json().catch(() => undefined)) as { error?: WireError } | undefined;
-      if (!res.ok) throw body?.error ? fromWire(body.error) : new IpcError("INTERNAL", `HTTP ${res.status}`);
-      return body;
     },
     close() {},
   };
 }
 
-/** Signals over Server-Sent Events: one stream per page for everything it subscribed to, and a POST to subscribe or cancel. */
+/** Signals over Server-Sent Events: one stream per page for everything it listens to, and a POST to start or stop listening. */
 export function sse(base: string): Transport {
   const url = () => `${base}/events?client=${io?.clientId}`;
   const subs = new Map<number, Sink>();
@@ -775,7 +915,7 @@ export function memory(backend: Backend, o: { signals?: boolean; window?: string
   const [page, host] = pipePair();
   backend.attach(host, { transport: "memory", window: o.window });
   const t = pipe("memory", () => page);
-  return o.signals === false ? { label: t.label, connect: t.connect, call: t.call, close: t.close } : t;
+  return o.signals === false ? { label: t.label, connect: t.connect, call: t.call, stream: t.stream, close: t.close } : t;
 }
 
 const portPipe = (port: MessagePort): Pipe => ({
@@ -789,27 +929,26 @@ const portPipe = (port: MessagePort): Pipe => ({
 // ═══════════════════════════ 5. Client ═══════════════════════════
 
 export type CallOptions = { signal?: AbortSignal; timeout?: number };
-export type WatchOptions = { signal?: AbortSignal; buffer?: number };
-/** `on` keeps you subscribed: after a drop it subscribes again by itself. */
+/** What `on` returns. It keeps you listening: after a dropped connection it starts listening again by itself. */
 export type Subscription = {
-  /** Resolves once the backend has the subscription; rejects if it was refused. Safe to ignore. */
+  /** Resolves once the backend has the listener; rejects if it was refused. Safe to ignore. */
   readonly ready: Promise<void>;
-  /** Resolves when it is over for good: `undefined` after `unsubscribe()` or a clean end, the error otherwise. Never rejects. */
+  /** Resolves when it is over for good: `undefined` after `unsubscribe()`, the error otherwise. Never rejects. */
   readonly closed: Promise<IpcError | undefined>;
   unsubscribe(): void;
 };
 
-type CallArgs<I> = [I] extends [void] ? [input?: undefined, options?: CallOptions] : [input: I, options?: CallOptions];
+type Args<I> = [I] extends [void] ? [input?: undefined, options?: CallOptions] : [input: I, options?: CallOptions];
 type OnArgs<K, V> = [K] extends [void] ? [listener: (value: V) => void, options?: { signal?: AbortSignal }] : [key: K, listener: (value: V) => void, options?: { signal?: AbortSignal }];
-type WatchArgs<K> = [K] extends [void] ? [key?: undefined, options?: WatchOptions] : [key: K, options?: WatchOptions];
 
 export type Bound<M> = {
-  [K in CallKeys<M>]: M[K] extends Member<"call", infer I, infer O> ? (...args: CallArgs<I>) => Promise<O> : never;
+  [K in CallKeys<M>]: M[K] extends Member<"call", infer I, infer O> ? (...args: Args<I>) => Promise<O> : never;
+} & {
+  /** One run, read with `for await`. It ends when the backend ends it, and throws if the connection drops. */
+  [K in StreamKeys<M>]: M[K] extends Member<"stream", infer I, infer T> ? (...args: Args<I>) => AsyncIterable<T> : never;
 } & {
   /** Qt-style: a listener that stays connected until you disconnect it. */
   on: { [K in SignalKeys<M>]: M[K] extends Member<"signal", infer Key, infer V> ? (...args: OnArgs<Key, V>) => Subscription : never };
-  /** One run as an async iterable: ends when the backend ends it, throws when the connection drops. */
-  watch: { [K in SignalKeys<M>]: M[K] extends Member<"signal", infer Key, infer V> ? (...args: WatchArgs<Key>) => AsyncIterable<V> : never };
 };
 
 type TransportSource = Transport | Transport[] | (() => Promise<Transport | Transport[]>);
@@ -828,12 +967,12 @@ export function createIpc(options: IpcOptions = {}) {
   const watchers = new Set<(state: State) => void>();
   const servedBy = new Map<Transport, Services>(); // what each transport said its end serves
   const down = new Set<Transport>();
+  const listening = new Set<() => void>(); // every live `on`, so close() can end them
   let all: Transport[] = [];
-  let carrier: { call?: Transport; signal?: Transport } = {};
+  let carrier: Partial<Record<Kind, Transport>> = {};
   let me: Client | undefined;
   let phase: "connecting" | "ready" | "closed" = "connecting";
   let last: State = "connecting";
-  const listening = new Set<() => void>(); // every live `on`, so close() can end them
 
   const state = (): State => (phase === "closed" ? "closed" : phase === "connecting" ? "connecting" : down.size ? "reconnecting" : "open");
   const announce = () => {
@@ -875,7 +1014,7 @@ export function createIpc(options: IpcOptions = {}) {
           me ??= hello.client;
         });
         // The whole composition rule: the first transport that can carry a kind carries it.
-        carrier = { call: all.find((t) => t.call), signal: all.find((t) => t.subscribe) };
+        carrier = { call: all.find((t) => t.call), stream: all.find((t) => t.stream), signal: all.find((t) => t.subscribe) };
         phase = "ready";
         return announce();
       } catch (e) {
@@ -903,8 +1042,14 @@ export function createIpc(options: IpcOptions = {}) {
     return (carrier.call as Required<Transport>).call(id, input, { signal: bounded(o), frame: o.frame });
   }
 
-  /** One run of a subscription on whatever carries signals. */
-  function subscribeOnce(id: string, key: unknown, sink: Sink, frame?: string): () => void {
+  async function* stream(id: string, input?: unknown, o: CallOptions & { frame?: string } = {}): AsyncGenerator<unknown> {
+    await ready;
+    if (!usable(id, "stream")) throw refuse(id);
+    yield* (carrier.stream as Required<Transport>).stream(id, input, { signal: bounded(o), frame: o.frame });
+  }
+
+  /** One attempt at listening, on whatever carries signals. */
+  function listenOnce(id: string, key: unknown, sink: Sink, frame?: string): () => void {
     if (!usable(id, "signal")) {
       queueMicrotask(() => sink.end(refuse(id)));
       return () => {};
@@ -937,58 +1082,16 @@ export function createIpc(options: IpcOptions = {}) {
       }
       for (let wait = 50; !over && phase !== "closed"; wait = Math.min(wait * 2, 5_000)) {
         const ended = deferred<IpcError | undefined>();
-        cancel = subscribeOnce(id, key, { ready: () => (isReady.resolve(), (wait = 50)), item: (v) => void (over || listener(v)), end: (e) => ended.resolve(e) }, o.frame);
+        cancel = listenOnce(id, key, { ready: () => (isReady.resolve(), (wait = 50)), item: (v) => void (over || listener(v)), end: (e) => ended.resolve(e) }, o.frame);
         const error = await ended.promise;
         if (over) return;
-        // Ended cleanly, or refused: that is final. Dropped: `on` means stay subscribed, so subscribe again.
+        // Refused: that is final. Dropped: `on` means stay connected, so listen again.
         if (!error || (error.code !== "DISCONNECTED" && error.code !== "OFFLINE")) return finish(error);
         await sleep(wait);
       }
     })();
     o.signal?.addEventListener("abort", unsubscribe, { once: true });
     return { ready: isReady.promise, closed: closed.promise, unsubscribe };
-  }
-
-  async function* watch(id: string, key?: unknown, o: WatchOptions & { frame?: string } = {}): AsyncGenerator<unknown> {
-    await ready;
-    const queue: unknown[] = [];
-    const limit = o.buffer ?? 1024;
-    let wake: (() => void) | undefined;
-    let ended = false;
-    let failure: IpcError | undefined;
-    const end = (e?: IpcError) => ((ended = true), (failure = e), wake?.());
-    const cancel = subscribeOnce(
-      id,
-      key,
-      {
-        ready() {},
-        item(v) {
-          if (ended) return;
-          if (queue.length >= limit) return end(new IpcError("OVERFLOW", `${id}: more than ${limit} values were waiting to be read`));
-          queue.push(v);
-          wake?.();
-        },
-        end,
-      },
-      o.frame,
-    );
-    const onAbort = () => end(aborted(o.signal as AbortSignal));
-    o.signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      for (;;) {
-        if (queue.length) yield queue.shift();
-        else if (ended) {
-          if (failure) throw failure;
-          return;
-        } else {
-          await new Promise<void>((r) => (wake = r));
-          wake = undefined;
-        }
-      }
-    } finally {
-      o.signal?.removeEventListener("abort", onAbort);
-      cancel(); // leaving the loop early stops the backend's side
-    }
   }
 
   /**
@@ -1010,10 +1113,12 @@ export function createIpc(options: IpcOptions = {}) {
     }
     const child = target;
     let running = new Map<unknown, () => void>();
+    let gates = new Map<unknown, ReturnType<typeof creditGate>>();
     const post = (frame: object) => child.send(JSON.stringify(frame));
     const stop = () => {
       for (const cancel of running.values()) cancel();
       running = new Map();
+      gates = new Map();
     };
     child.onMessage(async (text) => {
       const f = JSON.parse(text) as Frame;
@@ -1026,20 +1131,38 @@ export function createIpc(options: IpcOptions = {}) {
         }
         return post({ t: "hello", ipc: 1, client: { ...me, ...(o.name && { frame: o.name }) }, services: shown });
       }
-      if (f.t === "cancel") return take(running, f.id)?.();
-      if (typeof f.m !== "string" || (f.t !== "call" && f.t !== "sub")) return;
+      if (f.t === "cancel") return void (gates.delete(f.id), take(running, f.id)?.());
+      if (f.t === "pull") return void gates.get(f.id)?.grant(f.n ?? 0);
+      if (typeof f.m !== "string" || (f.t !== "call" && f.t !== "sub" && f.t !== "stream")) return;
+      const id = f.id;
+      const m = f.m;
       const mine = running;
-      const say = (frame: object) => void (mine === running && mine.has(f.id) && post({ ...frame, id: f.id }));
-      const done = (frame: object) => (say(frame), void mine.delete(f.id));
-      if (!inScope(o.only, f.m)) return post({ t: "err", id: f.id, e: toWire(refuse(f.m)) });
+      const say = (frame: Reply) => void (mine === running && mine.has(id) && post({ ...frame, id }));
+      const done = (frame: Reply) => (say(frame), void mine.delete(id), void gates.delete(id));
+      if (!inScope(o.only, m)) return post({ t: "err", id, e: toWire(refuse(m)) });
+      const ac = new AbortController();
+      mine.set(id, () => ac.abort());
       if (f.t === "call") {
-        const ac = new AbortController();
-        mine.set(f.id, () => ac.abort());
-        call(f.m, f.i, { signal: ac.signal, frame: o.name }).then((v) => done({ t: "ok", v }), (e) => done({ t: "err", e: toWire(e) }));
+        call(m, f.i, { signal: ac.signal, frame: o.name }).then((v) => done({ t: "ok", v }), (e) => done({ t: "err", e: toWire(e) }));
+      } else if (f.t === "sub") {
+        const cancel = listenOnce(m, f.i, { ready: () => say({ t: "ready" }), item: (v) => say({ t: "item", v }), end: (e) => done(e ? { t: "err", e: toWire(e) } : { t: "end" }) }, o.name);
+        ac.signal.addEventListener("abort", cancel, { once: true });
       } else {
-        mine.set(f.id, () => {});
-        const cancel = subscribeOnce(f.m, f.i, { ready: () => say({ t: "ready" }), item: (v) => say({ t: "item", v }), end: (e) => done(e ? { t: "err", e: toWire(e) } : { t: "end" }) }, o.name);
-        if (mine.has(f.id)) mine.set(f.id, cancel);
+        // The child's stream is this page's stream, read only as fast as the child has room: the pacing holds end to end.
+        const gate = creditGate(ac.signal);
+        gates.set(id, gate);
+        void (async () => {
+          try {
+            for await (const v of stream(m, f.i, { signal: ac.signal, frame: o.name })) {
+              say({ t: "item", v });
+              await gate.spent();
+              if (ac.signal.aborted) return;
+            }
+            done({ t: "end" });
+          } catch (e) {
+            done({ t: "err", e: toWire(e) });
+          }
+        })();
       }
     });
     child.onClose?.(stop);
@@ -1055,7 +1178,7 @@ export function createIpc(options: IpcOptions = {}) {
     onState: (cb: (state: State) => void) => (watchers.add(cb), () => void watchers.delete(cb)),
     /** What this connection can carry at all. For a debug panel; features ask `has`. */
     get caps() {
-      return { calls: !!carrier.call, signals: !!carrier.signal, transport: transportName() };
+      return { calls: !!carrier.call, streams: !!carrier.stream, signals: !!carrier.signal, transport: transportName() };
     },
     /** How the backend sees this page. */
     get client() {
@@ -1068,22 +1191,19 @@ export function createIpc(options: IpcOptions = {}) {
     use<M extends Members>(svc: Service<M>): Bound<M> {
       const bound: Record<string, unknown> = {};
       const ons: Record<string, unknown> = {};
-      const watches: Record<string, unknown> = {};
       for (const [name, m] of Object.entries(svc as Members)) {
         if (m.kind === "call") bound[name] = (input?: unknown, o?: CallOptions) => call(m.id, input, o);
-        else {
-          // on.changed(key, listener) for a keyed signal, on.launched(listener) for one without a key
-          ons[name] = (...args: unknown[]) => (typeof args[0] === "function" ? on(m.id, undefined, args[0] as (v: unknown) => void, args[1] as never) : on(m.id, args[0], args[1] as (v: unknown) => void, args[2] as never));
-          watches[name] = (key?: unknown, o?: WatchOptions) => watch(m.id, key, o);
-        }
+        else if (m.kind === "stream") bound[name] = (input?: unknown, o?: CallOptions) => stream(m.id, input, o);
+        // on.changed(key, listener) for a keyed signal, on.launched(listener) for one without a key
+        else ons[name] = (...args: unknown[]) => (typeof args[0] === "function" ? on(m.id, undefined, args[0] as (v: unknown) => void, args[1] as never) : on(m.id, args[0], args[1] as (v: unknown) => void, args[2] as never));
       }
-      return { ...bound, on: ons, watch: watches } as Bound<M>;
+      return { ...bound, on: ons } as Bound<M>;
     },
 
     /** The same operations by name, untyped: command palettes, devtools, adapters. */
     call,
+    stream,
     on,
-    watch,
     relay,
 
     close() {
