@@ -52,7 +52,7 @@ const server = Bun.serve({
     for (const [name, mount] of Object.entries(mounts)) {
       if (!mount.match(req)) continue;
       if (url.pathname.endsWith("/ws")) return srv.upgrade(req, { data: { mount: name as keyof typeof mounts } }) ? undefined : new Response(null, { status: 400 });
-      return mount.fetch(req);
+      return mount.fetch(req, srv);
     }
     // Where a desktop shell would serve `ctx.fileUrl` from: any route that hands the request to the backend.
     if (url.pathname.startsWith("/files/")) return app.backend.fileResponse(req);

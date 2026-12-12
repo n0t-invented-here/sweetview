@@ -377,6 +377,8 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
 
   /** `GET <files>/<token>/<name>` with Range. A web mount serves it itself; a desktop shell serves it from wherever it likes. */
   async function fileResponse(req: Request): Promise<Response> {
+    // A page on another origin (a desktop window reading from the shell's file server) sends a preflight for Range.
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: { "access-control-allow-origin": "*", "access-control-allow-headers": "range", "access-control-max-age": "600" } });
     const token = new URL(req.url).pathname.split("/").at(-2) ?? "";
     const entry = files.get(token);
     if (!entry) return new Response(null, { status: 404 });
@@ -401,7 +403,7 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
       return Response.json({ error }, { status: STATUS[error.code] ?? 400 });
     };
     const encoder = new TextEncoder();
-    type Upgrader = { upgrade(req: Request, options?: { data?: unknown }): boolean };
+    type Upgrader = { upgrade(req: Request, options?: { data?: unknown }): boolean; timeout?(req: Request, seconds: number): void };
     type Socket = { send(text: string): unknown; close(): void; data: { deliver?(text: string): void; closed?(): void } };
 
     return {
@@ -417,7 +419,7 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
           if (path === "" && req.method === "GET") {
             return Response.json({ ipc: 1, services: visible(scope), ...(o.events !== false && { events: `${base}/events` }), ...(o.ws !== false && { ws: `${base}/ws` }) });
           }
-          if (path.startsWith("/r/") && req.method === "GET") return await fileResponse(req);
+          if (path.startsWith("/r/")) return await fileResponse(req);
           if (path === "/ws" && o.ws !== false && server) return server.upgrade(req, { data: {} }) ? undefined : new Response("expected a websocket upgrade", { status: 400 });
 
           const frame = req.headers.get("x-ipc-frame");
@@ -434,6 +436,7 @@ export function createBackend(impls: Implementation[], options: BackendOptions =
 
           if (path === "/events" && o.events !== false && req.method === "GET") {
             // One event stream per page carries every subscription of that page.
+            server?.timeout?.(req, 0); // Bun closes a silent request after 10 s; an event stream is allowed to be silent
             const mine = await info();
             let s: ReturnType<typeof session> | undefined;
             let ping: ReturnType<typeof setInterval> | undefined;

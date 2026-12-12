@@ -5,7 +5,7 @@
 // mods, several windows can follow the same profile, and a write must not clobber a newer one.
 
 import { IpcError, call, createBackend, defineService, implement, isIpcError, signal } from "./ipc.ts";
-import type { Backend, BackendOptions, Check, Client, Ipc } from "./ipc.ts";
+import type { Backend, BackendOptions, Check, Client, Implementation, Ipc } from "./ipc.ts";
 
 // ─────────────────────────── the contract: shared by page and backend ───────────────────────────
 
@@ -47,6 +47,11 @@ export const Profiles = defineService("profiles", {
   bigFile: call<void, { url: string; size: number }>(),
 });
 
+/** Test plumbing for the proofs that run in a real page: the page tells the runner what happened. Not part of the design. */
+export const Harness = defineService("harness", {
+  tell: call<{ kind: string; payload: unknown }, unknown>(),
+});
+
 /** Desktop-only extras. A web deployment simply does not serve it. */
 export const Shell = defineService("shell", {
   windows: call<void, string[]>(),
@@ -58,7 +63,7 @@ export const Shell = defineService("shell", {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-export function makeApp(o: BackendOptions & { bigFile?: { path: string; size: number } } = {}) {
+export function makeApp(o: BackendOptions & { bigFile?: { path: string; size: number }; more?: Implementation[] } = {}) {
   const profiles = new Map<string, Profile>();
   const stopped = new Map<string, number>();
   let announce: (p: Profile) => void = () => {};
@@ -116,6 +121,7 @@ export function makeApp(o: BackendOptions & { bigFile?: { path: string; size: nu
         windows: () => [...new Set(backend.clients.flatMap((c) => (c.window ? [c.window] : [])))].sort(),
         launched: true,
       })),
+      ...(o.more ?? []),
     ],
     o,
   );
